@@ -59,8 +59,8 @@ impl Split {
     /// Split `items` items of `weight`.
     /// `force` overrides the automatic choice.
     pub(crate) fn new(weight: Weight, items: usize, force: Option<bool>) -> Self {
-        let parallel =
-            force.unwrap_or(items >= weight.threshold() && rayon::current_num_threads() > 1);
+        let parallel = force
+            .unwrap_or_else(|| items >= weight.threshold() && rayon::current_num_threads() > 1);
 
         Self { parallel, min_chunk: weight.min_chunk() }
     }
