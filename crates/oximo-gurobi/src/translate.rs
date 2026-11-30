@@ -1143,7 +1143,9 @@ fn add_constraints(
             p.rhs - p.terms.constant,
         )
     })?;
-    for (pending, handle) in singles.iter().zip(single_rows.upload(gurobi_model)?) {
+    let single_handles = single_rows.upload(gurobi_model)?;
+    drop(single_rows);
+    for (pending, handle) in singles.iter().zip(single_handles) {
         slots[pending.index] =
             Some(ConstraintHandle { rows: vec![GurobiRow::Lin(handle)], ..empty() });
     }
@@ -1154,6 +1156,7 @@ fn add_constraints(
         rows.push(cname(p.name)?, columns(&p.terms), lower, upper)
     })?;
     let (range_variables, range_handles) = range_rows.upload(gurobi_model)?;
+    drop(range_rows);
     if !range_handles.is_empty() {
         // Gurobi creates range slacks during update. Materialize them before
         // adding auxiliaries whose native indices appear in nonlinear trees.
@@ -1195,6 +1198,7 @@ fn add_constraints(
     let (general_indices, mut general): (Vec<_>, Vec<_>) =
         general.into_iter().map(|(index, lowered, spec)| (index, (lowered, Some(spec)))).unzip();
     let mut handles = quadratic.upload(gurobi_model)?.into_iter();
+    drop(quadratic);
     for (index, count) in quadratic_rows {
         let rows = handles.by_ref().take(count).map(GurobiRow::Quad).collect();
         slots[index] = Some(ConstraintHandle { rows, ..empty() });
