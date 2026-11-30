@@ -5,6 +5,7 @@ mod nonlinear;
 mod options;
 mod persistent;
 mod translate;
+mod upload;
 
 #[cfg(feature = "benchmark-support")]
 #[doc(hidden)]

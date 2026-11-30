@@ -28,6 +28,7 @@ pub struct GurobiOptions {
     pub universal: UniversalOptions,
     pub mip_gap: Option<f64>,
     pub presolve: Option<GurobiPresolve>,
+    pub parallel_build: Option<bool>,
     int_params: Vec<(IntParam, i32)>,
     double_params: Vec<(DoubleParam, f64)>,
     str_params: Vec<(StrParam, String)>,
@@ -297,6 +298,16 @@ impl GurobiOptions {
         self
     }
 
+    /// Force parallel (`true`) or serial (`false`) model construction.
+    ///
+    /// By default large row families are built on Rayon's global pool before
+    /// the serial Gurobi uploads.
+    #[must_use]
+    pub fn parallel_build(mut self, parallel: bool) -> Self {
+        self.parallel_build = Some(parallel);
+        self
+    }
+
     /// Merge `newer` over `self` into a new set of options.
     pub(crate) fn overlaid(&self, newer: &Self) -> Self {
         fn merge<P: PartialEq + Copy, V: Clone>(base: &[(P, V)], newer: &[(P, V)]) -> Vec<(P, V)> {
@@ -314,6 +325,7 @@ impl GurobiOptions {
             },
             mip_gap: newer.mip_gap.or(self.mip_gap),
             presolve: newer.presolve.or(self.presolve),
+            parallel_build: newer.parallel_build.or(self.parallel_build),
             int_params: merge(&self.int_params, &newer.int_params),
             double_params: merge(&self.double_params, &newer.double_params),
             str_params: merge(&self.str_params, &newer.str_params),

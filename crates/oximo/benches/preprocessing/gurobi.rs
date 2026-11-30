@@ -7,25 +7,35 @@ use super::common::sizes;
 #[cfg(feature = "_benchmark-proprietary")]
 /// Measure Gurobi preprocessing before serial FFI uploads.
 pub fn bench(criterion: &mut Criterion) {
+    use oximo_gurobi::benchmark_support as support;
+
     // Measures complete native model construction, with one Gurobi environment
     // reused across iterations and optimization excluded.
-    let env = oximo_gurobi::benchmark_support::environment().unwrap();
+    let env = support::environment().unwrap();
     let mut translation = criterion.benchmark_group("preprocessing/gurobi_translation");
-    for (kind, degree) in [("lp", 1), ("qcp", 2), ("nlp", 3)] {
-        for (size, rows) in sizes(oximo_gurobi::benchmark_support::THRESHOLD) {
-            let model = oximo_gurobi::benchmark_support::model(rows, degree);
+    translation.sample_size(20);
+    type Builder = Box<dyn Fn(usize) -> oximo::prelude::Model>;
+    let builders: [(&str, Builder); 7] = [
+        ("lp", Box::new(|rows| support::model(rows, 1))),
+        ("qcp", Box::new(|rows| support::model(rows, 2))),
+        ("nlp", Box::new(|rows| support::model(rows, 3))),
+        ("lp_dense", Box::new(support::lp_dense)),
+        ("qcp_spread", Box::new(support::qcp)),
+        ("nlp_mixed", Box::new(support::nlp)),
+        ("soc", Box::new(support::soc)),
+    ];
+    for (kind, build) in &builders {
+        for (size, rows) in sizes(support::THRESHOLD) {
+            let model = build(rows);
             translation.throughput(criterion::Throughput::Elements(rows as u64));
             translation.bench_with_input(
-                criterion::BenchmarkId::new(format!("{kind}/{size}/{rows}"), "serial"),
+                criterion::BenchmarkId::new(format!("{kind}/{size}/{rows}"), "auto"),
                 &model,
                 |bencher, model| {
                     bencher.iter(|| {
                         std::hint::black_box(
-                            oximo_gurobi::benchmark_support::translate(
-                                std::hint::black_box(model),
-                                &env,
-                            )
-                            .unwrap(),
+                            support::translate_with(std::hint::black_box(model), &env, None)
+                                .unwrap(),
                         )
                     });
                 },
@@ -33,6 +43,18 @@ pub fn bench(criterion: &mut Criterion) {
         }
     }
     translation.finish();
+
+    let mut crossover = criterion.benchmark_group("preprocessing/gurobi_crossover");
+    crossover.sample_size(20);
+    for (kind, build) in &builders[3..] {
+        for rows in super::common::crossover_sizes() {
+            let model = build(rows);
+            super::common::pair(&mut crossover, &format!("{kind}/{rows}"), rows, &model, |m, p| {
+                support::translate_with(m, &env, Some(p)).unwrap()
+            });
+        }
+    }
+    crossover.finish();
 }
 
 #[cfg(not(feature = "_benchmark-proprietary"))]

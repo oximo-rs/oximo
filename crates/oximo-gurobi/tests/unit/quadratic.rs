@@ -282,12 +282,10 @@ fn sparse_conversion_matches_generic_coefficients_and_evaluations() {
     let vars = add_variables(&mut native, prepared.variables()).unwrap();
     let q = prepared.quadratic(root.id()).unwrap();
     let actual = quadratic_expression(&q, &vars);
-    let mut ctx = LoweringCtx::new(&mut native, &vars, 0);
-    let LoweredExpr::Quadratic(expected) = lower(prepared.arena(), root.id(), &mut ctx).unwrap()
-    else {
-        panic!("quadratic reference")
-    };
-    assert!(ctx.generated.is_empty());
+    let lowered = lower_root(prepared.arena(), root.id(), vars.len()).unwrap();
+    let LoweredExpr::Quadratic(expected) = &lowered.value else { panic!("quadratic reference") };
+    assert_eq!(lowered.recipe.definitions(), 0);
+    let expected = expected.to_native(&vars);
 
     let (aq, al) = actual.into_parts();
     let (eq, el) = expected.into_parts();
@@ -469,6 +467,7 @@ fn quadratic_rows_keep_bounds_names_constants_and_source_slots() {
         &vars,
         &mut 0,
         true,
+        None,
     )
     .unwrap();
     native.update().unwrap();

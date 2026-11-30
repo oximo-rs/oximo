@@ -1,19 +1,53 @@
 //! Lower nonlinear oximo expressions onto Gurobi 13 expression trees.
+//!
+//! Each constraint records a [`Recipe`] of auxiliary columns and definitions over
+//! symbolic [`Col`]umns, so rows can be lowered in parallel.
+//! [`flush`] adds every auxiliary column in one call, remaps the
+//! recipes to native indices, and uploads their rows in a few batches.
+
+use std::ffi::CString;
 
 use gurobi_rs::Opcode;
-use gurobi_rs::expr::{LinExpr, QuadExpr};
 use gurobi_rs::prelude::*;
+use oximo_core::Sense;
 use oximo_expr::{ExprArena, ExprId, ExprNode, UnaryOp, VarId, extract_linear};
 use oximo_solver::SolverError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::translate::{GurobiRow, map_gurobi_err};
+use crate::upload::{
+    Batch, GeneralRow, LinearRows, QuadRows, Split, add_columns, chunked, chunked_mut, cname,
+    concat, merge_terms, native_sense,
+};
+
+/// A column referenced while lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Col {
+    Model(u32),
+    Aux(u32),
+}
+
+/// `constant + sum(coeff * col)`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lin {
+    pub terms: Vec<(Col, f64)>,
+    pub constant: f64,
+}
+
+/// `lin + sum(coeff * row * col)`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Quad {
+    pub lin: Lin,
+    pub terms: Vec<(Col, Col, f64)>,
+}
 
 /// A value that can stay on Gurobi's direct linear/quadratic fast path, or a
-/// variable containing a native nonlinear expression-tree result.
-#[derive(Clone)]
+/// col containing a native nonlinear expression-tree result.
+#[derive(Clone, Debug)]
 pub(crate) enum LoweredExpr {
-    Linear(LinExpr),
-    Quadratic(QuadExpr),
-    Var(Var),
+    Linear(Lin),
+    Quadratic(Quad),
+    Var(Col),
 }
 
 /// A definition generated while lowering one original nonlinear constraint.
@@ -25,134 +59,212 @@ pub(crate) enum GeneratedConstraint {
     General(GenConstr),
 }
 
-pub(crate) struct LoweringCtx<'a> {
-    pub model: &'a mut Model,
-    pub gurobi_vars: &'a [Var],
-    pub aux_counter: u32,
-    pub generated: Vec<GeneratedConstraint>,
-    pub generated_variables: Vec<Var>,
-    quadratic_cache: FxHashMap<ExprId, Option<LoweredExpr>>,
-    materialized: FxHashMap<ExprId, Var>,
-    reference_counts: Vec<usize>,
+/// A name `aux_{tag}_{n}` whose `n` is local to the recipe until flushed.
+#[derive(Clone, Copy, Debug)]
+struct AuxName {
+    tag: &'static str,
+    local: u32,
 }
 
-impl<'a> LoweringCtx<'a> {
-    pub(crate) fn new(model: &'a mut Model, gurobi_vars: &'a [Var], aux_counter: u32) -> Self {
+impl AuxName {
+    fn native(self, base: u32) -> Result<CString, SolverError> {
+        cname(&format!("aux_{}_{}", self.tag, base.saturating_add(self.local)))
+    }
+}
+
+#[derive(Debug)]
+struct AuxColumn {
+    name: AuxName,
+    lb: f64,
+    ub: f64,
+}
+
+/// Auxiliary definition, in emission order.
+#[derive(Debug)]
+enum Definition {
+    /// `result == value`
+    Linear {
+        name: AuxName,
+        result: Col,
+        value: Lin,
+    },
+    /// `result == value`
+    Quadratic {
+        name: AuxName,
+        result: Col,
+        value: Quad,
+    },
+    Abs {
+        name: AuxName,
+        result: Col,
+        argument: Col,
+    },
+    Extremum {
+        name: AuxName,
+        result: Col,
+        arguments: Vec<Col>,
+        is_min: bool,
+    },
+    /// Tree whose `Variable` nodes at `columns[i].0` refer to `columns[i].1`.
+    Nl {
+        name: AuxName,
+        result: Col,
+        tree: TreeBuilder,
+        columns: Vec<(usize, Col)>,
+    },
+}
+
+/// Auxiliary columns and definitions recorded while lowering one expression.
+#[derive(Debug, Default)]
+pub(crate) struct Recipe {
+    aux: Vec<AuxColumn>,
+    definitions: Vec<Definition>,
+    /// Number of local name indices used.
+    names: u32,
+}
+
+impl Recipe {
+    #[cfg(test)]
+    pub(crate) fn definitions(&self) -> usize {
+        self.definitions.len()
+    }
+}
+
+/// A lowered expression together with the definitions it depends on.
+pub(crate) struct Lowered {
+    pub recipe: Recipe,
+    pub value: LoweredExpr,
+}
+
+pub(crate) struct LoweringCtx {
+    n_vars: usize,
+    recipe: Recipe,
+    quadratic_cache: FxHashMap<ExprId, Option<LoweredExpr>>,
+    materialized: FxHashMap<ExprId, Col>,
+    reference_counts: FxHashMap<ExprId, usize>,
+}
+
+impl LoweringCtx {
+    pub(crate) fn new(n_vars: usize) -> Self {
         LoweringCtx {
-            model,
-            gurobi_vars,
-            aux_counter,
-            generated: Vec::new(),
-            generated_variables: Vec::new(),
+            n_vars,
+            recipe: Recipe::default(),
             quadratic_cache: FxHashMap::default(),
             materialized: FxHashMap::default(),
-            reference_counts: Vec::new(),
+            reference_counts: FxHashMap::default(),
         }
     }
 
-    fn next_name(&mut self, tag: &str) -> String {
-        let n = self.aux_counter;
-        self.aux_counter = self.aux_counter.saturating_add(1);
-        format!("aux_{tag}_{n}")
+    /// Finish lowering, returning every definition recorded so far.
+    #[cfg(test)]
+    pub(crate) fn into_recipe(self) -> Recipe {
+        self.recipe
     }
 
-    fn new_aux(&mut self, tag: &str, lb: f64, ub: f64) -> Result<Var, gurobi_rs::Error> {
+    fn next_name(&mut self, tag: &'static str) -> AuxName {
+        let local = self.recipe.names;
+        self.recipe.names = self.recipe.names.saturating_add(1);
+        AuxName { tag, local }
+    }
+
+    fn new_aux(&mut self, tag: &'static str, lb: f64, ub: f64) -> Col {
         let name = self.next_name(tag);
-        let variable = self.model.add_var(&name, Continuous, 0.0, lb, ub, [])?;
-        self.generated_variables.push(variable);
-        Ok(variable)
+        let index = u32::try_from(self.recipe.aux.len()).expect("auxiliary count overflow");
+        self.recipe.aux.push(AuxColumn { name, lb, ub });
+        Col::Aux(index)
     }
 
-    fn variable(&self, v: VarId) -> Result<Var, SolverError> {
-        self.gurobi_vars
-            .get(v.index())
-            .copied()
-            .ok_or_else(|| SolverError::Backend(format!("variable index {} is out of range", v.0)))
-    }
-}
-
-fn map_gurobi(e: gurobi_rs::Error) -> SolverError {
-    SolverError::Backend(format!("Gurobi: {e}"))
-}
-
-fn linear_from_var(v: Var) -> LinExpr {
-    let mut e = LinExpr::new();
-    e.add_term(1.0, v);
-    e
-}
-
-fn linear_constant(c: f64) -> LinExpr {
-    let mut e = LinExpr::new();
-    e.add_constant(c);
-    e
-}
-
-fn quad_from_linear(e: LinExpr) -> QuadExpr {
-    let mut q = QuadExpr::new();
-    let (coeffs, offset) = e.into_parts();
-    q.add_constant(offset);
-    for (v, c) in coeffs {
-        q.add_term(c, v);
-    }
-    q
-}
-
-fn add_linears(mut a: LinExpr, b: LinExpr) -> LinExpr {
-    let (coeffs, offset) = b.into_parts();
-    a.add_constant(offset);
-    for (v, c) in coeffs {
-        a.add_term(c, v);
-    }
-    a
-}
-
-fn add_quads(mut a: QuadExpr, b: QuadExpr) -> QuadExpr {
-    let (qcoeffs, linexpr) = b.into_parts();
-    let (coeffs, offset) = linexpr.into_parts();
-    a.add_constant(offset);
-    for (v, c) in coeffs {
-        a.add_term(c, v);
-    }
-    for ((x, y), c) in qcoeffs {
-        a.add_qterm(c, x, y);
-    }
-    a
-}
-
-fn scale_linear(mut e: LinExpr, k: f64) -> LinExpr {
-    e.mul_scalar(k);
-    e
-}
-
-fn scale_quad(mut e: QuadExpr, k: f64) -> QuadExpr {
-    e.mul_scalar(k);
-    e
-}
-
-fn linear_is_constant(e: &LinExpr) -> bool {
-    e.iter_terms().next().is_none()
-}
-
-fn multiply_linears(a: &LinExpr, b: &LinExpr) -> QuadExpr {
-    let a_off = a.get_offset();
-    let b_off = b.get_offset();
-    let mut q = QuadExpr::new();
-    q.add_constant(a_off * b_off);
-    for (va, ca) in a.iter_terms() {
-        q.add_term(ca * b_off, *va);
-    }
-    for (vb, cb) in b.iter_terms() {
-        q.add_term(a_off * cb, *vb);
-    }
-    for (va, ca) in a.iter_terms() {
-        for (vb, cb) in b.iter_terms() {
-            q.add_qterm(ca * cb, *va, *vb);
+    fn variable(&self, v: VarId) -> Result<Col, SolverError> {
+        if v.index() < self.n_vars {
+            Ok(Col::Model(v.0))
+        } else {
+            Err(SolverError::Backend(format!("variable index {} is out of range", v.0)))
         }
     }
+}
+
+fn linear_from_var(v: Col) -> Lin {
+    Lin { terms: vec![(v, 1.0)], constant: 0.0 }
+}
+
+fn linear_constant(c: f64) -> Lin {
+    Lin { terms: Vec::new(), constant: c }
+}
+
+fn quad_from_linear(lin: Lin) -> Quad {
+    Quad { lin, terms: Vec::new() }
+}
+
+fn add_linears(mut a: Lin, b: Lin) -> Lin {
+    a.constant += b.constant;
+    a.terms.extend(b.terms);
+    a
+}
+
+fn add_quads(mut a: Quad, b: Quad) -> Quad {
+    a.lin = add_linears(a.lin, b.lin);
+    a.terms.extend(b.terms);
+    a
+}
+
+/// Sum repeated columns and pairs and drop zero terms.
+fn coalesce_quad(q: &mut Quad) {
+    merge_terms(&mut q.lin.terms);
+    q.terms.sort_by_key(|&(a, b, _)| (a, b));
+    q.terms.dedup_by(|next, kept| {
+        let same = (next.0, next.1) == (kept.0, kept.1);
+        if same {
+            kept.2 += next.2;
+        }
+
+        same
+    });
+
+    q.terms.retain(|&(_, _, c)| c != 0.0);
+}
+
+fn coalesce(value: &mut LoweredExpr) {
+    match value {
+        LoweredExpr::Linear(lin) => merge_terms(&mut lin.terms),
+        LoweredExpr::Quadratic(q) => coalesce_quad(q),
+        LoweredExpr::Var(_) => {}
+    }
+}
+
+fn scale_linear(mut e: Lin, k: f64) -> Lin {
+    e.constant *= k;
+    for (_, c) in &mut e.terms {
+        *c *= k;
+    }
+    e
+}
+
+fn scale_quad(mut e: Quad, k: f64) -> Quad {
+    e.lin = scale_linear(e.lin, k);
+    for (_, _, c) in &mut e.terms {
+        *c *= k;
+    }
+    e
+}
+
+fn linear_is_constant(e: &Lin) -> bool {
+    e.terms.is_empty()
+}
+
+fn multiply_linears(a: &Lin, b: &Lin) -> Quad {
+    let mut q = Quad { lin: linear_constant(a.constant * b.constant), terms: Vec::new() };
+    q.lin.terms.extend(a.terms.iter().map(|&(va, ca)| (va, ca * b.constant)));
+    q.lin.terms.extend(b.terms.iter().map(|&(vb, cb)| (vb, a.constant * cb)));
+    for &(va, ca) in &a.terms {
+        for &(vb, cb) in &b.terms {
+            q.terms.push((va, vb, ca * cb));
+        }
+    }
+    coalesce_quad(&mut q);
     q
 }
 
-fn into_linexpr(l: LoweredExpr) -> LinExpr {
+fn into_linexpr(l: LoweredExpr) -> Lin {
     match l {
         LoweredExpr::Linear(e) => e,
         LoweredExpr::Var(v) => linear_from_var(v),
@@ -187,23 +299,23 @@ fn try_mul(values: Vec<LoweredExpr>) -> Option<LoweredExpr> {
         acc = match (acc, value) {
             (LoweredExpr::Linear(a), LoweredExpr::Linear(b)) => {
                 if linear_is_constant(&a) {
-                    LoweredExpr::Linear(scale_linear(b, a.get_offset()))
+                    LoweredExpr::Linear(scale_linear(b, a.constant))
                 } else if linear_is_constant(&b) {
-                    LoweredExpr::Linear(scale_linear(a, b.get_offset()))
+                    LoweredExpr::Linear(scale_linear(a, b.constant))
                 } else {
                     LoweredExpr::Quadratic(multiply_linears(&a, &b))
                 }
             }
             (LoweredExpr::Quadratic(a), LoweredExpr::Linear(b)) => {
                 if linear_is_constant(&b) {
-                    LoweredExpr::Quadratic(scale_quad(a, b.get_offset()))
+                    LoweredExpr::Quadratic(scale_quad(a, b.constant))
                 } else {
                     return None;
                 }
             }
             (LoweredExpr::Linear(a), LoweredExpr::Quadratic(b)) => {
                 if linear_is_constant(&a) {
-                    LoweredExpr::Quadratic(scale_quad(b, a.get_offset()))
+                    LoweredExpr::Quadratic(scale_quad(b, a.constant))
                 } else {
                     return None;
                 }
@@ -217,22 +329,30 @@ fn try_mul(values: Vec<LoweredExpr>) -> Option<LoweredExpr> {
     Some(acc)
 }
 
+fn affine_terms(
+    ctx: &LoweringCtx,
+    coeffs: &[(VarId, f64)],
+    constant: f64,
+) -> Result<Lin, SolverError> {
+    let terms = coeffs
+        .iter()
+        .map(|&(var, coeff)| Ok((ctx.variable(var)?, coeff)))
+        .collect::<Result<_, SolverError>>()?;
+    Ok(Lin { terms, constant })
+}
+
 /// Probe whether an expression is representable directly as linear or
 /// quadratic.
 fn try_quadratic(
     arena: &ExprArena,
     id: ExprId,
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
 ) -> Result<Option<LoweredExpr>, SolverError> {
     if let Some(value) = ctx.quadratic_cache.get(&id) {
         return Ok(value.clone());
     }
     if let Some(terms) = extract_linear(arena, id) {
-        let mut value = linear_constant(terms.constant);
-        for &(var, coeff) in terms.coeffs.iter() {
-            value.add_term(coeff, ctx.variable(var)?);
-        }
-        let value = LoweredExpr::Linear(value);
+        let value = LoweredExpr::Linear(affine_terms(ctx, &terms.coeffs, terms.constant)?);
         ctx.quadratic_cache.insert(id, Some(value.clone()));
         return Ok(Some(value));
     }
@@ -261,10 +381,7 @@ fn try_quadratic(
                     && affine_region(arena, current, &mut affine).is_some()
                     && let Some(terms) = extract_linear(arena, current)
                 {
-                    let mut value = linear_constant(terms.constant);
-                    for &(var, coeff) in terms.coeffs.iter() {
-                        value.add_term(coeff, ctx.variable(var)?);
-                    }
+                    let value = affine_terms(ctx, &terms.coeffs, terms.constant)?;
                     ctx.quadratic_cache.insert(current, Some(LoweredExpr::Linear(value)));
                     continue;
                 }
@@ -368,36 +485,30 @@ fn affine_region(
     cache[&root]
 }
 
-fn quadratic_child(ctx: &LoweringCtx<'_>, id: ExprId) -> Option<LoweredExpr> {
+fn quadratic_child(ctx: &LoweringCtx, id: ExprId) -> Option<LoweredExpr> {
     ctx.quadratic_cache[&id].clone()
 }
 
 fn probe_quadratic_node(
     arena: &ExprArena,
     id: ExprId,
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
 ) -> Result<Option<LoweredExpr>, SolverError> {
     let value = match arena.get(id) {
         ExprNode::Const(c) => LoweredExpr::Linear(linear_constant(*c)),
         ExprNode::Param(p) => LoweredExpr::Linear(linear_constant(arena.param_value(*p))),
         ExprNode::Var(v) => LoweredExpr::Linear(linear_from_var(ctx.variable(*v)?)),
         ExprNode::Linear { coeffs, constant } => {
-            let mut e = linear_constant(*constant);
-            for &(v, c) in coeffs {
-                e.add_term(c, ctx.variable(v)?);
-            }
-            LoweredExpr::Linear(e)
+            LoweredExpr::Linear(affine_terms(ctx, coeffs, *constant)?)
         }
         ExprNode::Quadratic(q) => {
-            let mut e = QuadExpr::new();
-            e.add_constant(q.constant());
-            for &(v, c) in q.linear() {
-                e.add_term(c, ctx.variable(v)?);
-            }
-            for (a, b, c) in q.quadratic().iter().copied() {
-                e.add_qterm(c, ctx.variable(a)?, ctx.variable(b)?);
-            }
-            LoweredExpr::Quadratic(e)
+            let lin = affine_terms(ctx, q.linear(), q.constant())?;
+            let terms = q
+                .quadratic()
+                .iter()
+                .map(|&(a, b, c)| Ok((ctx.variable(a)?, ctx.variable(b)?, c)))
+                .collect::<Result<_, SolverError>>()?;
+            LoweredExpr::Quadratic(Quad { lin, terms })
         }
         ExprNode::Unary(UnaryOp::Neg, inner) => {
             let Some(inner) = quadratic_child(ctx, *inner) else {
@@ -413,6 +524,7 @@ fn probe_quadratic_node(
                 };
                 acc = try_add(acc, value);
             }
+            coalesce(&mut acc);
             acc
         }
         ExprNode::Mul(children) => {
@@ -470,7 +582,7 @@ fn probe_quadratic_node(
     Ok(Some(value))
 }
 
-fn cache_quadratic_none(ctx: &mut LoweringCtx<'_>, id: ExprId) -> Option<LoweredExpr> {
+fn cache_quadratic_none(ctx: &mut LoweringCtx, id: ExprId) -> Option<LoweredExpr> {
     ctx.quadratic_cache.insert(id, None);
     None
 }
@@ -498,8 +610,9 @@ fn for_each_child(node: &ExprNode, f: &mut impl FnMut(ExprId)) {
     }
 }
 
-fn reference_counts(arena: &ExprArena, root: ExprId) -> Vec<usize> {
-    let mut seen = vec![false; arena.len()];
+/// Path counts from `root` to each node of its subtree.
+fn reference_counts(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, usize> {
+    let mut seen = FxHashSet::default();
     let mut order = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((id, expanded)) = stack.pop() {
@@ -507,35 +620,50 @@ fn reference_counts(arena: &ExprArena, root: ExprId) -> Vec<usize> {
             order.push(id);
             continue;
         }
-        if seen[id.index()] {
+        if !seen.insert(id) {
             continue;
         }
-        seen[id.index()] = true;
         stack.push((id, true));
         for_each_child(arena.get(id), &mut |child| stack.push((child, false)));
     }
 
-    let mut counts = vec![0_usize; arena.len()];
-    counts[root.index()] = 1;
+    let mut counts = FxHashMap::default();
+    counts.insert(root, 1_usize);
     for id in order.into_iter().rev() {
-        let count = counts[id.index()];
+        let count = counts.get(&id).copied().unwrap_or(0);
         for_each_child(arena.get(id), &mut |child| {
-            counts[child.index()] = counts[child.index()].saturating_add(count);
+            let entry = counts.entry(child).or_insert(0);
+            *entry = entry.saturating_add(count);
         });
     }
     counts
 }
 
+#[derive(Debug)]
 struct TreeBuilder {
     opcode: Vec<i32>,
     data: Vec<f64>,
     parent: Vec<i32>,
+    columns: Vec<(usize, Col)>,
     materializing: Option<ExprId>,
 }
 
 impl TreeBuilder {
     fn new(materializing: Option<ExprId>) -> Self {
-        Self { opcode: Vec::new(), data: Vec::new(), parent: Vec::new(), materializing }
+        Self {
+            opcode: Vec::new(),
+            data: Vec::new(),
+            parent: Vec::new(),
+            columns: Vec::new(),
+            materializing,
+        }
+    }
+
+    /// Push a `Variable` node whose native index is filled in when flushed.
+    fn push_col(&mut self, col: Col, parent: Option<usize>) -> Result<usize, SolverError> {
+        let index = self.push(Opcode::Variable, 0.0, parent)?;
+        self.columns.push((index, col));
+        Ok(index)
     }
 
     fn push(
@@ -597,17 +725,15 @@ fn append_fold(
 
 enum LinearPart {
     Constant(f64),
-    Term(Var, f64),
+    Term(Col, f64),
 }
 
 fn append_linear_parts(
-    ctx: &mut LoweringCtx<'_>,
     parts: &[LinearPart],
     parent: Option<usize>,
     tree: &mut TreeBuilder,
 ) -> Result<usize, SolverError> {
     fn append_part(
-        ctx: &mut LoweringCtx<'_>,
         part: &LinearPart,
         parent: Option<usize>,
         tree: &mut TreeBuilder,
@@ -617,15 +743,14 @@ fn append_linear_parts(
             LinearPart::Term(var, coeff) => {
                 let op = tree.push(Opcode::Multiply, 0.0, parent)?;
                 tree.push(Opcode::Constant, *coeff, Some(op))?;
-                let index = ctx.model.var_index(var).map_err(map_gurobi)?;
-                tree.push(Opcode::Variable, f64::from(index), Some(op))
+                tree.push_col(*var, Some(op))
             }
         }
     }
 
     match parts {
         [] => tree.push(Opcode::Constant, 0.0, parent),
-        [part] => append_part(ctx, part, parent, tree),
+        [part] => append_part(part, parent, tree),
         _ => {
             let mut operators = Vec::with_capacity(parts.len() - 1);
             let mut current_parent = tree.push(Opcode::Plus, 0.0, parent)?;
@@ -635,48 +760,43 @@ fn append_linear_parts(
                 operators.push(current_parent);
             }
 
-            append_part(ctx, &parts[0], Some(current_parent), tree)?;
+            append_part(&parts[0], Some(current_parent), tree)?;
             if parts.len() > 2 {
-                append_part(ctx, &parts[1], Some(current_parent), tree)?;
+                append_part(&parts[1], Some(current_parent), tree)?;
                 for (part, op) in
                     parts[2..parts.len() - 1].iter().zip(operators.iter().rev().skip(1))
                 {
-                    append_part(ctx, part, Some(*op), tree)?;
+                    append_part(part, Some(*op), tree)?;
                 }
             }
-            append_part(ctx, &parts[parts.len() - 1], Some(operators[0]), tree)
+            append_part(&parts[parts.len() - 1], Some(operators[0]), tree)
         }
     }
 }
 
-fn materialize_lowered(ctx: &mut LoweringCtx<'_>, value: LoweredExpr) -> Result<Var, SolverError> {
+fn materialize_lowered(ctx: &mut LoweringCtx, value: LoweredExpr) -> Col {
     match value {
-        LoweredExpr::Var(v) => Ok(v),
-        LoweredExpr::Linear(e) => {
-            let aux =
-                ctx.new_aux("affine", f64::NEG_INFINITY, f64::INFINITY).map_err(map_gurobi)?;
+        LoweredExpr::Var(v) => v,
+        LoweredExpr::Linear(value) => {
+            let result = ctx.new_aux("affine", f64::NEG_INFINITY, f64::INFINITY);
             let name = ctx.next_name("affine_eq");
-            let row = ctx.model.add_constr(&name, c!(aux == e)).map_err(map_gurobi)?;
-            ctx.generated.push(GeneratedConstraint::Linear(row));
-            Ok(aux)
+            ctx.recipe.definitions.push(Definition::Linear { name, result, value });
+            result
         }
-        LoweredExpr::Quadratic(e) => {
-            let aux =
-                ctx.new_aux("quadratic", f64::NEG_INFINITY, f64::INFINITY).map_err(map_gurobi)?;
+        LoweredExpr::Quadratic(value) => {
+            let result = ctx.new_aux("quadratic", f64::NEG_INFINITY, f64::INFINITY);
             let name = ctx.next_name("quadratic_eq");
-            let row = ctx.model.add_qconstr(&name, c!(aux == e)).map_err(map_gurobi)?;
-            ctx.generated.push(GeneratedConstraint::Quadratic(row));
-            Ok(aux)
+            ctx.recipe.definitions.push(Definition::Quadratic { name, result, value });
+            result
         }
     }
 }
 
-fn materialize_abs(ctx: &mut LoweringCtx<'_>, inner: ExprId) -> Result<Var, SolverError> {
+fn materialize_abs(ctx: &mut LoweringCtx, inner: ExprId) -> Result<Col, SolverError> {
     let argument = materialized_argument(ctx, inner)?;
-    let result = ctx.new_aux("abs", 0.0, f64::INFINITY).map_err(map_gurobi)?;
+    let result = ctx.new_aux("abs", 0.0, f64::INFINITY);
     let name = ctx.next_name("abs_def");
-    let generated = ctx.model.add_genconstr_abs(&name, result, argument).map_err(map_gurobi)?;
-    ctx.generated.push(GeneratedConstraint::General(generated));
+    ctx.recipe.definitions.push(Definition::Abs { name, result, argument });
     Ok(result)
 }
 
@@ -734,44 +854,38 @@ pub(crate) fn validate_supported(
 }
 
 fn materialize_extrema(
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
     children: &[ExprId],
     is_min: bool,
-) -> Result<Var, SolverError> {
+) -> Result<Col, SolverError> {
     let mut arguments = Vec::with_capacity(children.len());
     for child in children {
         let argument = materialized_argument(ctx, *child)?;
         arguments.push(argument);
     }
-    let tag = if is_min { "min" } else { "max" };
-    let result = ctx.new_aux(tag, f64::NEG_INFINITY, f64::INFINITY).map_err(map_gurobi)?;
-    let name = ctx.next_name(&format!("{tag}_def"));
-    let generated = if is_min {
-        ctx.model.add_genconstr_min(&name, result, arguments, Some(gurobi_rs::INFINITY))
-    } else {
-        ctx.model.add_genconstr_max(&name, result, arguments, Some(-gurobi_rs::INFINITY))
-    }
-    .map_err(map_gurobi)?;
-    ctx.generated.push(GeneratedConstraint::General(generated));
+    let (tag, definition) = if is_min { ("min", "min_def") } else { ("max", "max_def") };
+    let result = ctx.new_aux(tag, f64::NEG_INFINITY, f64::INFINITY);
+    let name = ctx.next_name(definition);
+    ctx.recipe.definitions.push(Definition::Extremum { name, result, arguments, is_min });
     Ok(result)
 }
 
-fn materialized_argument(ctx: &LoweringCtx<'_>, id: ExprId) -> Result<Var, SolverError> {
+fn materialized_argument(ctx: &LoweringCtx, id: ExprId) -> Result<Col, SolverError> {
     ctx.materialized.get(&id).copied().ok_or_else(|| {
         SolverError::Backend("internal: nonlinear argument was not materialized".into())
     })
 }
 
 fn materialize_shared(
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
     arena: &ExprArena,
     id: ExprId,
-) -> Result<Var, SolverError> {
+) -> Result<Col, SolverError> {
     if let Some(&result) = ctx.materialized.get(&id) {
         return Ok(result);
     }
     let result = if let Some(value) = try_quadratic(arena, id, ctx)? {
-        materialize_lowered(ctx, value)?
+        materialize_lowered(ctx, value)
     } else {
         match arena.get(id) {
             ExprNode::Unary(UnaryOp::Abs, inner) => materialize_abs(ctx, *inner)?,
@@ -786,7 +900,7 @@ fn materialize_shared(
 
 #[expect(clippy::too_many_lines)]
 fn append_tree(
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
     arena: &ExprArena,
     id: ExprId,
     parent: Option<usize>,
@@ -797,8 +911,7 @@ fn append_tree(
         if tree.materializing != Some(id)
             && let Some(&result) = ctx.materialized.get(&id)
         {
-            let index = ctx.model.var_index(&result).map_err(map_gurobi)?;
-            tree.push(Opcode::Variable, f64::from(index), parent)?;
+            tree.push_col(result, parent)?;
             continue;
         }
         match arena.get(id) {
@@ -809,9 +922,7 @@ fn append_tree(
                 tree.push(Opcode::Constant, arena.param_value(*p), parent)?;
             }
             ExprNode::Var(v) => {
-                let var = ctx.variable(*v)?;
-                let index = ctx.model.var_index(&var).map_err(map_gurobi)?;
-                tree.push(Opcode::Variable, f64::from(index), parent)?;
+                tree.push_col(ctx.variable(*v)?, parent)?;
             }
             ExprNode::Linear { coeffs, constant } => {
                 let mut terms = Vec::with_capacity(coeffs.len() + usize::from(*constant != 0.0));
@@ -822,7 +933,7 @@ fn append_tree(
                     let v = ctx.variable(var)?;
                     terms.push(LinearPart::Term(v, coeff));
                 }
-                append_linear_parts(ctx, &terms, parent, tree)?;
+                append_linear_parts(&terms, parent, tree)?;
             }
             ExprNode::Quadratic(q) => {
                 let mut next = parent;
@@ -832,8 +943,7 @@ fn append_tree(
                     tree.push(Opcode::Constant, c, Some(product))?;
                     let pair = tree.push(Opcode::Multiply, 0.0, Some(product))?;
                     for v in [a, b] {
-                        let index = ctx.model.var_index(&ctx.variable(v)?).map_err(map_gurobi)?;
-                        tree.push(Opcode::Variable, f64::from(index), Some(pair))?;
+                        tree.push_col(ctx.variable(v)?, Some(pair))?;
                     }
                     next = Some(plus);
                 }
@@ -841,7 +951,7 @@ fn append_tree(
                 for &(v, c) in q.linear() {
                     terms.push(LinearPart::Term(ctx.variable(v)?, c));
                 }
-                append_linear_parts(ctx, &terms, next, tree)?;
+                append_linear_parts(&terms, next, tree)?;
             }
             ExprNode::Unary(UnaryOp::Neg, inner) => {
                 let op = tree.push(Opcode::Uminus, 0.0, parent)?;
@@ -904,14 +1014,12 @@ fn append_tree(
             }
             ExprNode::Unary(UnaryOp::Abs, inner) => {
                 let result = materialize_abs(ctx, *inner)?;
-                let index = ctx.model.var_index(&result).map_err(map_gurobi)?;
-                tree.push(Opcode::Variable, f64::from(index), parent)?;
+                tree.push_col(result, parent)?;
             }
             ExprNode::Min(children) | ExprNode::Max(children) => {
                 let result =
                     materialize_extrema(ctx, children, matches!(arena.get(id), ExprNode::Min(_)))?;
-                let index = ctx.model.var_index(&result).map_err(map_gurobi)?;
-                tree.push(Opcode::Variable, f64::from(index), parent)?;
+                tree.push_col(result, parent)?;
             }
             ExprNode::Unary(op, _) => {
                 return Err(SolverError::UnsupportedNonlinearOperator {
@@ -930,31 +1038,24 @@ fn append_tree(
     Ok(())
 }
 
-fn native_expr(
-    ctx: &mut LoweringCtx<'_>,
-    arena: &ExprArena,
-    id: ExprId,
-) -> Result<Var, SolverError> {
-    let result = ctx.new_aux("nl", f64::NEG_INFINITY, f64::INFINITY).map_err(map_gurobi)?;
+fn native_expr(ctx: &mut LoweringCtx, arena: &ExprArena, id: ExprId) -> Result<Col, SolverError> {
+    let result = ctx.new_aux("nl", f64::NEG_INFINITY, f64::INFINITY);
     let mut tree = TreeBuilder::new(Some(id));
     append_tree(ctx, arena, id, None, &mut tree)?;
     let name = ctx.next_name("nl_def");
-    let generated = ctx
-        .model
-        .add_genconstr_nl(&name, result, &tree.opcode, &tree.data, &tree.parent)
-        .map_err(map_gurobi)?;
-    ctx.generated.push(GeneratedConstraint::General(generated));
+    let columns = std::mem::take(&mut tree.columns);
+    ctx.recipe.definitions.push(Definition::Nl { name, result, tree, columns });
     ctx.materialized.insert(id, result);
     Ok(result)
 }
 
 /// Schedule auxiliary definitions before emitting trees that reference them.
 fn materialize_dependencies(
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
     arena: &ExprArena,
     root: ExprId,
-) -> Result<Var, SolverError> {
-    let mut seen = vec![false; arena.len()];
+) -> Result<Col, SolverError> {
+    let mut seen = FxHashSet::default();
     let mut pending = vec![(root, true, false)];
     while let Some((id, required, finish)) = pending.pop() {
         if finish {
@@ -968,15 +1069,15 @@ fn materialize_dependencies(
         let general =
             matches!(node, ExprNode::Unary(UnaryOp::Abs, _) | ExprNode::Min(_) | ExprNode::Max(_));
         let leaf = matches!(node, ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Var(_));
-        let shared = ctx.reference_counts[id.index()] > 1 && !leaf;
+        let shared = ctx.reference_counts.get(&id).is_some_and(|&count| count > 1) && !leaf;
         let required = required || general || shared;
         // An earlier inline visit does not satisfy a later abs/min/max argument.
-        if std::mem::replace(&mut seen[id.index()], true) && !required {
+        if !seen.insert(id) && !required {
             continue;
         }
         if required {
             if let Some(value) = try_quadratic(arena, id, ctx)? {
-                let result = materialize_lowered(ctx, value)?;
+                let result = materialize_lowered(ctx, value);
                 ctx.materialized.insert(id, result);
                 continue;
             }
@@ -992,7 +1093,7 @@ fn materialize_dependencies(
 pub(crate) fn lower(
     arena: &ExprArena,
     id: ExprId,
-    ctx: &mut LoweringCtx<'_>,
+    ctx: &mut LoweringCtx,
 ) -> Result<LoweredExpr, SolverError> {
     if let Some(value) = try_quadratic(arena, id, ctx)? {
         return Ok(value);
@@ -1001,13 +1102,365 @@ pub(crate) fn lower(
     Ok(LoweredExpr::Var(materialize_dependencies(ctx, arena, id)?))
 }
 
-impl LoweredExpr {
-    pub(crate) fn into_expr_for_objective(self) -> gurobi_rs::expr::Expr {
-        match self {
-            Self::Linear(e) => gurobi_rs::expr::Expr::from(e),
-            Self::Quadratic(e) => gurobi_rs::expr::Expr::from(e),
-            Self::Var(v) => gurobi_rs::expr::Expr::from(v),
+impl LoweringCtx {
+    /// Lower `root` into a recipe without touching the native model. The
+    /// context's caches are cleared, keeping their capacity for the next root.
+    pub(crate) fn lower_root(
+        &mut self,
+        arena: &ExprArena,
+        root: ExprId,
+    ) -> Result<Lowered, SolverError> {
+        self.quadratic_cache.clear();
+        self.materialized.clear();
+        self.reference_counts.clear();
+        let value = lower(arena, root, self);
+        let recipe = std::mem::take(&mut self.recipe);
+        Ok(Lowered { recipe, value: value? })
+    }
+}
+
+/// Lower `root` into a recipe with a fresh context.
+pub(crate) fn lower_root(
+    arena: &ExprArena,
+    root: ExprId,
+    n_vars: usize,
+) -> Result<Lowered, SolverError> {
+    LoweringCtx::new(n_vars).lower_root(arena, root)
+}
+
+/// The comparison rows a lowered constraint body takes part in.
+#[derive(Clone, Copy)]
+pub(crate) struct RowSpec<'a> {
+    pub name: &'a str,
+    pub single: Option<(Sense, f64)>,
+    pub lower: f64,
+    pub upper: f64,
+}
+
+impl RowSpec<'_> {
+    /// Visit native rows `(name, sense, rhs)`, skipping infinite sides. A
+    /// single row keeps the constraint name; two-sided rows are suffixed `_{i}`.
+    pub(crate) fn each_row<E>(
+        &self,
+        mut f: impl FnMut(CString, Sense, f64) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<SolverError>,
+    {
+        let sides = match self.single {
+            Some(pair) => [Some(pair), None],
+            None => [Some((Sense::Ge, self.lower)), Some((Sense::Le, self.upper))],
+        };
+        for (i, (sense, rhs)) in
+            sides.into_iter().flatten().filter(|(_, rhs)| rhs.is_finite()).enumerate()
+        {
+            let name = if i == 0 && self.single.is_some() {
+                cname(self.name)?
+            } else {
+                cname(&format!("{}_{i}", self.name))?
+            };
+            f(name, sense, rhs)?;
         }
+        Ok(())
+    }
+}
+
+/// Native handles created for one lowered expression.
+pub(crate) struct Flushed {
+    /// Comparison rows from the [`RowSpec`], in its row order.
+    pub rows: Vec<GurobiRow>,
+    pub generated: Vec<GeneratedConstraint>,
+    /// Auxiliary columns, indexed by [`Col::Aux`].
+    pub variables: Vec<Var>,
+}
+
+/// How many native rows of each kind one item contributed to a chunk.
+#[derive(Clone, Copy, Default)]
+struct RowCounts {
+    /// Linear definitions followed by linear comparison rows.
+    linear: usize,
+    linear_definitions: usize,
+    /// Quadratic definitions followed by quadratic comparison rows.
+    quadratic: usize,
+    quadratic_definitions: usize,
+    general: usize,
+}
+
+/// Native buffers for a run of consecutive items.
+#[derive(Default)]
+struct NativeChunk {
+    linear: LinearRows,
+    quadratic: QuadRows,
+    general: Vec<GeneralRow>,
+    counts: Vec<RowCounts>,
+}
+
+impl Batch for NativeChunk {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.linear.append(other.linear)?;
+        self.quadratic.append(other.quadratic)?;
+        self.general.extend(other.general);
+        self.counts.extend(other.counts);
+        Ok(())
+    }
+}
+
+/// Remap one lowered item to native indices and append its rows to `chunk`.
+fn push_native(
+    chunk: &mut NativeChunk,
+    lowered: &mut Lowered,
+    spec: Option<RowSpec<'_>>,
+    name_base: u32,
+    aux_base: i32,
+) -> Result<(), SolverError> {
+    // `flush` checked that every model and auxiliary column fits in i32.
+    let column = |col: Col| -> i32 {
+        match col {
+            Col::Model(v) => i32::try_from(v).expect("checked model column"),
+            Col::Aux(k) => aux_base + i32::try_from(k).expect("checked auxiliary column"),
+        }
+    };
+    let linear = |lin: &Lin, scale: f64| {
+        lin.terms.iter().map(move |&(col, c)| (column(col), scale * c)).collect::<Vec<_>>()
+    };
+    let quadratic = |quad: &Quad, scale: f64| {
+        quad.terms
+            .iter()
+            .map(move |&(a, b, c)| (column(a), column(b), scale * c))
+            .collect::<Vec<_>>()
+    };
+
+    let (linear_start, quadratic_start, general_start) =
+        (chunk.linear.len(), chunk.quadratic.len(), chunk.general.len());
+    for definition in std::mem::take(&mut lowered.recipe.definitions) {
+        match definition {
+            Definition::Linear { name, result, value } => {
+                let terms = value.terms.iter().map(|&(col, c)| (column(col), -c));
+                chunk.linear.push(
+                    name.native(name_base)?,
+                    terms.chain(std::iter::once((column(result), 1.0))),
+                    ConstrSense::Equal,
+                    value.constant,
+                )?;
+            }
+            Definition::Quadratic { name, result, value } => {
+                let terms = value.lin.terms.iter().map(|&(col, c)| (column(col), -c));
+                chunk.quadratic.push(
+                    name.native(name_base)?,
+                    terms.chain(std::iter::once((column(result), 1.0))),
+                    value.terms.iter().map(|&(a, b, c)| (column(a), column(b), -c)),
+                    ConstrSense::Equal,
+                    value.lin.constant,
+                );
+            }
+            Definition::Abs { name, result, argument } => chunk.general.push(GeneralRow::Abs {
+                name: name.native(name_base)?,
+                result: column(result),
+                argument: column(argument),
+            }),
+            Definition::Extremum { name, result, arguments, is_min } => {
+                chunk.general.push(GeneralRow::Extremum {
+                    name: name.native(name_base)?,
+                    result: column(result),
+                    arguments: arguments.into_iter().map(column).collect(),
+                    is_min,
+                });
+            }
+            Definition::Nl { name, result, mut tree, columns } => {
+                for (position, col) in columns {
+                    tree.data[position] = f64::from(column(col));
+                }
+                chunk.general.push(GeneralRow::Nl {
+                    name: name.native(name_base)?,
+                    result: column(result),
+                    opcode: tree.opcode,
+                    data: tree.data,
+                    parent: tree.parent,
+                });
+            }
+        }
+    }
+    let linear_definitions = chunk.linear.len() - linear_start;
+    let quadratic_definitions = chunk.quadratic.len() - quadratic_start;
+
+    if let Some(spec) = spec {
+        spec.each_row(|name, sense, rhs| {
+            let sense = native_sense(sense);
+            match &lowered.value {
+                LoweredExpr::Linear(e) => {
+                    chunk.linear.push(name, linear(e, 1.0), sense, rhs - e.constant)?;
+                }
+                LoweredExpr::Var(v) => chunk.linear.push(name, [(column(*v), 1.0)], sense, rhs)?,
+                LoweredExpr::Quadratic(q) => chunk.quadratic.push(
+                    name,
+                    linear(&q.lin, 1.0),
+                    quadratic(q, 1.0),
+                    sense,
+                    rhs - q.lin.constant,
+                ),
+            }
+            Ok::<(), SolverError>(())
+        })?;
+    }
+    chunk.counts.push(RowCounts {
+        linear: chunk.linear.len() - linear_start,
+        linear_definitions,
+        quadratic: chunk.quadratic.len() - quadratic_start,
+        quadratic_definitions,
+        general: chunk.general.len() - general_start,
+    });
+    Ok(())
+}
+
+/// Native index of the first of `columns`, checking that they are contiguous
+/// and that every index up to the last one fits in Gurobi's `i32` range.
+pub(crate) fn first_native_index(
+    model: &mut gurobi_rs::Model,
+    columns: &[Var],
+) -> Result<i32, SolverError> {
+    let (Some(first), Some(last)) = (columns.first(), columns.last()) else {
+        return Ok(0);
+    };
+    // In lazy update mode (`UpdateMode=0`) new columns get a native index only
+    // after an update, and raw uploads reject pending ones.
+    if model.var_index(first) == Err(gurobi_rs::Error::ModelObjectPending) {
+        model.update().map_err(map_gurobi_err)?;
+    }
+    let first = model.var_index(first).map_err(map_gurobi_err)?;
+    let last = model.var_index(last).map_err(map_gurobi_err)?;
+    if usize::try_from(last - first).ok() != Some(columns.len() - 1) {
+        return Err(SolverError::Backend(
+            "Gurobi: auxiliary columns were not added contiguously".into(),
+        ));
+    }
+
+    // Model cols precede auxs, so this bounds every native index.
+    if last == i32::MAX {
+        return Err(SolverError::Backend("auxiliary column exceeds Gurobi's i32 range".into()));
+    }
+    Ok(first)
+}
+
+/// Upload lowered expressions.
+///
+/// Auxiliary names continue `aux_counter` in item order.
+pub(crate) fn flush(
+    model: &mut gurobi_rs::Model,
+    items: &mut [(Lowered, Option<RowSpec<'_>>)],
+    aux_counter: &mut u32,
+    split: Split,
+) -> Result<Vec<Flushed>, SolverError> {
+    let mut name_bases = Vec::with_capacity(items.len());
+    let mut aux_offsets = Vec::with_capacity(items.len());
+    let mut aux_total = 0_usize;
+    for (lowered, _) in items.iter() {
+        name_bases.push(*aux_counter);
+        *aux_counter = aux_counter.saturating_add(lowered.recipe.names);
+        aux_offsets.push(aux_total);
+        aux_total += lowered.recipe.aux.len();
+    }
+
+    let columns = chunked(items, split, |start, chunk| {
+        let mut names = Vec::new();
+        let mut bounds = Vec::new();
+        for (offset, (lowered, _)) in chunk.iter().enumerate() {
+            for aux in &lowered.recipe.aux {
+                names.push(aux.name.native(name_bases[start + offset])?);
+                bounds.push((aux.lb, aux.ub));
+            }
+        }
+        Ok((names, bounds))
+    })?;
+    let mut names = Vec::with_capacity(aux_total);
+    let (mut lb, mut ub) = (Vec::with_capacity(aux_total), Vec::with_capacity(aux_total));
+    for (chunk_names, bounds) in columns {
+        names.extend(chunk_names);
+        for (l, u) in bounds {
+            lb.push(l);
+            ub.push(u);
+        }
+    }
+    let aux = add_columns(model, &lb, &ub, &names)?;
+    let first_aux = first_native_index(model, &aux)?;
+
+    // Remap recipes to native indices and names off-thread.
+    let chunks = chunked_mut(items, split, |start, chunk| {
+        let mut native = NativeChunk::default();
+        for (offset, (lowered, spec)) in chunk.iter_mut().enumerate() {
+            let i = start + offset;
+            let aux_base = first_aux + i32::try_from(aux_offsets[i]).expect("checked column range");
+            push_native(&mut native, lowered, *spec, name_bases[i], aux_base)?;
+        }
+        Ok(native)
+    })?;
+    let native = concat(chunks)?;
+
+    let mut linear = native.linear.upload(model)?.into_iter();
+    let mut quadratic = native.quadratic.upload(model)?.into_iter();
+    let mut general = native
+        .general
+        .iter()
+        .map(|row| row.upload(model))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
+
+    let mut flushed = Vec::with_capacity(items.len());
+    for (i, counts) in native.counts.into_iter().enumerate() {
+        let mut rows = Vec::new();
+        let mut generated = Vec::new();
+        for (k, handle) in linear.by_ref().take(counts.linear).enumerate() {
+            if k < counts.linear_definitions {
+                generated.push(GeneratedConstraint::Linear(handle));
+            } else {
+                rows.push(GurobiRow::Lin(handle));
+            }
+        }
+        for (k, handle) in quadratic.by_ref().take(counts.quadratic).enumerate() {
+            if k < counts.quadratic_definitions {
+                generated.push(GeneratedConstraint::Quadratic(handle));
+            } else {
+                rows.push(GurobiRow::Quad(handle));
+            }
+        }
+        generated.extend(general.by_ref().take(counts.general).map(GeneratedConstraint::General));
+        let start = aux_offsets[i];
+        let variables = aux[start..start + items[i].0.recipe.aux.len()].to_vec();
+        flushed.push(Flushed { rows, generated, variables });
+    }
+    Ok(flushed)
+}
+
+/// Sum repeated columns of a symbolic linear expression, dropping zeros.
+pub(crate) fn merged_linear(lin: &Lin) -> Vec<(Col, f64)> {
+    let mut terms = lin.terms.clone();
+    merge_terms(&mut terms);
+    terms
+}
+
+/// Sum repeated pairs of a symbolic quadratic expression, dropping zeros.
+pub(crate) fn merged_quadratic(quad: &Quad) -> Vec<(Col, Col, f64)> {
+    let mut terms: Vec<_> = quad.terms.iter().map(|&(a, b, c)| ((a, b), c)).collect();
+    merge_terms(&mut terms);
+    terms.into_iter().map(|((a, b), c)| (a, b, c)).collect()
+}
+
+#[cfg(test)]
+impl Quad {
+    /// Rebuild a native expression over model columns, in insertion order.
+    pub(crate) fn to_native(&self, vars: &[Var]) -> gurobi_rs::expr::QuadExpr {
+        let var = |col: Col| match col {
+            Col::Model(v) => vars[v as usize],
+            Col::Aux(_) => panic!("auxiliary columns have no native handle"),
+        };
+        let mut e = gurobi_rs::expr::QuadExpr::new();
+        e.add_constant(self.lin.constant);
+        for &(v, c) in &self.lin.terms {
+            e.add_term(c, var(v));
+        }
+        for &(a, b, c) in &self.terms {
+            e.add_qterm(c, var(a), var(b));
+        }
+        e
     }
 }
 
@@ -1015,13 +1468,17 @@ impl LoweredExpr {
 mod tests {
     use super::*;
 
+    fn quiet_model(name: &str, env: &Env) -> Model {
+        let mut model = Model::with_env(name, env).unwrap();
+        model.set_param(gurobi_rs::param::OutputFlag, 0).unwrap();
+        model
+    }
+
     #[test]
     fn general_arguments_can_be_materialized_after_inline_leaf_visits() {
         let env = Env::new("").unwrap();
-        let mut model = Model::with_env("argument_order", &env).unwrap();
-        model.set_param(gurobi_rs::param::OutputFlag, 0).unwrap();
-        let var = model.add_var("x", Continuous, 0.0, 1.0, 1.0, []).unwrap();
-        let vars = [var];
+        let mut model = quiet_model("argument_order", &env);
+        model.add_var("x", Continuous, 0.0, 1.0, 1.0, []).unwrap();
         let mut arena = ExprArena::new();
         let x = arena.var(VarId(0));
         let pid = arena.new_param(-2.0);
@@ -1040,10 +1497,12 @@ mod tests {
                     });
                     let children = if reversed { [smooth, general] } else { [general, smooth] };
                     let root = arena.push(ExprNode::Add(children.to_vec().into()));
-                    let mut ctx = LoweringCtx::new(&mut model, &vars, counter);
-                    assert!(matches!(lower(&arena, root, &mut ctx).unwrap(), LoweredExpr::Var(_)));
+                    let mut ctx = LoweringCtx::new(1);
+                    let value = lower(&arena, root, &mut ctx).unwrap();
+                    assert!(matches!(value, LoweredExpr::Var(_)));
                     assert!(ctx.materialized.contains_key(&argument));
-                    counter = ctx.aux_counter;
+                    let lowered = Lowered { recipe: ctx.into_recipe(), value };
+                    flush(&mut model, &mut [(lowered, None)], &mut counter, Split::SERIAL).unwrap();
                 }
             }
         }
@@ -1053,14 +1512,8 @@ mod tests {
     #[test]
     fn mixed_polynomial_probes_retain_only_maximal_affine_regions() {
         use oximo_expr::{Expr, ExprArenaCell};
-        let env = Env::new("").unwrap();
-        let mut model = Model::with_env("affine_regions", &env).unwrap();
-        model.set_param(gurobi_rs::param::OutputFlag, 0).unwrap();
         let cell = ExprArenaCell::new(ExprArena::new());
         let vars: Vec<_> = (0..4096).map(|i| Expr::from_var(&cell, VarId(i))).collect();
-        let native_vars: Vec<_> = (0..4096)
-            .map(|i| model.add_var(&format!("x{i}"), Continuous, 0.0, 0.0, 0.0, []).unwrap())
-            .collect();
         let sum = vars
             .iter()
             .copied()
@@ -1077,7 +1530,7 @@ mod tests {
         ];
         let arena = cell.borrow();
         for (index, root) in roots.into_iter().enumerate() {
-            let mut ctx = LoweringCtx::new(&mut model, &native_vars, 0);
+            let mut ctx = LoweringCtx::new(4096);
             let value = try_quadratic(&arena, root, &mut ctx).unwrap();
             if index < 2 {
                 assert!(value.is_none());
@@ -1085,20 +1538,21 @@ mod tests {
                 let Some(LoweredExpr::Quadratic(value)) = value else {
                     panic!("quadratic plus affine sum must stay quadratic");
                 };
-                let (quad, linear) = value.into_parts();
-                assert_eq!(quad.len(), 1);
-                assert_eq!(linear.iter_terms().count(), 4096);
+                assert_eq!(value.terms.len(), 1);
+                assert_eq!(merged_linear(&value.lin).len(), 4096);
                 assert!(
-                    linear
-                        .iter_terms()
-                        .all(|(_, coefficient)| coefficient.to_bits() == 1.0_f64.to_bits())
+                    value
+                        .lin
+                        .terms
+                        .iter()
+                        .all(|&(_, coefficient)| coefficient.to_bits() == 1.0_f64.to_bits())
                 );
             }
             let retained: usize = ctx
                 .quadratic_cache
                 .values()
                 .map(|value| match value {
-                    Some(LoweredExpr::Linear(value)) => value.iter_terms().count(),
+                    Some(LoweredExpr::Linear(value)) => value.terms.len(),
                     _ => 0,
                 })
                 .sum();
@@ -1146,15 +1600,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_quadratic_sums_coalesce_repeated_pairs() {
+        let mut ctx = LoweringCtx::new(2);
+        let mut arena = ExprArena::new();
+        let (x, y) = (arena.var(VarId(0)), arena.var(VarId(1)));
+        let mut sum = arena.push(ExprNode::Mul(vec![x, y].into()));
+        let x_plus_x = arena.push(ExprNode::Add(vec![x, x].into()));
+        sum = arena.push(ExprNode::Add(vec![sum, x_plus_x].into()));
+        for _ in 0..40 {
+            sum = arena.push(ExprNode::Add(vec![sum, sum].into()));
+        }
+
+        let LoweredExpr::Quadratic(value) = lower(&arena, sum, &mut ctx).unwrap() else {
+            panic!("shared sum must stay quadratic");
+        };
+        let scale = 2.0_f64.powi(40);
+        assert_eq!(value.terms, [(Col::Model(0), Col::Model(1), scale)]);
+        assert_eq!(value.lin.terms, [(Col::Model(0), 2.0 * scale)]);
+
+        let a = Lin { terms: vec![(Col::Model(0), 1.0), (Col::Model(0), 2.0)], constant: 0.0 };
+        let product = multiply_linears(&a, &a);
+        assert_eq!(product.terms, [(Col::Model(0), Col::Model(0), 9.0)]);
+    }
+
+    #[test]
     fn deep_probes_and_auxiliary_dependencies_are_stack_safe() {
         std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(|| {
                 let env = Env::new("").unwrap();
-                let mut model = Model::with_env("deep_lowering", &env).unwrap();
-                let var = model.add_var("x", Continuous, 0.0, 0.0, 0.0, []).unwrap();
-                let vars = [var];
-                let mut ctx = LoweringCtx::new(&mut model, &vars, 0);
+                let mut model = quiet_model("deep_lowering", &env);
+                model.add_var("x", Continuous, 0.0, 0.0, 0.0, []).unwrap();
+                let mut ctx = LoweringCtx::new(1);
                 let mut arena = ExprArena::new();
                 let x = arena.var(VarId(0));
                 let one = arena.constant(1.0);
@@ -1170,13 +1647,8 @@ mod tests {
                 else {
                     panic!("deep division must stay quadratic");
                 };
-                let (terms, _) = value.into_parts();
-                assert_eq!(terms.len(), 1);
-                for ((a, b), coeff) in terms {
-                    assert_eq!((a, b), (var, var));
-                    assert_eq!(coeff, 1.0);
-                }
-                assert!(ctx.generated.is_empty());
+                assert_eq!(value.terms, [(Col::Model(0), Col::Model(0), 1.0)]);
+                assert_eq!(ctx.recipe.definitions.len(), 0);
 
                 // A failed polynomial probe must also unwind iteratively.
                 let mut negated = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
@@ -1184,14 +1656,14 @@ mod tests {
                     negated = arena.push(ExprNode::Unary(UnaryOp::Neg, negated));
                 }
                 lower(&arena, negated, &mut ctx).unwrap();
-                assert_eq!(ctx.generated.len(), 1);
+                assert_eq!(ctx.recipe.definitions.len(), 1);
 
                 let mut power = x;
                 for _ in 0..10_000 {
                     power = arena.push(ExprNode::Pow(power, three));
                 }
                 lower(&arena, power, &mut ctx).unwrap();
-                assert_eq!(ctx.generated.len(), 2);
+                assert_eq!(ctx.recipe.definitions.len(), 2);
 
                 // Alternate native general constraints and nonlinear trees.
                 let mut general = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
@@ -1208,20 +1680,90 @@ mod tests {
                     let sum = arena.push(ExprNode::Add(vec![shared, shared].into()));
                     shared = arena.push(ExprNode::Unary(UnaryOp::Sin, sum));
                 }
-                let before = ctx.generated.len();
+                let before = ctx.recipe.definitions.len();
                 let first = lower(&arena, shared, &mut ctx).unwrap();
-                assert_eq!(ctx.generated.len() - before, 2_000);
-                let before = ctx.generated.len();
+                assert_eq!(ctx.recipe.definitions.len() - before, 2_000);
+                let before = ctx.recipe.definitions.len();
                 let second = lower(&arena, shared, &mut ctx).unwrap();
-                assert_eq!(ctx.generated.len(), before);
-                match (first, second) {
+                assert_eq!(ctx.recipe.definitions.len(), before);
+                match (&first, &second) {
                     (LoweredExpr::Var(a), LoweredExpr::Var(b)) => assert_eq!(a, b),
                     _ => panic!("shared nonlinear expression must use an auxiliary variable"),
                 }
-                ctx.model.update().unwrap();
+
+                // Every recorded definition uploads against native indices.
+                let definitions = ctx.recipe.definitions.len();
+                let lowered = Lowered { recipe: ctx.into_recipe(), value: first };
+                let flushed =
+                    flush(&mut model, &mut [(lowered, None)], &mut 0, Split::SERIAL).unwrap();
+                assert_eq!(flushed[0].generated.len(), definitions);
+                model.update().unwrap();
+                let general_count: i32 = model.get_attr(gurobi_rs::attr::NumGenConstrs).unwrap();
+                assert!(general_count > 0);
             })
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn flushed_rows_keep_serial_names_and_native_indices() {
+        let env = Env::new("").unwrap();
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let y = arena.var(VarId(1));
+        let roots: Vec<_> = (0..3)
+            .map(|_| {
+                let product = arena.push(ExprNode::Mul(vec![x, y, x].into()));
+                let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, y));
+                let abs = arena.push(ExprNode::Unary(UnaryOp::Abs, x));
+                arena.push(ExprNode::Add(vec![product, exp, abs].into()))
+            })
+            .collect();
+        let upload = |split| {
+            let mut model = quiet_model("names", &env);
+            model.add_var("x", Continuous, 0.0, -1.0, 1.0, []).unwrap();
+            model.add_var("y", Continuous, 0.0, -1.0, 1.0, []).unwrap();
+            let mut items: Vec<_> = roots
+                .iter()
+                .enumerate()
+                .map(|(i, &root)| {
+                    let name = ["r0", "r1", "r2"][i];
+                    let spec =
+                        RowSpec { name, single: Some((Sense::Le, 1.0)), lower: 0.0, upper: 0.0 };
+                    (lower_root(&arena, root, 2).unwrap(), Some(spec))
+                })
+                .collect();
+            let mut counter = 5;
+            let flushed = flush(&mut model, &mut items, &mut counter, split).unwrap();
+            model.update().unwrap();
+            let names: Vec<String> = flushed
+                .iter()
+                .flat_map(|row| &row.variables)
+                .map(|v| model.get_obj_attr(gurobi_rs::attr::VarName, v).unwrap())
+                .collect();
+            let indices: Vec<i32> = flushed
+                .iter()
+                .flat_map(|row| &row.variables)
+                .map(|v| model.var_index(v).unwrap())
+                .collect();
+            (counter, names, indices)
+        };
+        let (counter, names, indices) = upload(Split::SERIAL);
+        assert_eq!(upload(Split::chunks_of(1)), (counter, names.clone(), indices.clone()));
+
+        let expected: Vec<String> = (0..3)
+            .flat_map(|row| {
+                let base = 5 + 6 * row;
+                [
+                    format!("aux_affine_{base}"),
+                    format!("aux_abs_{}", base + 2),
+                    format!("aux_nl_{}", base + 4),
+                ]
+            })
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(counter, 5 + 3 * 6);
+        assert_eq!(indices, (2..2 + i32::try_from(names.len()).unwrap()).collect::<Vec<_>>());
     }
 }

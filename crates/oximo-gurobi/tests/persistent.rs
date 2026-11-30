@@ -141,3 +141,23 @@ fn persistent_milp_objective_sweep() {
         assert!((s.objective().unwrap() - cold.objective().unwrap()).abs() < 1e-6, "v {v}");
     }
 }
+
+#[test]
+fn persistent_nonlinear_refresh_in_lazy_update_mode() {
+    let model = Model::new("lazy_refresh");
+    param!(model, price = 1.0);
+    variable!(model, x, lb = 0.0, ub = 2.0);
+    variable!(model, y, lb = 0.0, ub = 2.0);
+    constraint!(model, budget, x.exp() + (y - price).abs() <= 4.0);
+    objective!(model, Min, (x - price).abs() - y + 0.1 * y.exp());
+
+    let options = GurobiOptions::default().update_mode(0);
+    let mut solver = Gurobi.persistent();
+    for value in [1.0, 0.5, 1.5] {
+        price.set_param_value(value).unwrap();
+        let s = solver.solve(&model, &options).expect("persistent lazy solve");
+        let cold = Gurobi.solve(&model, &options).expect("cold lazy solve");
+        assert_eq!(s.termination, TerminationStatus::Optimal, "price {value}");
+        assert!((s.objective().unwrap() - cold.objective().unwrap()).abs() < 1e-3, "price {value}");
+    }
+}

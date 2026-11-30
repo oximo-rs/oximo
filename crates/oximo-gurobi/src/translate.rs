@@ -1,16 +1,17 @@
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::{AffineTerms, LoweringContext, PreparedExpressions};
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result};
+use std::ffi::CString;
 use std::time::Instant;
 
-use gurobi_rs::expr::{LinExpr, QuadExpr};
+use gurobi_rs::expr::LinExpr;
 use gurobi_rs::prelude::*;
 use oximo_core::{
     AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, IndicatorConstraintId, Model,
     ModelId, ModelKind, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
     SocForm, SosConstraint, SosConstraintId, SosType, VarId, var_name,
 };
-use oximo_expr::{ExprArena, ExprId, LinearTerms, QuadraticTerms, describe_nonlinear_term};
+use oximo_expr::{ExprId, LinearTerms, QuadraticTerms, describe_nonlinear_term};
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
     VarBoundKind,
@@ -18,8 +19,15 @@ use oximo_solver::{
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::GurobiOptions;
-use crate::nonlinear::{GeneratedConstraint, LoweredExpr, LoweringCtx, lower, validate_supported};
+use crate::nonlinear::{
+    Col, Flushed, GeneratedConstraint, Lowered, LoweredExpr, LoweringCtx, RowSpec,
+    first_native_index, flush, lower_root, merged_linear, merged_quadratic, validate_supported,
+};
 use crate::options::apply as apply_options;
+use crate::upload::{
+    Batch, LinearRows, QuadRows, RangeRows, Split, Weight, add_columns, build_batch, chunked,
+    cname, concat, model_column, name_refs, native_sense,
+};
 
 pub(crate) fn map_gurobi_err(e: gurobi_rs::Error) -> SolverError {
     SolverError::Backend(format!("Gurobi: {e}"))
@@ -272,6 +280,7 @@ impl Built {
                                 &self.vars,
                                 &mut self.aux_counter,
                                 true,
+                                Some(false),
                             )?;
                             self.constrs[id.index()] = replacement.pop().expect("one source group");
                         }
@@ -299,6 +308,7 @@ impl Built {
                                 std::slice::from_ref(source),
                                 &mut self.model,
                                 &self.vars,
+                                Some(false),
                             )?;
                             let Some(mut handle) = handles.pop() else {
                                 return Ok(false);
@@ -436,6 +446,7 @@ pub(crate) fn build_validated(
     retain_coefficients: bool,
 ) -> Result<Built, SolverError> {
     let prepared = validated.0;
+    let parallel = opts.parallel_build;
     let kind = prepared.kind();
     let nonlinear_kind = matches!(
         kind,
@@ -470,8 +481,9 @@ pub(crate) fn build_validated(
         &gurobi_vars,
         &mut aux_counter,
         retain_coefficients,
+        parallel,
     )?;
-    let soc_rows = add_soc_rows(prepared, vars, socs, &mut gurobi_model, &gurobi_vars)?;
+    let soc_rows = add_soc_rows(prepared, vars, socs, &mut gurobi_model, &gurobi_vars, parallel)?;
     let special_ordered_sets = add_sos_constraints(sos, &mut gurobi_model, &gurobi_vars)?;
     let indicator_handles =
         add_indicator_constraints(prepared, indicators, &mut gurobi_model, &gurobi_vars)?;
@@ -841,20 +853,36 @@ fn add_variables(
     gurobi_model: &mut gurobi_rs::Model,
     vars: &[ResolvedVariable],
 ) -> Result<Vec<gurobi_rs::Var>, SolverError> {
-    let specs = vars.iter().map(|v| {
-        let vtype = match v.domain {
+    let n = vars.len();
+    let (mut lb, mut ub, mut vtype) =
+        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let mut names = Vec::with_capacity(n);
+    for v in vars {
+        vtype.push(match v.domain {
             Domain::Real => VarType::Continuous,
             Domain::Integer => VarType::Integer,
             Domain::Binary => VarType::Binary,
             Domain::SemiContinuous { .. } => VarType::SemiCont,
             Domain::SemiInteger { .. } => VarType::SemiInt,
-        };
+        });
         // For a semi-continuous/semi-integer variable the gap floor (`threshold`)
         // is Gurobi's lower bound: the value is 0 or in `[lb, ub]`.
-        let floor = v.domain.semi_threshold().unwrap_or(v.lb);
-        gurobi_rs::VarSpec::new(v.name.as_str(), vtype, 0.0, floor, v.ub, [])
-    });
-    gurobi_model.add_vars(specs).map_err(map_gurobi_err)
+        lb.push(v.domain.semi_threshold().unwrap_or(v.lb));
+        ub.push(v.ub);
+        names.push(cname(v.name.as_str())?);
+    }
+    let added = gurobi_model
+        .add_vars_raw(&[], &lb, &ub, &vtype, &name_refs(&names))
+        .map_err(map_gurobi_err)?;
+
+    // Row uploads address columns by native index, which a lazy-update
+    // environment (`UpdateMode=0`) assigns only on update.
+    if let Some(first) = added.first()
+        && gurobi_model.var_index(first) == Err(gurobi_rs::Error::ModelObjectPending)
+    {
+        gurobi_model.update().map_err(map_gurobi_err)?;
+    }
+    Ok(added)
 }
 
 fn add_sos_constraints(
@@ -1006,8 +1034,9 @@ fn direct_soc_heads(rows: &[SocHandle]) -> FxHashSet<VarId> {
 }
 
 /// Add every model constraint, returning the per-constraint row handle.
-/// Batch affine rows, translate quadratic polynomials directly, and retain
-/// the general DAG lowerer for expressions containing nonlinear operators.
+///
+/// Each row family is built into plain native buffers, in parallel chunks for
+/// large families, and uploaded with a few serial calls.
 #[expect(clippy::too_many_lines)]
 fn add_constraints(
     prepared: &PreparedExpressions,
@@ -1016,23 +1045,46 @@ fn add_constraints(
     gurobi_vars: &[gurobi_rs::Var],
     aux_counter: &mut u32,
     retain_coefficients: bool,
+    parallel: Option<bool>,
 ) -> Result<Vec<ConstraintHandle>, SolverError> {
-    let arena = prepared.arena();
     struct PendingSingle<'a> {
         index: usize,
-        name: String,
+        name: &'a str,
         terms: AffineTerms<'a>,
         sense: Sense,
         rhs: f64,
     }
     struct PendingRange<'a> {
         index: usize,
-        name: String,
+        name: &'a str,
         terms: AffineTerms<'a>,
         lower: f64,
         upper: f64,
     }
 
+    /// Off-thread results for a run of consecutive non-affine rows.
+    #[derive(Default)]
+    struct NonlinearChunk<'a> {
+        quadratic: QuadRows,
+        quadratic_rows: Vec<(usize, usize)>,
+        general: Vec<(usize, Lowered, RowSpec<'a>)>,
+    }
+    impl Batch for NonlinearChunk<'_> {
+        fn append(&mut self, other: Self) -> Result<(), SolverError> {
+            self.quadratic.append(other.quadratic)?;
+            self.quadratic_rows.extend(other.quadratic_rows);
+            self.general.extend(other.general);
+            Ok(())
+        }
+    }
+
+    let arena = prepared.arena();
+    let empty = || ConstraintHandle {
+        rows: Vec::new(),
+        generated: Vec::new(),
+        variables: Vec::new(),
+        coefficients: None,
+    };
     let mut slots: Vec<Option<ConstraintHandle>> = (0..constraints.len()).map(|_| None).collect();
     let mut singles = Vec::new();
     let mut ranges = Vec::new();
@@ -1042,12 +1094,7 @@ fn add_constraints(
 
     for (index, c) in constraints.iter().enumerate() {
         if !c.active {
-            slots[index] = Some(ConstraintHandle {
-                rows: Vec::new(),
-                generated: Vec::new(),
-                variables: Vec::new(),
-                coefficients: None,
-            });
+            slots[index] = Some(empty());
             continue;
         }
         if let Some((sense, rhs)) = c.as_single() {
@@ -1055,13 +1102,7 @@ fn add_constraints(
                 if retain_coefficients {
                     coefficients[index] = Some(t.coeffs.to_vec());
                 }
-                singles.push(PendingSingle {
-                    index,
-                    name: c.name.to_string(),
-                    terms: t,
-                    sense,
-                    rhs,
-                });
+                singles.push(PendingSingle { index, name: c.name.as_str(), terms: t, sense, rhs });
             } else {
                 nonlinear.push(index);
             }
@@ -1072,7 +1113,7 @@ fn add_constraints(
                 }
                 ranges.push(PendingRange {
                     index,
-                    name: c.name.to_string(),
+                    name: c.name.as_str(),
                     terms: t,
                     lower: c.lower,
                     upper: c.upper,
@@ -1081,100 +1122,91 @@ fn add_constraints(
                 nonlinear.push(index);
             }
         } else if c.lower.is_infinite() && c.upper.is_infinite() {
-            slots[index] = Some(ConstraintHandle {
-                rows: Vec::new(),
-                generated: Vec::new(),
-                variables: Vec::new(),
-                coefficients: None,
-            });
+            slots[index] = Some(empty());
         } else {
             nonlinear.push(index);
         }
     }
 
-    let single_handles = gurobi_model
-        .add_constrs_sparse(singles.iter().map(|p| {
-            let sense = match p.sense {
-                Sense::Le => gurobi_rs::ConstrSense::Less,
-                Sense::Ge => gurobi_rs::ConstrSense::Greater,
-                Sense::Eq => gurobi_rs::ConstrSense::Equal,
-            };
-            (
-                &p.name,
-                p.terms.coeffs.iter().map(|&(v, c)| (gurobi_vars[v.index()], c)),
-                p.terms.constant,
-                sense,
-                p.rhs,
-            )
-        }))
-        .map_err(map_gurobi_err)?;
-    for (pending, handle) in singles.into_iter().zip(single_handles) {
-        slots[pending.index] = Some(ConstraintHandle {
-            rows: vec![GurobiRow::Lin(handle)],
-            generated: Vec::new(),
-            variables: Vec::new(),
-            coefficients: None,
-        });
+    model_column(gurobi_vars.len())?;
+    fn columns<'t>(terms: &'t AffineTerms<'_>) -> impl Iterator<Item = (i32, f64)> + 't {
+        let terms = terms.coeffs.iter();
+        terms.map(|&(v, c)| (i32::try_from(v.index()).expect("checked column range"), c))
     }
 
-    let range_handles = gurobi_model
-        .add_ranges_sparse(ranges.iter().map(|p| {
-            (
-                &p.name,
-                p.terms.coeffs.iter().map(|&(v, c)| (gurobi_vars[v.index()], c)),
-                p.terms.constant,
-                p.lower,
-                p.upper,
-            )
-        }))
-        .map_err(map_gurobi_err)?;
-    if !range_handles.0.is_empty() {
+    let split = Split::new(Weight::Light, singles.len(), parallel);
+    let single_rows = build_batch(&singles, split, |rows: &mut LinearRows, _, p| {
+        rows.push(
+            cname(p.name)?,
+            columns(&p.terms),
+            native_sense(p.sense),
+            p.rhs - p.terms.constant,
+        )
+    })?;
+    let single_handles = single_rows.upload(gurobi_model)?;
+    drop(single_rows);
+    for (pending, handle) in singles.iter().zip(single_handles) {
+        slots[pending.index] =
+            Some(ConstraintHandle { rows: vec![GurobiRow::Lin(handle)], ..empty() });
+    }
+
+    let split = Split::new(Weight::Light, ranges.len(), parallel);
+    let range_rows = build_batch(&ranges, split, |rows: &mut RangeRows, _, p| {
+        let (lower, upper) = (p.lower - p.terms.constant, p.upper - p.terms.constant);
+        rows.push(cname(p.name)?, columns(&p.terms), lower, upper)
+    })?;
+    let (range_variables, range_handles) = range_rows.upload(gurobi_model)?;
+    drop(range_rows);
+    if !range_handles.is_empty() {
         // Gurobi creates range slacks during update. Materialize them before
         // adding auxiliaries whose native indices appear in nonlinear trees.
         gurobi_model.update().map_err(map_gurobi_err)?;
     }
-    for ((pending, handle), variable) in
-        ranges.into_iter().zip(range_handles.1).zip(range_handles.0)
-    {
+    for ((pending, handle), variable) in ranges.iter().zip(range_handles).zip(range_variables) {
         slots[pending.index] = Some(ConstraintHandle {
             rows: vec![GurobiRow::Lin(handle)],
-            generated: Vec::new(),
             variables: vec![variable],
-            coefficients: None,
+            ..empty()
         });
     }
 
-    for index in nonlinear {
-        let c = &constraints[index];
-        if let Some(terms) = prepared.quadratic_once(c.lhs) {
-            let rows = add_sparse_quadratic_rows(
-                gurobi_model,
-                &c.name,
-                &terms,
-                gurobi_vars,
-                c.as_single(),
-                c.lower,
-                c.upper,
-            )?;
-            slots[index] = Some(ConstraintHandle {
-                rows,
-                generated: Vec::new(),
-                variables: Vec::new(),
-                coefficients: None,
-            });
-            continue;
+    let n_vars = gurobi_vars.len();
+    let split = Split::new(Weight::Heavy, nonlinear.len(), parallel);
+    let chunks = chunked(&nonlinear, split, |_, chunk| {
+        let mut out = NonlinearChunk::default();
+        let mut ctx = LoweringCtx::new(n_vars);
+        for &index in chunk {
+            let c = &constraints[index];
+            let spec = RowSpec {
+                name: c.name.as_str(),
+                single: c.as_single(),
+                lower: c.lower,
+                upper: c.upper,
+            };
+            if let Some(terms) = prepared.quadratic_once(c.lhs) {
+                let before = out.quadratic.len();
+                push_quadratic_rows(&mut out.quadratic, &terms, spec)?;
+                out.quadratic_rows.push((index, out.quadratic.len() - before));
+            } else {
+                out.general.push((index, ctx.lower_root(arena, c.lhs)?, spec));
+            }
         }
-        let (rows, generated, variables) = add_nonlinear_constraint(
-            arena,
-            c.lhs,
-            c.as_single(),
-            c.lower,
-            c.upper,
-            c.name.as_str(),
-            gurobi_model,
-            gurobi_vars,
-            aux_counter,
-        )?;
+        Ok(out)
+    })?;
+
+    let NonlinearChunk { quadratic, quadratic_rows, general } = concat(chunks)?;
+    let (general_indices, mut general): (Vec<_>, Vec<_>) =
+        general.into_iter().map(|(index, lowered, spec)| (index, (lowered, Some(spec)))).unzip();
+    let mut handles = quadratic.upload(gurobi_model)?.into_iter();
+    drop(quadratic);
+    for (index, count) in quadratic_rows {
+        let rows = handles.by_ref().take(count).map(GurobiRow::Quad).collect();
+        slots[index] = Some(ConstraintHandle { rows, ..empty() });
+    }
+    let split = Split::new(Weight::Heavy, general.len(), parallel);
+    let flushed = flush(gurobi_model, &mut general, aux_counter, split)?;
+    for (index, Flushed { rows, generated, variables }) in general_indices.into_iter().zip(flushed)
+    {
         slots[index] = Some(ConstraintHandle { rows, generated, variables, coefficients: None });
     }
 
@@ -1210,60 +1242,83 @@ fn add_soc_rows(
     socs: &[SocConstraint],
     gurobi_model: &mut gurobi_rs::Model,
     gurobi_vars: &[gurobi_rs::Var],
+    parallel: Option<bool>,
 ) -> Result<Vec<SocHandle>, SolverError> {
-    let arena = prepared.arena();
-    let mut rows = Vec::with_capacity(socs.len());
-    for (i, s) in socs.iter().enumerate().filter(|(_, c)| c.active) {
-        let affine = |root: ExprId, what: &str| {
-            prepared.linear(root).map(AffineTerms::into_owned).ok_or_else(|| {
-                SolverError::Nonlinear {
-                    location: format!("second-order cone {:?} {what}", s.name),
-                    term: describe_nonlinear_term(arena, root, &|v| var_name(vars, v))
-                        .unwrap_or_else(|| "<nonlinear>".into()),
-                }
-            })
-        };
-        let terms =
-            s.terms().iter().map(|&term| affine(term, "term")).collect::<Result<Vec<_>, _>>()?;
-        let form = SocForm { terms, head: s.head().try_map(|root| affine(root, "head"))? };
-
-        let mut lowering = SocLowering {
-            name: &s.name,
-            vars,
-            gurobi_vars,
-            links: Vec::new(),
-            direct_heads: Vec::new(),
-            head_aux: Vec::new(),
-        };
-        let mut q = QuadExpr::new();
-        match &form.head {
-            oximo_core::SocHead::Standard(t) => {
-                let (t, c) = lowering.member(gurobi_model, t, Member::Head)?;
-                q.add_qterm(-c * c, t, t);
-            }
-            oximo_core::SocHead::Rotated(u, v) => {
-                let (u, cu) = lowering.member(gurobi_model, u, Member::Head)?;
-                let (v, cv) = lowering.member(gurobi_model, v, Member::Head)?;
-                q.add_qterm(-2.0 * cu * cv, u, v);
-            }
-        }
-        for term in &form.terms {
-            let (w, c) = lowering.member(gurobi_model, term, Member::Term)?;
-            q.add_qterm(c * c, w, w);
-        }
-        let qrow =
-            gurobi_model.add_qconstr(s.name.as_str(), c!(q <= 0.0)).map_err(map_gurobi_err)?;
-        let SocLowering { links, direct_heads, head_aux, .. } = lowering;
-        rows.push(SocHandle {
-            id: SocConstraintId(u32::try_from(i).expect("SOC count overflow")),
-            quadratic: qrow,
-            links,
-            direct_heads,
-            head_aux,
-            form,
-        });
+    // Checked once so per-member column mapping cannot fail.
+    model_column(gurobi_vars.len())?;
+    let active: Vec<usize> = (0..socs.len()).filter(|&i| socs[i].active).collect();
+    if active.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(rows)
+    let split = Split::new(Weight::Heavy, active.len(), parallel);
+    let plans: Vec<SocPlan<'_>> = build_batch(&active, split, |plans: &mut Vec<_>, _, &i| {
+        plans.push(plan_soc(prepared, vars, i, &socs[i])?);
+        Ok(())
+    })?;
+
+    // Auxiliary cols.
+    let mut offsets = Vec::with_capacity(plans.len());
+    let mut aux_total = 0_usize;
+    for plan in &plans {
+        offsets.push(aux_total);
+        aux_total += plan.aux_lb.len();
+    }
+    let names: Vec<CString> = build_batch(&plans, split, |names: &mut Vec<_>, _, plan| {
+        for k in 0..plan.aux_lb.len() {
+            names.push(cname(&format!("{}_aux{k}", plan.name))?);
+        }
+        Ok(())
+    })?;
+    let lb: Vec<f64> = plans.iter().flat_map(|plan| plan.aux_lb.iter().copied()).collect();
+    let aux = add_columns(gurobi_model, &lb, &vec![INFINITY; aux_total], &names)?;
+    let first_aux = first_native_index(gurobi_model, &aux)?;
+
+    let (links, cones): (LinearRows, QuadRows) =
+        build_batch(&plans, split, |(links, cones), i, plan| {
+            let aux_base = first_aux + i32::try_from(offsets[i]).expect("checked column range");
+            push_soc_rows(links, cones, plan, aux_base)
+        })?;
+    let mut links = links.upload(gurobi_model)?.into_iter();
+    let cones = cones.upload(gurobi_model)?;
+
+    Ok(plans
+        .into_iter()
+        .zip(cones)
+        .zip(offsets)
+        .map(|((plan, quadratic), offset)| {
+            let aux = &aux[offset..offset + plan.aux_lb.len()];
+            let heads = plan.form.head.kind().head_len();
+            let head_aux = plan.members[..heads]
+                .iter()
+                .map(|&(column, _)| match column {
+                    Col::Aux(k) => Some(aux[k as usize]),
+                    Col::Model(_) => None,
+                })
+                .collect();
+            SocHandle {
+                id: SocConstraintId(u32::try_from(plan.index).expect("SOC count overflow")),
+                quadratic,
+                links: aux.iter().copied().zip(links.by_ref()).collect(),
+                direct_heads: plan.direct_heads,
+                head_aux,
+                form: plan.form,
+            }
+        })
+        .collect())
+}
+
+/// One cone with every member mapped to `coefficient * column`, before upload.
+struct SocPlan<'a> {
+    /// Position in the model's cone list.
+    index: usize,
+    name: &'a str,
+    form: SocForm,
+    /// Column and coefficient per member, heads first, as [`soc_members`] lists them.
+    members: Vec<(Col, f64)>,
+    /// Lower bound of each auxiliary column, numbered by [`Col::Aux`].
+    aux_lb: Vec<f64>,
+    /// Model variables used directly as heads.
+    direct_heads: Vec<VarId>,
 }
 
 /// The role of a cone member being mapped to a single variable.
@@ -1273,140 +1328,113 @@ enum Member {
     Term,
 }
 
-/// Per-cone state while mapping affine cone members to single variables.
-struct SocLowering<'a> {
-    name: &'a str,
-    vars: &'a [ResolvedVariable],
-    gurobi_vars: &'a [gurobi_rs::Var],
-    links: Vec<(gurobi_rs::Var, gurobi_rs::Constr)>,
-    direct_heads: Vec<VarId>,
-    head_aux: Vec<Option<gurobi_rs::Var>>,
+/// A cone's affine members: its head(s), then its terms.
+fn soc_members(form: &SocForm) -> impl Iterator<Item = (Member, &LinearTerms<'static>)> {
+    let (first, second) = match &form.head {
+        oximo_core::SocHead::Standard(t) => (t, None),
+        oximo_core::SocHead::Rotated(u, v) => (u, Some(v)),
+    };
+    std::iter::once(first)
+        .chain(second)
+        .map(|head| (Member::Head, head))
+        .chain(form.terms.iter().map(|term| (Member::Term, term)))
 }
 
-impl SocLowering<'_> {
-    /// Express `member` as `c * x` for a single Gurobi variable `x`, adding an
-    /// auxiliary `x = member` (with `x >= 0` for a head) when needed.
-    fn member(
-        &mut self,
-        model: &mut gurobi_rs::Model,
-        member: &LinearTerms<'_>,
-        role: Member,
-    ) -> Result<(gurobi_rs::Var, f64), SolverError> {
-        let head = role == Member::Head;
+/// Map cone `index`'s members to single columns.
+fn plan_soc<'a>(
+    prepared: &PreparedExpressions,
+    vars: &[ResolvedVariable],
+    index: usize,
+    s: &'a SocConstraint,
+) -> Result<SocPlan<'a>, SolverError> {
+    let arena = prepared.arena();
+    let affine = |root: ExprId, what: &str| {
+        prepared.linear(root).map(AffineTerms::into_owned).ok_or_else(|| SolverError::Nonlinear {
+            location: format!("second-order cone {:?} {what}", s.name),
+            term: describe_nonlinear_term(arena, root, &|v| var_name(vars, v))
+                .unwrap_or_else(|| "<nonlinear>".into()),
+        })
+    };
+    let terms =
+        s.terms().iter().map(|&term| affine(term, "term")).collect::<Result<Vec<_>, _>>()?;
+    let form = SocForm { terms, head: s.head().try_map(|root| affine(root, "head"))? };
+
+    let mut members = Vec::new();
+    let mut aux_lb = Vec::new();
+    let mut direct_heads = Vec::new();
+    for (role, member) in soc_members(&form) {
         if member.constant == 0.0
             && let [(var, c)] = *member.coeffs
             && c != 0.0
             && match role {
-                Member::Head => c > 0.0 && self.vars[var.index()].lb >= 0.0,
-                Member::Term => !self.direct_heads.contains(&var),
+                Member::Head => c > 0.0 && vars[var.index()].lb >= 0.0,
+                Member::Term => !direct_heads.contains(&var),
             }
         {
-            if head {
-                self.direct_heads.push(var);
-                self.head_aux.push(None);
+            if role == Member::Head {
+                direct_heads.push(var);
             }
-            return Ok((self.gurobi_vars[var.index()], c));
+            let column = u32::try_from(var.index()).expect("checked column range");
+            members.push((Col::Model(column), c));
+        } else {
+            let k = u32::try_from(aux_lb.len()).expect("SOC member count overflow");
+            aux_lb.push(if role == Member::Head { 0.0 } else { f64::NEG_INFINITY });
+            members.push((Col::Aux(k), 1.0));
         }
-        let k = self.links.len();
-        let lb = if head { 0.0 } else { f64::NEG_INFINITY };
-        let aux = model
-            .add_var(&format!("{}_aux{k}", self.name), Continuous, 0.0, lb, f64::INFINITY, [])
-            .map_err(map_gurobi_err)?;
-        let mut e = LinExpr::new();
-        e.add_term(1.0, aux);
-        for &(v, c) in member.coeffs.iter() {
-            e.add_term(-c, self.gurobi_vars[v.index()]);
-        }
-        let link = model
-            .add_constr(&format!("{}_link{k}", self.name), c!(e == member.constant))
-            .map_err(map_gurobi_err)?;
-        self.links.push((aux, link));
-        if head {
-            self.head_aux.push(Some(aux));
-        }
-        Ok((aux, 1.0))
     }
+    Ok(SocPlan { index, name: s.name.as_str(), form, members, aux_lb, direct_heads })
 }
 
-type LoweredGroup = (Vec<GurobiRow>, Vec<GeneratedConstraint>, Vec<gurobi_rs::Var>);
+/// Append a cone's `aux = member` link rows and its quadratic row.
+fn push_soc_rows(
+    links: &mut LinearRows,
+    cones: &mut QuadRows,
+    plan: &SocPlan<'_>,
+    aux_base: i32,
+) -> Result<(), SolverError> {
+    // Model columns were range-checked and auxiliaries fit after `first_aux`.
+    let model = |v: VarId| i32::try_from(v.index()).expect("checked column range");
+    let column = |col: Col| match col {
+        Col::Model(v) => i32::try_from(v).expect("checked column range"),
+        Col::Aux(k) => aux_base + i32::try_from(k).expect("checked column range"),
+    };
+    for (&(col, _), (_, member)) in plan.members.iter().zip(soc_members(&plan.form)) {
+        if let Col::Aux(k) = col {
+            // Model columns precede auxiliaries, so the row stays ordered.
+            let terms = member.coeffs.iter().map(|&(v, c)| (model(v), -c));
+            links.push(
+                cname(&format!("{}_link{k}", plan.name))?,
+                terms.chain(std::iter::once((column(col), 1.0))),
+                ConstrSense::Equal,
+                member.constant,
+            )?;
+        }
+    }
 
-#[expect(clippy::too_many_arguments)]
-fn add_nonlinear_constraint(
-    arena: &ExprArena,
-    lhs: ExprId,
-    single: Option<(Sense, f64)>,
-    lower_bound: f64,
-    upper: f64,
-    name: &str,
-    gurobi_model: &mut gurobi_rs::Model,
-    gurobi_vars: &[gurobi_rs::Var],
-    aux_counter: &mut u32,
-) -> Result<LoweredGroup, SolverError> {
-    let mut ctx = LoweringCtx::new(gurobi_model, gurobi_vars, *aux_counter);
-    let lowered = lower(arena, lhs, &mut ctx)?;
-    *aux_counter = ctx.aux_counter;
-    let generated = std::mem::take(&mut ctx.generated);
-    let variables = std::mem::take(&mut ctx.generated_variables);
-    drop(ctx);
-    let rows = add_comparison_rows(gurobi_model, name, &lowered, single, lower_bound, upper)?;
-    Ok((rows, generated, variables))
-}
-
-fn add_comparison_rows(
-    model: &mut gurobi_rs::Model,
-    name: &str,
-    value: &LoweredExpr,
-    single: Option<(Sense, f64)>,
-    lower: f64,
-    upper: f64,
-) -> Result<Vec<GurobiRow>, SolverError> {
-    let senses = single
-        .map_or_else(|| vec![(Sense::Ge, lower), (Sense::Le, upper)], |pair| vec![pair])
-        .into_iter()
-        .filter(|(_, rhs)| rhs.is_finite());
-    senses
-        .into_iter()
-        .enumerate()
-        .map(|(i, (sense, rhs))| {
-            let row_name =
-                if i == 0 && single.is_some() { name.to_string() } else { format!("{name}_{i}") };
-            match value {
-                LoweredExpr::Linear(e) => {
-                    let row = match sense {
-                        Sense::Le => model.add_constr(&row_name, c!(e.clone() <= rhs)),
-                        Sense::Ge => model.add_constr(&row_name, c!(e.clone() >= rhs)),
-                        Sense::Eq => model.add_constr(&row_name, c!(e.clone() == rhs)),
-                    }
-                    .map_err(map_gurobi_err)?;
-                    Ok(GurobiRow::Lin(row))
-                }
-                LoweredExpr::Quadratic(e) => {
-                    let row = match sense {
-                        Sense::Le => model.add_qconstr(&row_name, c!(e.clone() <= rhs)),
-                        Sense::Ge => model.add_qconstr(&row_name, c!(e.clone() >= rhs)),
-                        Sense::Eq => model.add_qconstr(&row_name, c!(e.clone() == rhs)),
-                    }
-                    .map_err(map_gurobi_err)?;
-                    Ok(GurobiRow::Quad(row))
-                }
-                LoweredExpr::Var(v) => {
-                    let row = match sense {
-                        Sense::Le => model.add_constr(&row_name, c!(v <= rhs)),
-                        Sense::Ge => model.add_constr(&row_name, c!(v >= rhs)),
-                        Sense::Eq => model.add_constr(&row_name, c!(v == rhs)),
-                    }
-                    .map_err(map_gurobi_err)?;
-                    Ok(GurobiRow::Lin(row))
-                }
-            }
-        })
-        .collect()
+    let heads = plan.form.head.kind().head_len();
+    let head = match plan.members[..heads] {
+        [(t, c)] => (column(t), column(t), -c * c),
+        [(u, cu), (v, cv)] => (column(u), column(v), -2.0 * cu * cv),
+        _ => unreachable!("a cone has one or two heads"),
+    };
+    let terms = plan.members[heads..].iter().map(|&(w, c)| (column(w), column(w), c * c));
+    cones.push(
+        cname(plan.name)?,
+        std::iter::empty(),
+        std::iter::once(head).chain(terms),
+        ConstrSense::Less,
+        0.0,
+    );
+    Ok(())
 }
 
 /// Convert canonical polynomial coefficients to a native quadratic expression.
 #[cfg(test)]
-fn quadratic_expression(terms: &QuadraticTerms, variables: &[gurobi_rs::Var]) -> QuadExpr {
-    let mut expression = QuadExpr::new();
+fn quadratic_expression(
+    terms: &QuadraticTerms,
+    variables: &[gurobi_rs::Var],
+) -> gurobi_rs::expr::QuadExpr {
+    let mut expression = gurobi_rs::expr::QuadExpr::new();
     expression.add_constant(terms.constant());
     for &(variable, coefficient) in terms.linear() {
         if coefficient != 0.0 {
@@ -1435,41 +1463,24 @@ fn sparse_quadratic_terms<'a>(
     terms.quadratic().iter().map(|&(r, c, h)| (variables[r.index()], variables[c.index()], h))
 }
 
-fn add_sparse_quadratic_rows(
-    model: &mut gurobi_rs::Model,
-    name: &str,
+/// Append native rows for a canonical polynomial constraint body, one per
+/// finite side. Model columns were range-checked by the caller.
+fn push_quadratic_rows(
+    rows: &mut QuadRows,
     terms: &QuadraticTerms,
-    variables: &[gurobi_rs::Var],
-    single: Option<(Sense, f64)>,
-    lower: f64,
-    upper: f64,
-) -> Result<Vec<GurobiRow>, SolverError> {
-    single
-        .map_or_else(|| vec![(Sense::Ge, lower), (Sense::Le, upper)], |pair| vec![pair])
-        .into_iter()
-        .filter(|(_, rhs)| rhs.is_finite())
-        .enumerate()
-        .map(|(i, (sense, rhs))| {
-            let name =
-                if i == 0 && single.is_some() { name.to_string() } else { format!("{name}_{i}") };
-            let sense = match sense {
-                Sense::Le => gurobi_rs::ConstrSense::Less,
-                Sense::Ge => gurobi_rs::ConstrSense::Greater,
-                Sense::Eq => gurobi_rs::ConstrSense::Equal,
-            };
-            model
-                .add_qconstr_sparse(
-                    &name,
-                    sparse_linear_terms(terms, variables),
-                    sparse_quadratic_terms(terms, variables),
-                    terms.constant(),
-                    sense,
-                    rhs,
-                )
-                .map(GurobiRow::Quad)
-                .map_err(map_gurobi_err)
-        })
-        .collect()
+    spec: RowSpec<'_>,
+) -> Result<(), SolverError> {
+    let column = |v: VarId| i32::try_from(v.index()).expect("checked column range");
+    spec.each_row(|name, sense, rhs| {
+        rows.push(
+            name,
+            terms.linear().iter().map(|&(v, c)| (column(v), c)),
+            terms.quadratic().iter().map(|&(r, c, h)| (column(r), column(c), h)),
+            native_sense(sense),
+            rhs - terms.constant(),
+        );
+        Ok::<(), SolverError>(())
+    })
 }
 
 #[cfg(test)]
@@ -1513,15 +1524,29 @@ fn set_objective(
         // The sparse objective API absorbs the expression offset into ObjCon.
         return Ok((0.0, Vec::new(), Vec::new()));
     }
-    let mut ctx = LoweringCtx::new(gurobi_model, gurobi_vars, *aux_counter);
-    let lowered = lower(arena, obj_expr, &mut ctx)?;
-    *aux_counter = ctx.aux_counter;
-    ctx.model
-        .set_objective(lowered.into_expr_for_objective(), gurobi_sense)
+    let mut items = [(lower_root(arena, obj_expr, gurobi_vars.len())?, None)];
+    let Flushed { generated, variables, .. } =
+        flush(gurobi_model, &mut items, aux_counter, Split::SERIAL)?
+            .pop()
+            .expect("one lowered objective");
+    let value = &items[0].0.value;
+    let var = |col: Col| match col {
+        Col::Model(v) => gurobi_vars[v as usize],
+        Col::Aux(k) => variables[k as usize],
+    };
+    let (linear, quadratic, constant) = match value {
+        LoweredExpr::Linear(e) => (merged_linear(e), Vec::new(), e.constant),
+        LoweredExpr::Quadratic(q) => (merged_linear(&q.lin), merged_quadratic(q), q.lin.constant),
+        LoweredExpr::Var(v) => (vec![(*v, 1.0)], Vec::new(), 0.0),
+    };
+    gurobi_model
+        .set_objective_sparse(
+            linear.into_iter().map(|(col, c)| (var(col), c)),
+            quadratic.into_iter().map(|(a, b, c)| (var(a), var(b), c)),
+            constant,
+            gurobi_sense,
+        )
         .map_err(map_gurobi_err)?;
-    let generated = std::mem::take(&mut ctx.generated);
-    let variables = std::mem::take(&mut ctx.generated_variables);
-    drop(ctx);
     Ok((0.0, generated, variables))
 }
 
@@ -1856,14 +1881,131 @@ pub mod benchmark_support {
         model
     }
 
+    /// Number of columns in the structured benchmark models.
+    const COLUMNS: usize = 1_000;
+
+    fn columns(model: &Model) -> Vec<oximo_expr::VariableHandle<'_>> {
+        (0..COLUMNS).map(|j| model.__var(format!("x{j}")).lb(-5.0).ub(5.0).build()).collect()
+    }
+
+    /// Affine body over `width` pseudo-randomly spread columns of row `i`.
+    fn affine<'a>(
+        xs: &[oximo_expr::VariableHandle<'a>],
+        i: usize,
+        width: usize,
+    ) -> oximo_expr::Expr<'a> {
+        (0..width)
+            .map(|k| {
+                let j = (i * 7_919 + k * 104_729) % xs.len();
+                ((k % 5) as f64 + 1.0) * xs[j]
+            })
+            .sum::<oximo_expr::Expr<'a, oximo_expr::Affine>>()
+            .into_dynamic()
+    }
+
+    /// LP with about 20 nonzeros per row: half `<=` rows and half ranges.
+    pub fn lp_dense(rows: usize) -> Model {
+        let model = Model::new("gurobi_lp_dense_bench");
+        let xs = columns(&model);
+        for i in 0..rows {
+            let body = affine(&xs, i, 20);
+            if i % 2 == 0 {
+                model.__add_constraint_auto(body.le(i as f64 + 10.0));
+            } else {
+                model.__add_constraint_interval(
+                    format!("r{i}"),
+                    body,
+                    -1.0 - i as f64,
+                    1.0 + i as f64,
+                );
+            }
+        }
+        model.__minimize(xs[0] + xs[1]);
+        model
+    }
+
+    /// QCP whose rows carry eight squares plus a cross term over spread columns.
+    pub fn qcp(rows: usize) -> Model {
+        let model = Model::new("gurobi_qcp_bench");
+        let xs = columns(&model);
+        for i in 0..rows {
+            let a = xs[i % COLUMNS];
+            let b = xs[(i * 31 + 7) % COLUMNS];
+            let squares: oximo_expr::Expr<'_> =
+                (0..8).map(|k| xs[(i * 13 + k * 101) % COLUMNS].powi(2)).sum();
+            let lhs = squares + a * b + affine(&xs, i, 8);
+            model.__add_constraint_auto(lhs.le(i as f64 + 50.0));
+        }
+        model.__minimize(xs[0] + xs[1]);
+        model
+    }
+
+    /// NLP rows mixing products, exp/log trees and abs/min auxiliaries.
+    pub fn nlp(rows: usize) -> Model {
+        let model = Model::new("gurobi_nlp_bench");
+        let xs = columns(&model);
+        for i in 0..rows {
+            let x = xs[i % COLUMNS];
+            let y = xs[(i * 31 + 7) % COLUMNS];
+            let z = xs[(i * 17 + 3) % COLUMNS];
+            let lhs = match i % 3 {
+                0 => (x * y * z).into_dynamic() + affine(&xs, i, 4),
+                1 => x.exp().into_dynamic() + (y + 6.0).log().into_dynamic() + affine(&xs, i, 4),
+                _ => x.abs().into_dynamic() + y.min(z).into_dynamic() + affine(&xs, i, 4),
+            };
+            model.__add_constraint_auto(lhs.le(i as f64 + 100.0));
+        }
+        model.__minimize(xs[0] + xs[1]);
+        model
+    }
+
+    /// Explicit cones with affine heads and a mix of single-variable and affine
+    /// terms.
+    pub fn soc(rows: usize) -> Model {
+        let model = Model::new("gurobi_soc_bench");
+        let xs = columns(&model);
+        let spread = |i: usize, width: usize| -> oximo_expr::Expr<'_, oximo_expr::Affine> {
+            (0..width)
+                .map(|k| ((k % 5) as f64 + 1.0) * xs[(i * 7_919 + k * 104_729) % COLUMNS])
+                .sum()
+        };
+        for i in 0..rows {
+            let terms = [
+                xs[i % COLUMNS] + 0.0,
+                xs[(i * 31 + 7) % COLUMNS] + 0.0,
+                spread(i, 3),
+                spread(i + 1, 4) + 1.0,
+            ];
+            let head = spread(i + 2, 3) + 50.0;
+            if i % 3 == 2 {
+                model.add_rotated_soc_constraint(
+                    format!("r{i}"),
+                    terms,
+                    head,
+                    spread(i + 3, 2) + 50.0,
+                );
+            } else {
+                model.add_soc_constraint(format!("c{i}"), terms, head);
+            }
+        }
+        model.__minimize(xs[0] + xs[1]);
+        model
+    }
+
     /// Create a Gurobi environment once for repeated translation benchmarks.
     pub fn environment() -> Result<Env, SolverError> {
         default_env()
     }
 
-    /// Translate into a fresh native Gurobi model without optimizing it.
-    pub fn translate(model: &Model, env: &Env) -> Result<usize, SolverError> {
-        let built = build(model, &GurobiOptions::default(), env)?;
+    /// Translate with an explicit parallelism override (`None` = automatic).
+    pub fn translate_with(
+        model: &Model,
+        env: &Env,
+        parallel: Option<bool>,
+    ) -> Result<usize, SolverError> {
+        let mut options = GurobiOptions::default();
+        options.parallel_build = parallel;
+        let built = build(model, &options, env)?;
         Ok(built.vars.len() + built.constrs.len() + built.soc_rows.len())
     }
 }
@@ -1938,5 +2080,105 @@ mod refresh_tests {
             vec![oximo_core::ParameterTarget::Indicator(IndicatorConstraintId(0))].into(),
         );
         assert!(!built.refresh(&prepared, &change).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+    use oximo_core::constraint::Relate;
+
+    fn mixed_model(rows: usize) -> Model {
+        let model = Model::new("parallel_equivalence");
+        let xs: Vec<_> =
+            (0..64).map(|j| model.__var(format!("x{j}")).lb(-2.0).ub(2.0).build()).collect();
+        for i in 0..rows {
+            let x = xs[i % 64];
+            let y = xs[(i * 7 + 3) % 64];
+            let z = xs[(i * 13 + 5) % 64];
+            let affine = (x + 2.0 * y - z + 0.5 * x).into_dynamic();
+            let bound = 10.0 + f64::from(u8::try_from(i % 17).unwrap());
+            match i % 7 {
+                0 => {
+                    model.__add_constraint_auto(affine.le(bound));
+                }
+                1 => {
+                    model.__add_constraint_interval(format!("range{i}"), affine, -bound, bound);
+                }
+                2 => {
+                    model.__add_constraint_auto((x.powi(2) + x * y + affine).le(bound));
+                }
+                3 => {
+                    let product = (x * y * z).into_dynamic();
+                    model.__add_constraint_auto((product.clone() + product + affine).ge(-bound));
+                }
+                4 => {
+                    let lhs = x.exp().into_dynamic() + (y + 3.0).log().into_dynamic() + affine;
+                    model.__add_constraint_auto(lhs.le(bound + 20.0));
+                }
+                5 => {
+                    let lhs = x.abs().into_dynamic() + y.min(z).into_dynamic() + affine;
+                    model.__add_constraint_auto(lhs.eq(0.25));
+                }
+                _ => {
+                    // Two-sided nonlinear row: both sides become native rows.
+                    let lhs = x.sin().into_dynamic() + affine;
+                    model.__add_constraint_interval(format!("nlrange{i}"), lhs, -bound, bound);
+                }
+            }
+        }
+        // Cones mixing direct and auxiliary heads and terms, including a term
+        // that reuses a direct head and a repeated term.
+        let heads: Vec<_> =
+            (0..8).map(|j| model.__var(format!("t{j}")).lb(0.0).ub(10.0).build()).collect();
+        for i in 0..rows / 4 {
+            let (x, y) = (xs[i % 64], xs[(i * 7 + 3) % 64]);
+            let (t, u) = (heads[i % 8], heads[(i + 3) % 8]);
+            let terms = [x + 0.0, 2.0 * y + x - 1.0, 3.0 * x, t + 0.0];
+            match i % 3 {
+                0 => drop(model.add_soc_constraint(format!("cone{i}"), terms, t)),
+                1 => drop(model.add_soc_constraint(format!("cone{i}"), terms, x + y + 5.0)),
+                _ => drop(model.add_rotated_soc_constraint(
+                    format!("cone{i}"),
+                    terms,
+                    2.0 * t,
+                    u + 1.0,
+                )),
+            }
+        }
+        model.__minimize(
+            xs.iter().map(|&x| 1.0 * x).sum::<oximo_expr::Expr<'_, oximo_expr::Affine>>(),
+        );
+        model
+    }
+
+    fn build_with(model: &Model, env: &Env, parallel: bool) -> Built {
+        let prepared = prepare_model(model).unwrap();
+        let validated = validate_prepared(model, &prepared).unwrap();
+        let options = GurobiOptions::default().parallel_build(parallel);
+        build_validated(model, &options, env, validated, true).unwrap()
+    }
+
+    #[test]
+    fn parallel_lowering_writes_the_same_native_model() {
+        let env = default_env().unwrap();
+        let model = mixed_model(3 * Weight::Light.threshold());
+        let dir = std::env::temp_dir().join(format!("oximo-gurobi-par-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        for parallel in [false, true] {
+            let mut built = build_with(&model, &env, parallel);
+            built.model.update().unwrap();
+            let path = dir.join(format!("model-{parallel}.lp"));
+            built.model.write(&path).unwrap();
+            files.push(std::fs::read_to_string(&path).unwrap());
+            for handle in &built.constrs {
+                assert!(handle.rows.len() <= 2);
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(files[0].contains("aux_nl_"), "nonlinear rows must be present");
+        assert!(files[0].contains("cone1_link"), "cone link rows must be present");
+        assert!(files[0] == files[1], "serial and parallel builds wrote different models");
     }
 }
