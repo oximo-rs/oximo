@@ -1,0 +1,577 @@
+//! Native row buffers built off the Gurobi thread and uploaded in batches.
+//!
+//! Gurobi's C API is serial, so parallelism is focused on preparing plain
+//! native buffers by using CSR-formatted rows with native column indices,
+//! NUL-terminated names, and owned quadratic or general-constraint payloads.
+
+use std::ffi::{CStr, CString};
+
+use gurobi_rs::{Constr, ConstrSense, GenConstr, QConstr, Var};
+use oximo_core::Sense;
+use oximo_solver::SolverError;
+use rayon::prelude::*;
+
+use crate::translate::map_gurobi_err;
+
+/// How expensive one item of a row family is to build off-thread.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Weight {
+    /// Affine rows, cheap to build.
+    Light,
+    /// Quadratic extraction, nonlinear lowering and cone planning.
+    Heavy,
+}
+
+impl Weight {
+    /// Item count from which the family is built on the Rayon pool.
+    pub(crate) const fn threshold(self) -> usize {
+        match self {
+            Self::Light => 1_024,
+            Self::Heavy => 256,
+        }
+    }
+
+    /// Smallest chunk worth handing to a worker.
+    const fn min_chunk(self) -> usize {
+        match self {
+            Self::Light => 256,
+            Self::Heavy => 32,
+        }
+    }
+}
+
+/// Whether, and how finely, a row family is split across the Rayon pool.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Split {
+    parallel: bool,
+    min_chunk: usize,
+}
+
+impl Split {
+    pub(crate) const SERIAL: Self = Self { parallel: false, min_chunk: usize::MAX };
+
+    /// Parallel with chunks of at least `min_chunk` items.
+    #[cfg(test)]
+    pub(crate) const fn chunks_of(min_chunk: usize) -> Self {
+        Self { parallel: true, min_chunk }
+    }
+
+    /// Split `items` items of `weight`.
+    /// `force` overrides the automatic choice.
+    pub(crate) fn new(weight: Weight, items: usize, force: Option<bool>) -> Self {
+        let parallel =
+            force.unwrap_or(items >= weight.threshold() && rayon::current_num_threads() > 1);
+
+        Self { parallel, min_chunk: weight.min_chunk() }
+    }
+
+    /// Chunk length giving each worker a few chunks to balance uneven rows.
+    fn chunk_len(self, items: usize) -> usize {
+        (items / (4 * rayon::current_num_threads())).max(self.min_chunk)
+    }
+}
+
+/// Applies f to order-preserving chunks of items, using a single chunk
+/// in serial mode or multiple chunks on the Rayon thread pool otherwise.
+///
+/// Returns the first error in item order to ensure deterministic error reporting.
+pub(crate) fn chunked<T, R, F>(items: &[T], split: Split, f: F) -> Result<Vec<R>, SolverError>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &[T]) -> Result<R, SolverError> + Sync,
+{
+    if !split.parallel || items.is_empty() {
+        return Ok(vec![f(0, items)?]);
+    }
+    let len = split.chunk_len(items.len());
+    let results: Vec<Result<R, SolverError>> =
+        items.par_chunks(len).enumerate().map(|(i, chunk)| f(i * len, chunk)).collect();
+
+    results.into_iter().collect()
+}
+
+/// [`chunked`] over mutable items, so chunks can move data out of them.
+pub(crate) fn chunked_mut<T, R, F>(
+    items: &mut [T],
+    split: Split,
+    f: F,
+) -> Result<Vec<R>, SolverError>
+where
+    T: Send,
+    R: Send,
+    F: Fn(usize, &mut [T]) -> Result<R, SolverError> + Sync,
+{
+    if !split.parallel || items.is_empty() {
+        return Ok(vec![f(0, items)?]);
+    }
+    let len = split.chunk_len(items.len());
+    let results: Vec<Result<R, SolverError>> =
+        items.par_chunks_mut(len).enumerate().map(|(i, chunk)| f(i * len, chunk)).collect();
+    results.into_iter().collect()
+}
+
+/// A buffer built per chunk and concatenated in item order.
+pub(crate) trait Batch: Default + Send {
+    /// Append `other` after `self`, preserving row order.
+    fn append(&mut self, other: Self) -> Result<(), SolverError>;
+}
+
+impl<T: Send> Batch for Vec<T> {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.extend(other);
+        Ok(())
+    }
+}
+
+impl<A: Batch, B: Batch> Batch for (A, B) {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.0.append(other.0)?;
+        self.1.append(other.1)
+    }
+}
+
+/// Concatenate per-chunk batches in order.
+pub(crate) fn concat<B: Batch>(chunks: Vec<B>) -> Result<B, SolverError> {
+    let mut chunks = chunks.into_iter();
+    let mut all = chunks.next().unwrap_or_default();
+    for chunk in chunks {
+        all.append(chunk)?;
+    }
+
+    Ok(all)
+}
+
+/// Build one batch from `items` in order, in chunks as `split` decides.
+/// `row` gets each item's position in `items`.
+pub(crate) fn build_batch<T, B, F>(items: &[T], split: Split, row: F) -> Result<B, SolverError>
+where
+    T: Sync,
+    B: Batch,
+    F: Fn(&mut B, usize, &T) -> Result<(), SolverError> + Sync,
+{
+    concat(chunked(items, split, |start, chunk| {
+        let mut batch = B::default();
+        for (offset, item) in chunk.iter().enumerate() {
+            row(&mut batch, start + offset, item)?;
+        }
+
+        Ok(batch)
+    })?)
+}
+
+pub(crate) fn cname(name: &str) -> Result<CString, SolverError> {
+    CString::new(name)
+        .map_err(|_| SolverError::Backend(format!("Gurobi: name {name:?} contains a nul byte")))
+}
+
+pub(crate) fn name_refs(names: &[CString]) -> Vec<&CStr> {
+    names.iter().map(CString::as_c_str).collect()
+}
+
+pub(crate) fn native_sense(sense: Sense) -> ConstrSense {
+    match sense {
+        Sense::Le => ConstrSense::Less,
+        Sense::Ge => ConstrSense::Greater,
+        Sense::Eq => ConstrSense::Equal,
+    }
+}
+
+/// Returns the native column index corresponding to a model variable.
+pub(crate) fn model_column(index: usize) -> Result<i32, SolverError> {
+    i32::try_from(index)
+        .map_err(|_| SolverError::Backend("variable index exceeds Gurobi's i32 range".into()))
+}
+
+fn offset(len: usize) -> Result<i32, SolverError> {
+    i32::try_from(len)
+        .map_err(|_| SolverError::Backend("row nonzeros exceed Gurobi's i32 range".into()))
+}
+
+/// Sort `(key, value)` pairs, sum repeated keys and drop zero entries.
+pub(crate) fn merge_terms<K: Ord + Copy>(terms: &mut Vec<(K, f64)>) {
+    if terms.windows(2).all(|pair| pair[0].0 < pair[1].0) && terms.iter().all(|t| t.1 != 0.0) {
+        return;
+    }
+
+    terms.sort_by_key(|&(key, _)| key);
+    terms.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1 += next.1;
+        }
+        same
+    });
+
+    terms.retain(|&(_, value)| value != 0.0);
+}
+
+/// Merge `terms` in `scratch` and return them sorted, unique and nonzero.
+fn merged<K: Ord + Copy>(
+    scratch: &mut Vec<(K, f64)>,
+    terms: impl IntoIterator<Item = (K, f64)>,
+) -> &[(K, f64)] {
+    scratch.clear();
+    scratch.extend(terms);
+    merge_terms(scratch);
+    scratch
+}
+
+/// Named sparse rows in CSR form.
+#[derive(Default)]
+struct Csr {
+    beg: Vec<i32>,
+    ind: Vec<i32>,
+    val: Vec<f64>,
+    names: Vec<CString>,
+    scratch: Vec<(i32, f64)>,
+}
+
+impl Csr {
+    fn push(
+        &mut self,
+        name: CString,
+        terms: impl IntoIterator<Item = (i32, f64)>,
+    ) -> Result<(), SolverError> {
+        self.beg.push(offset(self.ind.len())?);
+        for &(column, value) in merged(&mut self.scratch, terms) {
+            self.ind.push(column);
+            self.val.push(value);
+        }
+        self.names.push(name);
+
+        Ok(())
+    }
+
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        let base = offset(self.ind.len())?;
+        offset(self.ind.len() + other.ind.len())?;
+        self.beg.extend(other.beg.iter().map(|&start| start + base));
+        self.ind.extend(other.ind);
+        self.val.extend(other.val);
+        self.names.extend(other.names);
+
+        Ok(())
+    }
+}
+
+/// Single-sided linear rows `terms sense rhs`.
+#[derive(Default)]
+pub(crate) struct LinearRows {
+    csr: Csr,
+    sense: Vec<ConstrSense>,
+    rhs: Vec<f64>,
+}
+
+impl LinearRows {
+    pub(crate) fn len(&self) -> usize {
+        self.csr.names.len()
+    }
+
+    /// Append `terms sense rhs`, summing repeated columns.
+    pub(crate) fn push(
+        &mut self,
+        name: CString,
+        terms: impl IntoIterator<Item = (i32, f64)>,
+        sense: ConstrSense,
+        rhs: f64,
+    ) -> Result<(), SolverError> {
+        self.csr.push(name, terms)?;
+        self.sense.push(sense);
+        self.rhs.push(rhs);
+        Ok(())
+    }
+
+    /// Upload every row with one native call.
+    pub(crate) fn upload(&self, model: &mut gurobi_rs::Model) -> Result<Vec<Constr>, SolverError> {
+        if self.len() == 0 {
+            return Ok(Vec::new());
+        }
+
+        let Csr { beg, ind, val, names, .. } = &self.csr;
+        model
+            .add_constrs_csr(beg, ind, val, &self.sense, &self.rhs, &name_refs(names))
+            .map_err(map_gurobi_err)
+    }
+}
+
+impl Batch for LinearRows {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.csr.append(other.csr)?;
+        self.sense.extend(other.sense);
+        self.rhs.extend(other.rhs);
+
+        Ok(())
+    }
+}
+
+/// Linear range rows `lower <= terms <= upper`.
+#[derive(Default)]
+pub(crate) struct RangeRows {
+    csr: Csr,
+    lower: Vec<f64>,
+    upper: Vec<f64>,
+}
+
+impl RangeRows {
+    /// Append `lower <= terms <= upper`, summing repeated cols.
+    pub(crate) fn push(
+        &mut self,
+        name: CString,
+        terms: impl IntoIterator<Item = (i32, f64)>,
+        lower: f64,
+        upper: f64,
+    ) -> Result<(), SolverError> {
+        self.csr.push(name, terms)?;
+        self.lower.push(lower);
+        self.upper.push(upper);
+
+        Ok(())
+    }
+
+    /// Upload every range with one native call
+    ///
+    /// Returns slacks and rows.
+    pub(crate) fn upload(
+        &self,
+        model: &mut gurobi_rs::Model,
+    ) -> Result<(Vec<Var>, Vec<Constr>), SolverError> {
+        if self.csr.names.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Csr { beg, ind, val, names, .. } = &self.csr;
+        model
+            .add_ranges_csr(beg, ind, val, &self.lower, &self.upper, &name_refs(names))
+            .map_err(map_gurobi_err)
+    }
+}
+
+impl Batch for RangeRows {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.csr.append(other.csr)?;
+        self.lower.extend(other.lower);
+        self.upper.extend(other.upper);
+        Ok(())
+    }
+}
+
+/// Quadratic rows with merged native indices, stored as flat arrays.
+#[derive(Default)]
+pub(crate) struct QuadRows {
+    lbeg: Vec<usize>,
+    lind: Vec<i32>,
+    lval: Vec<f64>,
+    qbeg: Vec<usize>,
+    qrow: Vec<i32>,
+    qcol: Vec<i32>,
+    qval: Vec<f64>,
+    sense: Vec<ConstrSense>,
+    rhs: Vec<f64>,
+    names: Vec<CString>,
+    lscratch: Vec<(i32, f64)>,
+    qscratch: Vec<((i32, i32), f64)>,
+}
+
+impl QuadRows {
+    pub(crate) fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Append `linear + quadratic sense rhs`, summing repeated entries.
+    pub(crate) fn push(
+        &mut self,
+        name: CString,
+        linear: impl IntoIterator<Item = (i32, f64)>,
+        quadratic: impl IntoIterator<Item = (i32, i32, f64)>,
+        sense: ConstrSense,
+        rhs: f64,
+    ) {
+        self.lbeg.push(self.lind.len());
+        for &(column, value) in merged(&mut self.lscratch, linear) {
+            self.lind.push(column);
+            self.lval.push(value);
+        }
+
+        self.qbeg.push(self.qval.len());
+        let quadratic = quadratic.into_iter().map(|(row, column, value)| ((row, column), value));
+        for &((row, column), value) in merged(&mut self.qscratch, quadratic) {
+            self.qrow.push(row);
+            self.qcol.push(column);
+            self.qval.push(value);
+        }
+
+        self.sense.push(sense);
+        self.rhs.push(rhs);
+        self.names.push(name);
+    }
+
+    /// Upload every row in order.
+    pub(crate) fn upload(&self, model: &mut gurobi_rs::Model) -> Result<Vec<QConstr>, SolverError> {
+        (0..self.len())
+            .map(|i| {
+                let l = self.lbeg[i]..self.lbeg.get(i + 1).copied().unwrap_or(self.lind.len());
+                let q = self.qbeg[i]..self.qbeg.get(i + 1).copied().unwrap_or(self.qval.len());
+                model
+                    .add_qconstr_raw(
+                        &self.names[i],
+                        &self.lind[l.clone()],
+                        &self.lval[l],
+                        &self.qrow[q.clone()],
+                        &self.qcol[q.clone()],
+                        &self.qval[q],
+                        self.sense[i],
+                        self.rhs[i],
+                    )
+                    .map_err(map_gurobi_err)
+            })
+            .collect()
+    }
+}
+
+impl Batch for QuadRows {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        let (lbase, qbase) = (self.lind.len(), self.qval.len());
+        self.lbeg.extend(other.lbeg.iter().map(|&start| start + lbase));
+        self.qbeg.extend(other.qbeg.iter().map(|&start| start + qbase));
+        self.lind.extend(other.lind);
+        self.lval.extend(other.lval);
+        self.qrow.extend(other.qrow);
+        self.qcol.extend(other.qcol);
+        self.qval.extend(other.qval);
+        self.sense.extend(other.sense);
+        self.rhs.extend(other.rhs);
+        self.names.extend(other.names);
+        Ok(())
+    }
+}
+
+/// Add continuous columns with one native call, skipping it when empty.
+pub(crate) fn add_columns(
+    model: &mut gurobi_rs::Model,
+    lb: &[f64],
+    ub: &[f64],
+    names: &[CString],
+) -> Result<Vec<Var>, SolverError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let vtype = vec![gurobi_rs::VarType::Continuous; names.len()];
+    model.add_vars_raw(&[], lb, ub, &vtype, &name_refs(names)).map_err(map_gurobi_err)
+}
+
+/// One native general constraint with native column indices.
+pub(crate) enum GeneralRow {
+    Abs { name: CString, result: i32, argument: i32 },
+    Extremum { name: CString, result: i32, arguments: Vec<i32>, is_min: bool },
+    Nl { name: CString, result: i32, opcode: Vec<i32>, data: Vec<f64>, parent: Vec<i32> },
+}
+
+impl GeneralRow {
+    pub(crate) fn upload(&self, model: &mut gurobi_rs::Model) -> Result<GenConstr, SolverError> {
+        match self {
+            Self::Abs { name, result, argument } => {
+                model.add_genconstr_abs_raw(name, *result, *argument)
+            }
+            Self::Extremum { name, result, arguments, is_min: true } => {
+                model.add_genconstr_min_raw(name, *result, arguments, gurobi_rs::INFINITY)
+            }
+            Self::Extremum { name, result, arguments, is_min: false } => {
+                model.add_genconstr_max_raw(name, *result, arguments, -gurobi_rs::INFINITY)
+            }
+            Self::Nl { name, result, opcode, data, parent } => {
+                model.add_genconstr_nl_raw(name, *result, opcode, data, parent)
+            }
+        }
+        .map_err(map_gurobi_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_merge_repeated_columns_and_concatenate_in_order() {
+        let items: Vec<usize> = (0..1_000).collect();
+        let build = |parallel| {
+            let split = Split::new(Weight::Light, items.len(), Some(parallel));
+            build_batch(&items, split, |rows: &mut LinearRows, _, &i| {
+                let i32_i = i32::try_from(i).unwrap();
+                rows.push(
+                    cname(&format!("r{i}")).unwrap(),
+                    [(i32_i % 7 + 1, 1.0), (0, 2.0), (i32_i % 7 + 1, 3.0)],
+                    ConstrSense::Less,
+                    f64::from(i32_i),
+                )
+            })
+            .unwrap()
+        };
+
+        let (serial, parallel) = (build(false), build(true));
+        assert_eq!(serial.csr.beg, parallel.csr.beg);
+        assert_eq!(serial.csr.ind, parallel.csr.ind);
+        assert_eq!(serial.csr.val, parallel.csr.val);
+        assert_eq!(serial.rhs, parallel.rhs);
+        assert_eq!(serial.csr.names, parallel.csr.names);
+        assert_eq!(&serial.csr.ind[..2], &[0, 1]);
+        assert_eq!(&serial.csr.val[..2], &[2.0, 4.0]);
+        assert_eq!(serial.csr.beg[999], 2 * 999);
+    }
+
+    #[test]
+    fn quadratic_batches_merge_rows_and_keep_offsets() {
+        let mut first = QuadRows::default();
+        first.push(
+            cname("a").unwrap(),
+            [(2, 1.0), (0, 1.0), (2, 1.0)],
+            [(1, 1, 2.0)],
+            ConstrSense::Less,
+            1.0,
+        );
+        let mut second = QuadRows::default();
+        second.push(
+            cname("b").unwrap(),
+            [(1, 3.0)],
+            [(0, 1, 1.0), (0, 0, 1.0), (0, 1, 1.0)],
+            ConstrSense::Equal,
+            0.0,
+        );
+        first.append(second).unwrap();
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            (first.lbeg.as_slice(), first.lind.as_slice()),
+            ([0, 2].as_slice(), [0, 2, 1].as_slice())
+        );
+        assert_eq!(first.lval, [1.0, 2.0, 3.0]);
+        assert_eq!(first.qbeg, [0, 1]);
+        assert_eq!(
+            (first.qrow.as_slice(), first.qcol.as_slice()),
+            ([1, 0, 0].as_slice(), [1, 0, 1].as_slice())
+        );
+        assert_eq!(first.qval, [2.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn merges_keep_sorted_unique_nonzero_entries() {
+        let mut linear = vec![(3, 1.0), (1, 2.0), (3, 4.0), (2, 1.0), (2, -1.0), (4, 0.0)];
+        merge_terms(&mut linear);
+        assert_eq!(linear, [(1, 2.0), (3, 5.0)]);
+
+        let mut quadratic =
+            vec![((1, 2), 1.0), ((0, 0), 2.0), ((1, 2), 3.0), ((2, 1), 1.0), ((0, 1), 0.0)];
+        merge_terms(&mut quadratic);
+        assert_eq!(quadratic, [((0, 0), 2.0), ((1, 2), 4.0), ((2, 1), 1.0)]);
+
+        let mut ordered = vec![(0, 1.0), (5, 0.0)];
+        merge_terms(&mut ordered);
+        assert_eq!(ordered, [(0, 1.0)]);
+    }
+
+    #[test]
+    fn heavy_families_split_below_the_light_minimum() {
+        let split = Split::new(Weight::Heavy, 256, Some(true));
+        assert!(split.chunk_len(256) < 256);
+        assert_eq!(Split::new(Weight::Light, 256, Some(true)).chunk_len(256), 256);
+    }
+}

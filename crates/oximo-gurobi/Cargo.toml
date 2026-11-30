@@ -10,7 +10,7 @@ description = "Gurobi backend for oximo"
 readme = "README.md"
 
 [features]
-benchmark-support = ["dep:rayon"]
+benchmark-support = []
 
 [dependencies]
 oximo-expr.workspace = true
@@ -19,7 +19,7 @@ oximo-solver.workspace = true
 gurobi-rs.workspace = true
 rustc-hash.workspace = true
 thiserror.workspace = true
-rayon = { workspace = true, optional = true }
+rayon.workspace = true
 
 [lints]
 workspace = true
