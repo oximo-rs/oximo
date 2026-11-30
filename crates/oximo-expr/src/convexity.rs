@@ -70,6 +70,55 @@ impl QuadraticFactor {
     }
 }
 
+/// The negative part `-scale * y * z` or `-scale * t^2` of a [`RotatedQuadratic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RotatedHeads {
+    /// A cross term `y * z` on two distinct variables.
+    Product(VarId, VarId),
+    /// A square `t^2`.
+    Square(VarId),
+}
+
+impl RotatedHeads {
+    /// The two factors of the head product, `(t, t)` for a square.
+    #[must_use]
+    pub fn pair(self) -> (VarId, VarId) {
+        match self {
+            Self::Product(y, z) => (y, z),
+            Self::Square(t) => (t, t),
+        }
+    }
+}
+
+/// `x'Qx = ||F x||^2 - scale*heads` (or `-x'Qx` for the concave side), from
+/// [`QuadraticTerms::rotated_convex_factor`] or [`QuadraticTerms::rotated_concave_factor`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RotatedQuadratic {
+    factor: QuadraticFactor,
+    heads: RotatedHeads,
+    scale: f64,
+}
+
+impl RotatedQuadratic {
+    /// Rows of `F`, over variables other than the heads.
+    #[must_use]
+    pub fn factor(&self) -> &QuadraticFactor {
+        &self.factor
+    }
+
+    /// The variables of the negative head term.
+    #[must_use]
+    pub fn heads(&self) -> RotatedHeads {
+        self.heads
+    }
+
+    /// The positive `scale` of the head term.
+    #[must_use]
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+}
+
 impl QuadraticTerms {
     /// Largest block of coupled quadratic variables whose curvature is
     /// checked.
@@ -123,6 +172,83 @@ impl QuadraticTerms {
     pub fn concave_factor(&self) -> Result<Option<QuadraticFactor>, CurvatureError> {
         let mut factor = QuadraticFactor::default();
         Ok(self.semidefinite(-1.0, Some(&mut factor))?.then_some(factor))
+    }
+
+    /// Rotated-cone shape of `x'Qx`, as `||F x||^2 - scale*y*z` with
+    /// `F` a factor of a convex remainder, or `None` when there is no such shape.
+    ///
+    /// Recognized head shapes:
+    /// - one negative cross term `-scale * y * z` on two variables
+    ///   that have no other quadratic entry, [`RotatedHeads::Product`],
+    /// - one negative square `-scale * t^2` on a variable that has no other quadratic
+    ///   entry, [`RotatedHeads::Square`].
+    ///
+    /// The set `x'Qx <= 0` is a rotated cone only where both heads have the
+    /// same sign. Checking that is left to the caller.
+    ///
+    /// # Errors
+    /// Same as [`Self::is_convex`].
+    pub fn rotated_convex_factor(&self) -> Result<Option<RotatedQuadratic>, CurvatureError> {
+        self.rotated_factor(false)
+    }
+
+    /// Like [`Self::rotated_convex_factor`], for `-x'Qx`.
+    ///
+    /// # Errors
+    /// Same as [`Self::is_convex`].
+    pub fn rotated_concave_factor(&self) -> Result<Option<RotatedQuadratic>, CurvatureError> {
+        self.rotated_factor(true)
+    }
+
+    /// Rotated-cone shape of `x'Qx`, or of `-x'Qx` when `concave`.
+    fn rotated_factor(&self, concave: bool) -> Result<Option<RotatedQuadratic>, CurvatureError> {
+        let sign = if concave { -1.0 } else { 1.0 };
+        if self.quadratic().iter().all(|&(_, _, coefficient)| sign * coefficient >= 0.0) {
+            return Ok(None);
+        }
+
+        let mut entries: FxHashMap<VarId, usize> = FxHashMap::default();
+        for &(row, column, _) in self.quadratic() {
+            *entries.entry(row).or_default() += 1;
+            if row != column {
+                *entries.entry(column).or_default() += 1;
+            }
+        }
+
+        let mut head = None;
+        for (index, &(row, column, coefficient)) in self.quadratic().iter().enumerate() {
+            if sign * coefficient >= 0.0 || entries[&row] != 1 || entries[&column] != 1 {
+                continue;
+            }
+            if head.is_some() {
+                return Ok(None);
+            }
+            head = Some((index, row, column, -sign * coefficient));
+        }
+        let Some((index, row, column, scale)) = head else {
+            return Ok(None);
+        };
+
+        let remainder = self
+            .quadratic()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != index)
+            .map(|(_, &entry)| entry)
+            .collect();
+        let remainder = Self::from_canonical_parts(remainder, Vec::new(), 0.0);
+        let mut factor = QuadraticFactor::default();
+        if !remainder.semidefinite(sign, Some(&mut factor))? {
+            return Ok(None);
+        }
+
+        // Stored pairs have `row >= column`.
+        let heads = if row == column {
+            RotatedHeads::Square(row)
+        } else {
+            RotatedHeads::Product(column, row)
+        };
+        Ok(Some(RotatedQuadratic { factor, heads, scale }))
     }
 
     /// Whether `sign` times the Hessian is positive semidefinite.
@@ -450,6 +576,51 @@ mod tests {
         let rows = concave.concave_factor().unwrap().unwrap();
         assert!((factored(&rows, &[0.0, 2.0]) - 12.0).abs() < 1e-12);
         assert_eq!(chain(6).is_convex(), Ok(chain(6).convex_factor().unwrap().is_some()));
+    }
+
+    #[test]
+    fn rotated_factors_split_one_isolated_head_from_a_convex_remainder() {
+        let (x, w, y, z) = (VarId(0), VarId(1), VarId(2), VarId(3));
+        let rotated = |q: Vec<(VarId, VarId, f64)>, sign: f64| {
+            let quadratic = terms(q);
+            if sign > 0.0 {
+                quadratic.rotated_convex_factor()
+            } else {
+                quadratic.rotated_concave_factor()
+            }
+            .unwrap()
+        };
+
+        // x^2 - 3 y z.
+        let cone = vec![(x, x, 1.0), (z, y, -3.0)];
+        let found = rotated(cone.clone(), 1.0).unwrap();
+        assert_eq!((found.heads(), found.scale()), (RotatedHeads::Product(y, z), 3.0));
+        assert!((factored(found.factor(), &[2.0, 0.0, 0.0, 0.0]) - 4.0).abs() < 1e-12);
+
+        let negated = cone.iter().map(|&(a, b, c)| (a, b, -c)).collect();
+        assert_eq!(rotated(negated, -1.0), Some(found));
+        assert_eq!(rotated(cone, -1.0), None);
+
+        let block = rotated(vec![(x, x, 1.0), (w, x, -1.0), (w, w, 1.0), (z, y, -2.0)], 1.0);
+        let block = block.unwrap();
+        assert_eq!(block.heads(), RotatedHeads::Product(y, z));
+
+        let at = [1.0, 3.0, 0.0, 0.0];
+        assert!((factored(block.factor(), &at) - 7.0).abs() < 1e-12);
+
+        //`-y z`, `x^2 - 4 t^2`.
+        let hyperbolic = rotated(vec![(z, y, -1.0)], 1.0).unwrap();
+        assert!(hyperbolic.factor().is_empty());
+
+        let square = rotated(vec![(x, x, 1.0), (z, z, -4.0)], 1.0).unwrap();
+        assert_eq!((square.heads(), square.scale()), (RotatedHeads::Square(z), 4.0));
+        assert_eq!(square.heads().pair(), (z, z));
+        assert_eq!(rotated(vec![(x, x, 1.0), (z, y, 1.0)], 1.0), None, "positive bilinear");
+        assert_eq!(rotated(vec![(w, x, -1.0), (z, y, -1.0)], 1.0), None, "two heads");
+        assert_eq!(rotated(vec![(y, y, 1.0), (z, y, -1.0)], 1.0), None, "squared head");
+        assert_eq!(rotated(vec![(x, x, 1.0), (y, x, 1.0), (z, y, -1.0)], 1.0), None);
+        assert_eq!(rotated(vec![(x, x, 1.0), (w, w, -1.0), (z, y, -1.0)], 1.0), None);
+        assert_eq!(rotated(vec![(x, x, 1.0)], 1.0), None, "no head");
     }
 
     #[test]
