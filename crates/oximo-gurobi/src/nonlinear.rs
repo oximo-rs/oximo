@@ -207,6 +207,30 @@ fn add_quads(mut a: Quad, b: Quad) -> Quad {
     a
 }
 
+/// Sum repeated columns and pairs and drop zero terms.
+fn coalesce_quad(q: &mut Quad) {
+    merge_terms(&mut q.lin.terms);
+    q.terms.sort_by_key(|&(a, b, _)| (a, b));
+    q.terms.dedup_by(|next, kept| {
+        let same = (next.0, next.1) == (kept.0, kept.1);
+        if same {
+            kept.2 += next.2;
+        }
+
+        same
+    });
+
+    q.terms.retain(|&(_, _, c)| c != 0.0);
+}
+
+fn coalesce(value: &mut LoweredExpr) {
+    match value {
+        LoweredExpr::Linear(lin) => merge_terms(&mut lin.terms),
+        LoweredExpr::Quadratic(q) => coalesce_quad(q),
+        LoweredExpr::Var(_) => {}
+    }
+}
+
 fn scale_linear(mut e: Lin, k: f64) -> Lin {
     e.constant *= k;
     for (_, c) in &mut e.terms {
@@ -236,6 +260,7 @@ fn multiply_linears(a: &Lin, b: &Lin) -> Quad {
             q.terms.push((va, vb, ca * cb));
         }
     }
+    coalesce_quad(&mut q);
     q
 }
 
@@ -499,6 +524,7 @@ fn probe_quadratic_node(
                 };
                 acc = try_add(acc, value);
             }
+            coalesce(&mut acc);
             acc
         }
         ExprNode::Mul(children) => {
@@ -1571,6 +1597,30 @@ mod tests {
             assert_eq!(tree.opcode, [] as [i32; 0]);
             assert_eq!(pending.pop(), Some((ids[0], None)));
         }
+    }
+
+    #[test]
+    fn shared_quadratic_sums_coalesce_repeated_pairs() {
+        let mut ctx = LoweringCtx::new(2);
+        let mut arena = ExprArena::new();
+        let (x, y) = (arena.var(VarId(0)), arena.var(VarId(1)));
+        let mut sum = arena.push(ExprNode::Mul(vec![x, y].into()));
+        let x_plus_x = arena.push(ExprNode::Add(vec![x, x].into()));
+        sum = arena.push(ExprNode::Add(vec![sum, x_plus_x].into()));
+        for _ in 0..40 {
+            sum = arena.push(ExprNode::Add(vec![sum, sum].into()));
+        }
+
+        let LoweredExpr::Quadratic(value) = lower(&arena, sum, &mut ctx).unwrap() else {
+            panic!("shared sum must stay quadratic");
+        };
+        let scale = 2.0_f64.powi(40);
+        assert_eq!(value.terms, [(Col::Model(0), Col::Model(1), scale)]);
+        assert_eq!(value.lin.terms, [(Col::Model(0), 2.0 * scale)]);
+
+        let a = Lin { terms: vec![(Col::Model(0), 1.0), (Col::Model(0), 2.0)], constant: 0.0 };
+        let product = multiply_linears(&a, &a);
+        assert_eq!(product.terms, [(Col::Model(0), Col::Model(0), 9.0)]);
     }
 
     #[test]
