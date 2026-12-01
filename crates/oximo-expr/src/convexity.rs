@@ -397,8 +397,9 @@ fn positive_semidefinite(n: usize, a: Vec<f64>) -> bool {
 /// whose diagonal is at most about one.
 /// Returns whether `a` is semidefinite.
 ///
-/// Pivots below a tolerance relative to the unit diagonal count as zero, unless
-/// `strict`, where the tolerance is zero.
+/// Pivots below a tolerance relative to the unit diagonal count as zero.
+///
+/// With `strict`, the certificate uses no tolerance.
 fn factor_semidefinite<const ROWS: bool>(
     n: usize,
     mut a: Vec<f64>,
@@ -406,7 +407,8 @@ fn factor_semidefinite<const ROWS: bool>(
     mut row: impl FnMut(&mut dyn Iterator<Item = (usize, f64)>),
 ) -> bool {
     #[expect(clippy::cast_precision_loss, reason = "dimension is at most 512")]
-    let tolerance = if strict { 0.0 } else { 64.0 * f64::EPSILON * n as f64 };
+    let negligible = 64.0 * f64::EPSILON * n as f64;
+    let tolerance = if strict { 0.0 } else { negligible };
     let mut order: Vec<usize> = if ROWS { (0..n).collect() } else { Vec::new() };
 
     for k in 0..n {
@@ -435,7 +437,7 @@ fn factor_semidefinite<const ROWS: bool>(
             }
         }
 
-        if ROWS {
+        if ROWS && pivot > negligible {
             let root = pivot.sqrt();
             row(&mut (k..n).map(|i| (order[i], a[i * n + k] / root)).filter(|&(_, c)| c != 0.0));
         }
@@ -489,6 +491,25 @@ mod tests {
         assert!(!psd(2, &[1.0, 0.0, 0.0, -1e-6]));
         assert!(!psd(3, &[1.0, 0.0, 0.0, 0.0, 0.0, 1e-3, 0.0, 1e-3, 0.0]));
         assert!(!psd(2, &[1.0, 1.0 + 1e-10, 1.0 + 1e-10, 1.0]));
+    }
+
+    #[test]
+    fn strict_factors_certify_roundoff_pivots_without_emitting_them() {
+        let rows = |a: &[f64], strict| {
+            let mut count = 0;
+            let certified = factor_semidefinite::<true>(2, a.to_vec(), strict, |_| count += 1);
+            certified.then_some(count)
+        };
+
+        let tiny = 2f64.powi(-54);
+        let positive = [1.0, 0.5, 0.5, 0.25 + tiny];
+        assert_eq!(rows(&positive, true), Some(1));
+        assert_eq!(rows(&positive, false), Some(1));
+
+        let negative = [1.0, 0.5, 0.5, 0.25 - tiny];
+        assert_eq!(rows(&negative, true), None);
+        assert_eq!(rows(&negative, false), Some(1));
+        assert_eq!(rows(&[1.0, 0.5, 0.5, 1.0], true), Some(2));
     }
 
     #[test]
