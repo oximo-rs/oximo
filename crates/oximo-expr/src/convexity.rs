@@ -138,7 +138,7 @@ impl QuadraticTerms {
     /// [`CurvatureError::Hessian`] when doubling a square coefficient
     /// overflows.
     pub fn is_convex(&self) -> Result<bool, CurvatureError> {
-        self.semidefinite(1.0, None)
+        self.semidefinite(1.0, None, false)
     }
 
     /// Whether the polynomial is concave, that is, whether its negation is
@@ -147,7 +147,7 @@ impl QuadraticTerms {
     /// # Errors
     /// Same as [`Self::is_convex`].
     pub fn is_concave(&self) -> Result<bool, CurvatureError> {
-        self.semidefinite(-1.0, None)
+        self.semidefinite(-1.0, None, false)
     }
 
     /// Rows with `sum_k (f_k'x)^2 = x'Qx` for the quadratic part, or `None`
@@ -162,7 +162,7 @@ impl QuadraticTerms {
     /// Same as [`Self::is_convex`].
     pub fn convex_factor(&self) -> Result<Option<QuadraticFactor>, CurvatureError> {
         let mut factor = QuadraticFactor::default();
-        Ok(self.semidefinite(1.0, Some(&mut factor))?.then_some(factor))
+        Ok(self.semidefinite(1.0, Some(&mut factor), false)?.then_some(factor))
     }
 
     /// Like [`Self::convex_factor`], for `-x'Qx`.
@@ -171,7 +171,7 @@ impl QuadraticTerms {
     /// Same as [`Self::is_convex`].
     pub fn concave_factor(&self) -> Result<Option<QuadraticFactor>, CurvatureError> {
         let mut factor = QuadraticFactor::default();
-        Ok(self.semidefinite(-1.0, Some(&mut factor))?.then_some(factor))
+        Ok(self.semidefinite(-1.0, Some(&mut factor), false)?.then_some(factor))
     }
 
     /// Rotated-cone shape of `x'Qx`, as `||F x||^2 - scale*y*z` with
@@ -238,7 +238,7 @@ impl QuadraticTerms {
             .collect();
         let remainder = Self::from_canonical_parts(remainder, Vec::new(), 0.0);
         let mut factor = QuadraticFactor::default();
-        if !remainder.semidefinite(sign, Some(&mut factor))? {
+        if !remainder.semidefinite(sign, Some(&mut factor), true)? {
             return Ok(None);
         }
 
@@ -252,10 +252,13 @@ impl QuadraticTerms {
     }
 
     /// Whether `sign` times the Hessian is positive semidefinite.
+    ///
+    /// `strict` certifies coupled blocks without the numerical tolerance.
     fn semidefinite(
         &self,
         sign: f64,
         mut factor: Option<&mut QuadraticFactor>,
+        strict: bool,
     ) -> Result<bool, CurvatureError> {
         let mut index: FxHashMap<VarId, usize> = FxHashMap::default();
         let mut variables = Vec::new();
@@ -328,10 +331,10 @@ impl QuadraticTerms {
             }
 
             let semidefinite = match factor.as_deref_mut() {
-                Some(factor) => factor_semidefinite::<true>(n, matrix, |row| {
+                Some(factor) => factor_semidefinite::<true>(n, matrix, strict, |row| {
                     factor.push_row(row.map(|(k, c)| (variables[members[k]], c * scale[k] * half)));
                 }),
-                None => positive_semidefinite(n, matrix),
+                None => factor_semidefinite::<false>(n, matrix, strict, |_| {}),
             };
             if !semidefinite {
                 return Ok(false);
@@ -385,20 +388,25 @@ fn blocks(n: usize, cross: &[Entry]) -> Vec<Block> {
     result
 }
 
+#[cfg(test)]
 fn positive_semidefinite(n: usize, a: Vec<f64>) -> bool {
-    factor_semidefinite::<false>(n, a, |_| {})
+    factor_semidefinite::<false>(n, a, false, |_| {})
 }
 
 /// Symmetric elimination with diagonal pivoting on a dense row-major matrix
 /// whose diagonal is at most about one.
 /// Returns whether `a` is semidefinite.
+///
+/// Pivots below a tolerance relative to the unit diagonal count as zero, unless
+/// `strict`, where the tolerance is zero.
 fn factor_semidefinite<const ROWS: bool>(
     n: usize,
     mut a: Vec<f64>,
+    strict: bool,
     mut row: impl FnMut(&mut dyn Iterator<Item = (usize, f64)>),
 ) -> bool {
     #[expect(clippy::cast_precision_loss, reason = "dimension is at most 512")]
-    let tolerance = 64.0 * f64::EPSILON * n as f64;
+    let tolerance = if strict { 0.0 } else { 64.0 * f64::EPSILON * n as f64 };
     let mut order: Vec<usize> = if ROWS { (0..n).collect() } else { Vec::new() };
 
     for k in 0..n {
@@ -621,6 +629,14 @@ mod tests {
         assert_eq!(rotated(vec![(x, x, 1.0), (y, x, 1.0), (z, y, -1.0)], 1.0), None);
         assert_eq!(rotated(vec![(x, x, 1.0), (w, w, -1.0), (z, y, -1.0)], 1.0), None);
         assert_eq!(rotated(vec![(x, x, 1.0)], 1.0), None, "no head");
+
+        let singular = vec![(x, x, 1.0), (w, x, -2.0), (w, w, 1.0), (z, y, -1.0)];
+        assert!(rotated(singular, 1.0).is_some());
+
+        let near = vec![(x, x, 1.0), (w, x, 2.0 * (1.0 + 1e-15)), (w, w, 1.0)];
+        assert_eq!(terms(near.clone()).is_convex(), Ok(true));
+        let near_cone = near.into_iter().chain([(z, y, -1.0)]).collect();
+        assert_eq!(rotated(near_cone, 1.0), None, "negative pivot within the tolerance");
     }
 
     #[test]
