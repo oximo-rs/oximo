@@ -1383,6 +1383,37 @@ fn zero_bound_mass_balances_allow_source_scaled_roundoff() {
 }
 
 #[test]
+fn homogeneous_quadratic_rows_reject_lost_precision() {
+    for (quadratic, equality) in [
+        (HullQuadratic::Homogeneous, true),
+        (HullQuadratic::Conic(HullConeForm::Explicit), true),
+        (HullQuadratic::Conic(HullConeForm::Explicit), false),
+    ] {
+        let model = Model::new("lost unit in quadratic row");
+        variable!(model, -1e16 <= x <= 1e16);
+        variable!(model, -2.0 <= z <= 2.0);
+        variable!(model, -2.0 <= w <= 2.0);
+        boolean_variable!(model, active);
+        if equality {
+            disjunct_constraint!(model, active, x + z + w * w == 0.0);
+        } else {
+            disjunct_constraint!(model, active, x + z - w * w <= 0.0);
+        }
+
+        let hull = Hull::default().with_quadratic(quadratic);
+        let options = GdpReformulationOptions::new(hull)
+            .with_hull_reference_coordinates([(x, 1e16), (z, 1.0)]);
+        let before = (model.num_variables(), model.num_constraints(), model.arena().len());
+        let result = model.reformulate_gdp(options);
+        assert!(
+            matches!(result, Err(GdpError::HullRowPrecisionLoss { .. })),
+            "{quadratic:?} equality={equality}"
+        );
+        assert_eq!(before, (model.num_variables(), model.num_constraints(), model.arena().len()));
+    }
+}
+
+#[test]
 fn zero_bound_roundoff_allowance_does_not_scale_with_references() {
     let model = Model::new("lost unit in zero-bound equation");
 

@@ -1711,6 +1711,7 @@ impl Compiler<'_> {
                     }
                 }
 
+                self.side_affine(&mut transformed, terms, substitution, bound, diagnostic)?;
                 let expansion = reference_expansion(terms, residual, substitution, bound)?;
                 let mut products = quadratic.clone();
                 products.multiply(guard, &expansion, 1.0);
