@@ -290,8 +290,8 @@ impl QuadraticTerms {
             return Ok(false);
         }
 
-        // `x'Qx = x'Hx / 2`.
-        let half = std::f64::consts::FRAC_1_SQRT_2;
+        // `x'Qx = x'Hx / 2`, so a factor row scales by `sqrt(d / 2)`.
+        let member = |d: f64| (d * 0.5).sqrt();
         if let Some(factor) = factor.as_deref_mut() {
             let mut coupled = vec![false; diagonal.len()];
             for &(i, j, _) in &cross {
@@ -300,7 +300,7 @@ impl QuadraticTerms {
             }
             for (i, &d) in diagonal.iter().enumerate() {
                 if !coupled[i] {
-                    factor.push_row([(variables[i], d.sqrt() * half)]);
+                    factor.push_row([(variables[i], member(d))]);
                 }
             }
         }
@@ -314,9 +314,11 @@ impl QuadraticTerms {
             // Scale to a unit diagonal.
             let mut local = FxHashMap::default();
             let mut scale = Vec::with_capacity(n);
+            let mut row_scale = Vec::with_capacity(n);
             for (k, &i) in members.iter().enumerate() {
                 local.insert(i, k);
                 scale.push(diagonal[i].sqrt());
+                row_scale.push(member(diagonal[i]));
             }
 
             let mut matrix = vec![0.0; n * n];
@@ -332,7 +334,7 @@ impl QuadraticTerms {
 
             let semidefinite = match factor.as_deref_mut() {
                 Some(factor) => factor_semidefinite::<true>(n, matrix, strict, |row| {
-                    factor.push_row(row.map(|(k, c)| (variables[members[k]], c * scale[k] * half)));
+                    factor.push_row(row.map(|(k, c)| (variables[members[k]], c * row_scale[k])));
                 }),
                 None => factor_semidefinite::<false>(n, matrix, strict, |_| {}),
             };
@@ -600,6 +602,14 @@ mod tests {
 
         let negated = terms(vec![(VarId(0), VarId(0), -3.0), (VarId(0), VarId(1), 1.0)]);
         assert_eq!(negated.concave_factor().unwrap(), None, "coupling through a zero diagonal");
+
+        for (c, root) in [(1.0, 1.0), (4.0, 2.0), (0.25, 0.5), (2.0, 2f64.sqrt())] {
+            let rows = terms(vec![(VarId(0), VarId(0), c)]).convex_factor().unwrap().unwrap();
+            assert_eq!(rows.row(0), [(VarId(0), root)], "c={c}");
+        }
+        let rotated = terms(vec![(VarId(0), VarId(0), 1.0), (VarId(2), VarId(1), -1.0)]);
+        let rotated = rotated.rotated_convex_factor().unwrap().unwrap();
+        assert_eq!(rotated.factor().row(0), [(VarId(0), 1.0)], "x^2 - y z");
 
         let concave = terms(vec![(VarId(1), VarId(1), -3.0)]);
         let rows = concave.concave_factor().unwrap().unwrap();
