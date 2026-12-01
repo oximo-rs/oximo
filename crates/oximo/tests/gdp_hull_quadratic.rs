@@ -62,6 +62,55 @@ fn solve_disks(
     }
 }
 
+/// Choose between the hyperbolic region `y z >= 4` and the rotated cone
+/// `x^2 <= y z, x >= 1`, whose Hulls are rotated cones themselves.
+fn solve_rotated(
+    hull: Hull,
+    reference: Option<f64>,
+    solve: impl Fn(&Model, GdpReformulationOptions) -> SolverResult,
+) {
+    for maximize in [true, false] {
+        let model = Model::new("rotated cones");
+
+        variable!(model, 0.0 <= x <= 4.0);
+        variable!(model, 0.0 <= y <= 4.0);
+        variable!(model, 0.0 <= z <= 4.0);
+        let hyperbola = disjunct!(model, hyperbola, |d| {
+            constraint!(d, y * z >= 4.0);
+        });
+        let cone = disjunct!(model, cone, |d| {
+            constraint!(d, x * x <= y * z);
+            constraint!(d, x >= 1.0);
+        });
+        disjunction!(model, [hyperbola, cone]);
+        if maximize {
+            objective!(model, Max, x - 0.1 * y - 0.1 * z);
+        } else {
+            objective!(model, Min, y + z);
+        }
+
+        let mut options = GdpReformulationOptions::new(hull);
+        if let Some(r) = reference {
+            options = options.with_hull_reference_coordinate(x, r);
+        }
+
+        let result = solve(&model, options);
+        assert_eq!(result.termination, TerminationStatus::Optimal);
+
+        let report = &model.gdp_reformulations()[0];
+        if hull.quadratic() != HullQuadratic::Homogeneous {
+            assert!(report.hull_quadratic_fallbacks.is_empty(), "{hull:?}");
+        }
+
+        let value = |v| result.value_of(v).unwrap().unwrap();
+        let objective =
+            if maximize { value(x) - 0.1 * value(y) - 0.1 * value(z) } else { value(y) + value(z) };
+        let (expected, chosen) = if maximize { (3.6, hyperbola) } else { (2.0, cone) };
+        assert!((objective - expected).abs() < 1e-4, "{hull:?}: {objective} vs {expected}");
+        assert_eq!(result.boolean_value_of(chosen).unwrap(), Some(true));
+    }
+}
+
 #[cfg(feature = "gurobi")]
 mod gurobi {
     use super::*;
@@ -74,6 +123,17 @@ mod gurobi {
             solve_disks(hull, None, |model, options| {
                 Gurobi.with_gdp(options).solve(model, &GurobiOptions::default()).unwrap()
             });
+        }
+    }
+
+    #[test]
+    fn gurobi_solves_rotated_cone_hulls() {
+        for hull in exact_hulls() {
+            for reference in [None, Some(0.5)] {
+                solve_rotated(hull, reference, |model, options| {
+                    Gurobi.with_gdp(options).solve(model, &GurobiOptions::default()).unwrap()
+                });
+            }
         }
     }
 
@@ -97,6 +157,18 @@ mod baron {
     use std::time::Duration;
 
     #[test]
+    fn baron_solves_rotated_cone_hulls() {
+        for hull in exact_hulls() {
+            solve_rotated(hull, Some(0.5), |model, options| {
+                Baron::new()
+                    .with_gdp(options)
+                    .solve(model, &BaronOptions::default().time_limit(Duration::from_secs(60)))
+                    .unwrap()
+            });
+        }
+    }
+
+    #[test]
     fn baron_solves_exact_quadratic_hulls() {
         for hull in exact_hulls() {
             solve_disks(hull, Some(0.5), |model, options| {
@@ -116,6 +188,17 @@ mod scip {
     use oximo::solvers::Scip;
 
     #[test]
+    fn scip_solves_rotated_cone_hulls() {
+        for hull in exact_hulls() {
+            for reference in [None, Some(0.5)] {
+                solve_rotated(hull, reference, |model, options| {
+                    Scip::default().with_gdp(options).solve(model, &ScipOptions::default()).unwrap()
+                });
+            }
+        }
+    }
+
+    #[test]
     fn scip_solves_exact_quadratic_hulls() {
         for hull in exact_hulls() {
             for reference in [None, Some(0.5)] {
@@ -132,6 +215,17 @@ mod mosek {
     use super::*;
     use oximo::MosekOptions;
     use oximo::solvers::Mosek;
+
+    #[test]
+    fn mosek_solves_rotated_cone_hulls() {
+        for hull in &exact_hulls()[1..] {
+            for reference in [None, Some(0.5)] {
+                solve_rotated(*hull, reference, |model, options| {
+                    Mosek.with_gdp(options).solve(model, &MosekOptions::default()).unwrap()
+                });
+            }
+        }
+    }
 
     #[test]
     fn mosek_solves_conic_hulls() {

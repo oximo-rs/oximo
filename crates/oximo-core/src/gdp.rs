@@ -695,6 +695,22 @@ pub enum GdpHullQuadraticFallbackReason {
     CurvatureDimension,
     /// No finite epigraph bound over the effective box (conic only).
     UnboundedEpigraph,
+    /// A rotated-cone representation whose head expressions can have
+    /// opposite signs over the effective variable bounds (conic only).
+    NegativeConeHead,
+    /// A rotated-cone representation whose head shift or constant cannot be
+    /// represented exactly in floating-point arithmetic (conic only).
+    InexactConeShape,
+    /// A rotated-cone representation with a linear term involving a variable
+    /// in the convex part, requiring completion of the square (conic only).
+    ConeMemberLinearTerm,
+    /// A rotated-cone representation of the form `||Fx||^2 - 2uv + k <= 0`
+    /// with `k < 0`, which violates the convexity requirements (conic only).
+    NegativeConeConstant,
+    /// An equality constraint that cannot be represented exactly by the
+    /// cone, since the conic inequality would admit additional feasible points
+    /// that do not satisfy the equality (conic only).
+    Equality,
 }
 
 /// A source row, or one of its sides, that fell back from the requested

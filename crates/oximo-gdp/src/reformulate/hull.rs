@@ -33,10 +33,12 @@ use oximo_core::{
 };
 use oximo_expr::{
     AffineResidual, CurvatureError, EvalContext, LinearTerms, ParamId, QuadraticFactor,
-    QuadraticTerms, SignedExpr, evaluate, extract_linear, split_affine, split_linear,
+    QuadraticTerms, RotatedHeads, RotatedQuadratic, SignedExpr, evaluate, extract_linear,
+    split_affine, split_linear,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 /// All private-arena appends pass through a checked node budget.
@@ -1624,36 +1626,17 @@ impl Compiler<'_> {
         settings: Hull,
     ) -> Result<Vec<Row>, GdpError> {
         let cone_form = settings.cone_form();
-        let mut merged: Vec<_> = terms.coeffs.iter().chain(residual.linear()).copied().collect();
-        merged.sort_unstable_by_key(|(v, _)| v.index());
-        merged.dedup_by(|later, kept| {
-            let same = later.0 == kept.0;
-            if same {
-                kept.1 += later.1;
-            }
-            same
-        });
-        merged.retain(|&(_, c)| c != 0.0);
-
+        let (merged, exact_merge) = merged_linear(terms, residual);
         let constant = terms.constant + residual.constant();
+        let exact_merge = exact_merge && exact_sum(terms.constant, residual.constant()).is_some();
         if !constant.is_finite() || merged.iter().any(|(_, c)| !c.is_finite()) {
             return Err(GdpError::NumericOverflow);
         }
         let terms = &LinearTerms::owned(merged, constant);
 
         let guard = &substitution.guard;
-        let lifted: FxHashMap<VarId, Linear> = terms
-            .coeffs
-            .iter()
-            .map(|&(v, _)| v)
-            .chain(residual.variables())
-            .map(|v| (v, lifted(substitution, v)))
-            .collect();
-
-        let mut transformed = guard.clone().scaled(terms.constant);
-        for &(v, c) in terms.coeffs.iter() {
-            transformed = transformed.add(lifted[&v].clone().scaled(c));
-        }
+        // The affine part in unshifted copies, built only for the sides that use it.
+        let mut transformed = None;
 
         // Cancelled or hidden affine terms where the exact affine Hull applies.
         let affine_only = residual.quadratic().is_empty();
@@ -1673,16 +1656,11 @@ impl Compiler<'_> {
         for (bound, lower, upper) in sides(row.lower, row.upper) {
             self.plan.record_row_expansions(1)?;
             let side = if lower.is_finite() { BoundSide::Lower } else { BoundSide::Upper };
-            let affine = checked_affine(
-                &mut self.arena,
-                transformed.clone().add(guard.clone().scaled(-bound)),
-                terms,
-                substitution,
-                bound,
-                (&row.name, side, row.roundoff),
-            )?;
+            let diagnostic = (&row.name, side, row.roundoff);
 
             let body = if affine_only {
+                let affine =
+                    self.side_affine(&mut transformed, terms, substitution, bound, diagnostic)?;
                 self.arena.affine_body(affine)?
             } else {
                 let sign = match (lower.is_finite(), upper.is_finite()) {
@@ -1690,15 +1668,37 @@ impl Compiler<'_> {
                     (false, true) => Some(1.0),
                     _ => None,
                 };
+
+                // An equality keeps the exact homogeneous form.
+                if source.is_some() && sign.is_none() {
+                    self.record_fallback(&row, None, GdpHullQuadraticFallbackReason::Equality);
+                }
                 if let Some((source, sign)) = source.zip(sign) {
-                    let conic = match curvature.factor(sign) {
-                        Ok(factor) => self.conic_side(
+                    let conic = match curvature.shape(sign) {
+                        Ok(Shape::Convex(factor)) => {
+                            let affine = self.side_affine(
+                                &mut transformed,
+                                terms,
+                                substitution,
+                                bound,
+                                diagnostic,
+                            )?;
+                            self.conic_side(
+                                &row,
+                                (source, sign, side, bound),
+                                terms,
+                                (residual, factor.as_deref()),
+                                &affine,
+                                substitution,
+                            )?
+                        }
+                        Ok(Shape::Rotated(rotated)) => self.rotated_side(
                             &row,
-                            (source, sign, side, bound),
+                            ConicSide { sign, bound, exact_merge },
                             terms,
-                            (residual, factor.as_deref()),
-                            &affine,
+                            (residual, &rotated),
                             substitution,
+                            cone_form == Some(HullConeForm::Algebraic),
                         )?,
                         Err(reason) => Err(reason),
                     };
@@ -1711,6 +1711,7 @@ impl Compiler<'_> {
                     }
                 }
 
+                self.side_affine(&mut transformed, terms, substitution, bound, diagnostic)?;
                 let expansion = reference_expansion(terms, residual, substitution, bound)?;
                 let mut products = quadratic.clone();
                 products.multiply(guard, &expansion, 1.0);
@@ -1730,6 +1731,34 @@ impl Compiler<'_> {
         }
 
         Ok(output)
+    }
+
+    /// The checked affine row `transformed - bound*guard` of one side, with
+    /// `transformed` the affine part in unshifted copies.
+    fn side_affine(
+        &mut self,
+        transformed: &mut Option<Linear>,
+        terms: &LinearTerms<'_>,
+        substitution: &Substitution,
+        bound: f64,
+        diagnostic: (&SmolStr, BoundSide, f64),
+    ) -> Result<Linear, GdpError> {
+        let guard = &substitution.guard;
+        let transformed = transformed.get_or_insert_with(|| {
+            let mut transformed = guard.clone().scaled(terms.constant);
+            for &(v, c) in terms.coeffs.iter() {
+                transformed = transformed.add(lifted(substitution, v).scaled(c));
+            }
+            transformed
+        });
+        checked_affine(
+            &mut self.arena,
+            transformed.clone().add(guard.clone().scaled(-bound)),
+            terms,
+            substitution,
+            bound,
+            diagnostic,
+        )
     }
 
     /// Conic exact Hull of one convex side `sign * h(x) <= 0`.
@@ -1850,6 +1879,145 @@ impl Compiler<'_> {
         Ok(Ok(output))
     }
 
+    /// Conic exact Hull of one rotated-cone side `sign * h(x) <= 0`.
+    ///
+    /// The side reads `||Fx||^2 - 2 u v + k <= 0` with `2 u v` the head product
+    /// plus its affine terms (see [`HeadSplit`]). Where `u` and `v` keep one sign over
+    /// the box and `k >= 0`, this is the rotated cone `||(Fx, sqrt(k))||^2 <= 2 u v`.
+    /// A shape with `k < 0` is not convex and falls back.
+    /// `F` factors the remainder as in [`QuadraticTerms::rotated_convex_factor`] or
+    /// [`QuadraticTerms::rotated_concave_factor`].
+    fn rotated_side(
+        &mut self,
+        row: &Row,
+        ConicSide { sign, bound, exact_merge }: ConicSide,
+        terms: &LinearTerms<'_>,
+        (residual, rotated): (&QuadraticTerms, &RotatedQuadratic),
+        substitution: &Substitution,
+        algebraic: bool,
+    ) -> Result<Result<Vec<Row>, GdpHullQuadraticFallbackReason>, GdpError> {
+        use GdpHullQuadraticFallbackReason::{ConeMemberLinearTerm, NegativeConeHead, Nonconvex};
+        let (factor, heads, scale) = (rotated.factor(), rotated.heads(), rotated.scale());
+        let (head_y, head_z) = heads.pair();
+        let mut member_variables = None;
+
+        // Affine terms only on the heads, `a_y y + a_z z`.
+        // A square head splits its term `a t` as `(a/2) t + (a/2) t`.
+        let (mut linear_y, mut linear_z) = (0.0, 0.0);
+        for &(v, c) in terms.coeffs.iter() {
+            let c = sign * c;
+            match heads {
+                RotatedHeads::Square(t) if v == t => {
+                    let Some(half) = exact_half(c) else {
+                        return Ok(Err(GdpHullQuadraticFallbackReason::InexactConeShape));
+                    };
+                    (linear_y, linear_z) = (half, half);
+                }
+                RotatedHeads::Product(y, _) if v == y => linear_y = c,
+                RotatedHeads::Product(_, z) if v == z => linear_z = c,
+
+                // TODO: complete the square, `||F(x + d)||^2` with `2Qd = b`,
+                // once the shift `d` can be certified.
+                _ if member_variables
+                    .get_or_insert_with(|| {
+                        factor.rows().flatten().map(|&(w, _)| w).collect::<FxHashSet<_>>()
+                    })
+                    .contains(&v) =>
+                {
+                    return Ok(Err(ConeMemberLinearTerm));
+                }
+
+                // `x'Qx - w` with an indefinite `Q` and a free `w` is never convex.
+                _ => return Ok(Err(Nonconvex)),
+            }
+        }
+
+        // `k = sign*(d - bound) + beta*delta`, see [`HeadSplit`].
+        // The merged row and every step here must be exact, or the cone would not be
+        // the source row.
+        let offset = exact_merge
+            .then(|| exact_sum(terms.constant, -bound))
+            .flatten()
+            .map(|offset| sign * offset);
+        let split = match HeadSplit::new(scale, (linear_y, linear_z), offset) {
+            Ok(split) => split,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let constant = split.constant;
+
+        let (box_y, box_z) = (self.boxes[head_y.index()], self.boxes[head_z.index()]);
+        let bounds = |(p, q): (f64, f64), b: Bounds, orientation: f64| {
+            [b.lower, b.upper].into_iter().all(|x| nonnegative(orientation * p, x, orientation * q))
+        };
+        let orientation = if bounds(split.u, box_y, 1.0) && bounds(split.v, box_z, 1.0) {
+            1.0
+        } else if bounds(split.u, box_y, -1.0) && bounds(split.v, box_z, -1.0) {
+            -1.0
+        } else {
+            return Ok(Err(NegativeConeHead));
+        };
+
+        let root = sqrt_down(constant);
+
+        if factor.is_empty() && root <= 0.0 {
+            return Ok(Ok(Vec::new()));
+        }
+
+        let is_head = |v: VarId| v == head_y || v == head_z;
+        let remainder =
+            residual.quadratic().iter().filter(|&&(a, b, _)| !is_head(a) && !is_head(b));
+
+        let mut output = Vec::new();
+        let mut coordinates = FxHashMap::default();
+        let remainder_variables = remainder.clone().flat_map(|&(a, b, _)| [a, b]);
+        let factor_variables = factor.rows().flatten().map(|&(v, _)| v);
+        for v in factor_variables.chain(remainder_variables).chain([head_y, head_z]) {
+            if let Entry::Vacant(entry) = coordinates.entry(v) {
+                entry.insert(self.unshifted_coordinate(v, substitution, &mut output)?);
+            }
+        }
+
+        let guard = &substitution.guard;
+        let coordinate = |out: &mut Linear, v: VarId, c: f64| out.terms.push((coordinates[&v], c));
+        let members: Vec<_> = factor
+            .rows()
+            .map(|row| Linear { constant: 0.0, terms: row.to_vec() })
+            .chain((root > 0.0).then(|| Linear::constant(root)))
+            .map(|member| homogenized(&member, guard, coordinate))
+            .collect();
+        let head = |variable: VarId, (p, q): (f64, f64)| {
+            let head = Linear { constant: q, terms: vec![(variable, p)] };
+            homogenized(&head, guard, coordinate).scaled(orientation)
+        };
+        let (u, v) = (head(head_y, split.u), head(head_z, split.v));
+
+        let mut products = Products::default();
+        for &(a, b, c) in remainder {
+            products.quadratic.push((coordinates[&a], coordinates[&b], sign * c));
+        }
+        products.multiply(guard, guard, constant);
+        products.multiply(&u, &v, -2.0);
+        let RowBody::Expression(expression) = products.body(&mut self.arena)? else {
+            unreachable!("products build expression bodies")
+        };
+
+        output.push(
+            Row {
+                body: RowBody::Cone(Arc::new(ConeBody { members, u, v, expression })),
+                lower: f64::NEG_INFINITY,
+                upper: 0.0,
+                name: row.name.clone(),
+                origins: row.origins.clone(),
+                kind: RowKind::Reformulated,
+                enforcement: RowEnforcement::Homogeneous { activation: substitution.activation },
+                roundoff: row.roundoff,
+            }
+            .with_algebraic_cone(algebraic),
+        );
+
+        Ok(Ok(output))
+    }
+
     /// The copy itself without a reference, otherwise a local variable
     /// `s = z + r*y`, so `s = y*x` at integer points.
     ///
@@ -1912,15 +2080,13 @@ impl Compiler<'_> {
     ) -> Result<Row, GdpError> {
         self.plan.record_row_expansions(1)?;
         let homogenized = |linear: &Linear| {
-            let mut result = substitution.guard.clone().scaled(linear.constant);
-            for &(v, c) in &linear.terms {
+            homogenized(linear, &substitution.guard, |out, v, c| {
                 if substitution.copies.contains_key(&v) {
-                    result = result.add(lifted(substitution, v).scaled(c));
+                    *out = std::mem::take(out).add(lifted(substitution, v).scaled(c));
                 } else {
-                    result.terms.push((v, c));
+                    out.terms.push((v, c));
                 }
-            }
-            result
+            })
         };
 
         let members: Vec<_> = cone.members.iter().map(homogenized).collect();
@@ -1970,9 +2136,7 @@ impl Compiler<'_> {
         };
 
         for &v in self.expression_support(root).iter() {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                substitution.nonlinear_map.entry(v)
-            {
+            if let Entry::Vacant(entry) = substitution.nonlinear_map.entry(v) {
                 let copy = substitution.copies.get(&v).copied().unwrap_or(v);
                 let a = if substitution.copies.contains_key(&v) {
                     substitution.references.get(&v).copied().unwrap_or(0.0)
@@ -2679,13 +2843,22 @@ impl Products {
 /// Factor rows `L'` of `sign*Q = L L'`, when cones are explicit.
 type Factor = Option<Arc<QuadraticFactor>>;
 
+/// Certified shape of `sign * x'Qx`.
+#[derive(Clone)]
+enum Shape {
+    /// Convex, with a factor if requested.
+    Convex(Factor),
+    /// `||F x||^2 - c y z`, a rotated cone where both heads share a sign.
+    Rotated(Arc<RotatedQuadratic>),
+}
+
 /// Convexity of `sign * x'Qx`, computed on demand once per sign.
 struct Curvature<'a> {
     terms: &'a QuadraticTerms,
-    /// Whether to factor `sign*Q`.
+    /// Whether to factor `sign*Q` for a convex shape.
     factor: bool,
     /// Results for the upper (`+Q`) and lower (`-Q`) sides.
-    cache: [Option<Result<Factor, GdpHullQuadraticFallbackReason>>; 2],
+    cache: [Option<Result<Shape, GdpHullQuadraticFallbackReason>>; 2],
 }
 
 impl<'a> Curvature<'a> {
@@ -2693,20 +2866,35 @@ impl<'a> Curvature<'a> {
         Self { terms, factor, cache: [None, None] }
     }
 
-    /// Whether `sign * x'Qx` is convex, with a factor of `sign * Q` if requested.
-    fn factor(&mut self, sign: f64) -> Result<Factor, GdpHullQuadraticFallbackReason> {
+    /// Whether `sign * x'Qx` is convex, with a factor of `sign * Q` if requested,
+    /// or else a rotated cone.
+    fn shape(&mut self, sign: f64) -> Result<Shape, GdpHullQuadraticFallbackReason> {
         let slot = usize::from(sign < 0.0);
         let (terms, factor) = (self.terms, self.factor);
         self.cache[slot]
             .get_or_insert_with(|| {
-                let certified = match (sign < 0.0, factor) {
-                    (false, true) => terms.convex_factor().map(|f| f.map(|f| Some(Arc::new(f)))),
-                    (true, true) => terms.concave_factor().map(|f| f.map(|f| Some(Arc::new(f)))),
-                    (false, false) => terms.is_convex().map(|convex| convex.then_some(None)),
-                    (true, false) => terms.is_concave().map(|concave| concave.then_some(None)),
+                let rotated = if sign > 0.0 {
+                    terms.rotated_convex_factor()
+                } else {
+                    terms.rotated_concave_factor()
+                };
+                let certified = match rotated {
+                    Ok(Some(rotated)) => Ok(Some(Shape::Rotated(Arc::new(rotated)))),
+                    Ok(None) => match (sign < 0.0, factor) {
+                        (false, true) => {
+                            terms.convex_factor().map(|f| f.map(|f| Some(Arc::new(f))))
+                        }
+                        (true, true) => {
+                            terms.concave_factor().map(|f| f.map(|f| Some(Arc::new(f))))
+                        }
+                        (false, false) => terms.is_convex().map(|convex| convex.then_some(None)),
+                        (true, false) => terms.is_concave().map(|concave| concave.then_some(None)),
+                    }
+                    .map(|factor| factor.map(Shape::Convex)),
+                    Err(error) => Err(error),
                 };
                 match certified {
-                    Ok(Some(factor)) => Ok(factor),
+                    Ok(Some(shape)) => Ok(shape),
                     Err(CurvatureError::Dimension { .. }) => {
                         Err(GdpHullQuadraticFallbackReason::CurvatureDimension)
                     }
@@ -2717,6 +2905,169 @@ impl<'a> Curvature<'a> {
             })
             .clone()
     }
+}
+
+/// Linear coefficients of the row and its quadratic residual, merged by variable,
+/// and whether every merge was exact.
+fn merged_linear(terms: &LinearTerms<'_>, residual: &QuadraticTerms) -> (Vec<(VarId, f64)>, bool) {
+    let mut merged: Vec<_> = terms.coeffs.iter().chain(residual.linear()).copied().collect();
+    merged.sort_unstable_by_key(|(v, _)| v.index());
+    let mut exact = true;
+    merged.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            exact &= exact_sum(kept.1, later.1).is_some();
+            kept.1 += later.1;
+        }
+        same
+    });
+    merged.retain(|&(_, c)| c != 0.0);
+
+    (merged, exact)
+}
+
+/// One side `sign * h(x) <= 0` of a row with the given `bound`.
+#[derive(Clone, Copy)]
+struct ConicSide {
+    sign: f64,
+    bound: f64,
+    exact_merge: bool,
+}
+
+/// The head part `-c y z + a_y y + a_z z + offset` of a rotated side written
+/// exactly as `-2 u v + k`, with `u = p_u y + q_u` and `v = p_v z + q_v`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HeadSplit {
+    /// `(p_u, q_u)`.
+    u: (f64, f64),
+    /// `(p_v, q_v)`.
+    v: (f64, f64),
+    /// `k >= 0`.
+    constant: f64,
+}
+
+impl HeadSplit {
+    /// The first exact split, from `(alpha y + beta)(gamma z + delta)` with
+    /// `alpha gamma = c`, `alpha delta = -a_y`, `beta gamma = -a_z`, and
+    /// `k = offset + beta delta`, halved on one side for `2 u v`.
+    fn new(
+        scale: f64,
+        (linear_y, linear_z): (f64, f64),
+        offset: Option<f64>,
+    ) -> Result<Self, GdpHullQuadraticFallbackReason> {
+        use GdpHullQuadraticFallbackReason::{InexactConeShape, NegativeConeConstant};
+        let offset = offset.ok_or(InexactConeShape)?;
+        let candidates = [scale, 1.0, -linear_y, scale / -linear_z];
+        for alpha in candidates.into_iter().filter(|a| a.is_finite() && *a != 0.0) {
+            let Some(split) = Self::with(scale, (linear_y, linear_z), offset, alpha) else {
+                continue;
+            };
+            if split.constant < 0.0 {
+                return Err(NegativeConeConstant);
+            }
+            return Ok(split);
+        }
+        Err(InexactConeShape)
+    }
+
+    fn with(scale: f64, (linear_y, linear_z): (f64, f64), offset: f64, alpha: f64) -> Option<Self> {
+        let gamma = scale / alpha;
+        let delta = -linear_y / alpha;
+        let beta = -linear_z / gamma;
+        exactly(alpha, gamma, scale)?;
+        exactly(alpha, delta, -linear_y)?;
+        exactly(beta, gamma, -linear_z)?;
+        let constant = exact_sum(offset, exact_product(beta, delta)?)?;
+
+        let halved = |p, q| exact_half(p).zip(exact_half(q));
+        let (u, v) = if let Some(u) = halved(alpha, beta) {
+            (u, (gamma, delta))
+        } else {
+            ((alpha, beta), halved(gamma, delta)?)
+        };
+        Some(Self { u, v, constant })
+    }
+}
+
+/// `a * b`, when it is exactly `expected`.
+#[expect(clippy::float_cmp, reason = "a quotient must reproduce its source exactly")]
+fn exactly(a: f64, b: f64, expected: f64) -> Option<()> {
+    (exact_product(a, b)? == expected).then_some(())
+}
+
+/// `sqrt(k)` rounded down, so `root^2 <= k` and the cone relaxes by at most an ulp.
+fn sqrt_down(k: f64) -> f64 {
+    let root = k.sqrt();
+    let excess = root.mul_add(root, -k);
+    if excess > 0.0 || (excess == 0.0 && exact_product(root, root) != Some(k)) {
+        root.next_down()
+    } else {
+        root
+    }
+}
+
+/// Whether `p x + q >= 0`, decided on the singly rounded `fma`, whose sign is
+/// exact. A negative value that underflows rounds to `-0` and counts as negative.
+fn nonnegative(p: f64, x: f64, q: f64) -> bool {
+    let value = p.mul_add(x, q);
+    !value.is_nan() && !value.is_sign_negative()
+}
+
+/// `a / 2` when exact in floating point.
+#[expect(clippy::float_cmp, reason = "the halves must add back to `a` exactly")]
+fn exact_half(a: f64) -> Option<f64> {
+    let half = a / 2.0;
+    (half * 2.0 == a).then_some(half)
+}
+
+/// `a + b` when exact in floating point.
+fn exact_sum(a: f64, b: f64) -> Option<f64> {
+    let sum = a + b;
+    let b_part = sum - a;
+    let error = (a - (sum - b_part)) + (b - b_part);
+    (sum.is_finite() && error == 0.0).then_some(sum)
+}
+
+/// `a * b` when exact in floating point.
+///
+/// A normal product is exact when the product of the odd
+/// significands of `a` and `b` fits in 53 bits.
+/// Subnormal products are rejected.
+fn exact_product(a: f64, b: f64) -> Option<f64> {
+    let product = a * b;
+    if a == 0.0 || b == 0.0 {
+        return product.is_finite().then_some(product);
+    }
+    let fits = u128::from(odd_significand(a)) * u128::from(odd_significand(b)) < 1 << 53;
+    (product.is_normal() && fits).then_some(product)
+}
+
+/// The significand of a finite nonzero `x` without its trailing zero bits.
+fn odd_significand(x: f64) -> u64 {
+    let bits = x.to_bits();
+    let fraction = bits & ((1 << 52) - 1);
+    let significand = if x.is_normal() { fraction | 1 << 52 } else { fraction };
+    significand >> significand.trailing_zeros()
+}
+
+/// `constant*guard + sum c*coordinate(v)` for `constant + sum c*v`, where
+/// `add(out, v, c)` adds `c*coordinate(v)` to `out`.
+fn homogenized(
+    linear: &Linear,
+    guard: &Linear,
+    mut add: impl FnMut(&mut Linear, VarId, f64),
+) -> Linear {
+    let mut result = if linear.constant == 0.0 {
+        Linear::default()
+    } else {
+        guard.clone().scaled(linear.constant)
+    };
+
+    for &(v, c) in &linear.terms {
+        add(&mut result, v, c);
+    }
+
+    result
 }
 
 fn linear(arena: &mut PlanningArena, mut expression: Linear) -> Result<ExprId, GdpError> {
@@ -2910,6 +3261,77 @@ fn substitute_quadratic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_splits_take_the_first_exact_scale() {
+        use GdpHullQuadraticFallbackReason::{InexactConeShape, NegativeConeConstant};
+        let split = |scale, linear, offset| HeadSplit::new(scale, linear, Some(offset));
+
+        // `yz`: `alpha = 1`, halved on `u`.
+        let plain = split(1.0, (0.0, 0.0), 0.0).unwrap();
+        assert_eq!((plain.u, plain.v, plain.constant), ((0.5, 0.0), (1.0, 0.0), 0.0));
+
+        // `3yz + y` needs `alpha = 1`, `y (3z + 1)`, since `1/3` rounds.
+        let alternative = split(3.0, (-1.0, 0.0), 0.0).unwrap();
+        assert_eq!((alternative.u, alternative.v), ((0.5, 0.0), (3.0, 1.0)));
+
+        // `3yz + 3z = 3(y + 1) z`, from `alpha = c`.
+        let shifted = split(3.0, (0.0, -3.0), 0.0).unwrap();
+        assert_eq!((shifted.u, shifted.v), ((1.5, 1.5), (1.0, 0.0)));
+
+        // `k = offset + a_y a_z / c`.
+        let constant = split(1.0, (0.5, -1.0), 2.5).unwrap();
+        assert_eq!(constant.constant, 2.0);
+        assert_eq!(split(1.0, (0.5, -1.0), 0.0), Err(NegativeConeConstant));
+
+        // `3yz + y + z = (3y + 1)(z + 1/3) - 1/3` has no exact split.
+        assert_eq!(split(3.0, (-1.0, -1.0), 1.0), Err(InexactConeShape));
+        assert_eq!(HeadSplit::new(1.0, (0.0, 0.0), None), Err(InexactConeShape));
+
+        // A subnormal scale cannot be certified, since `alpha gamma` underflows.
+        assert_eq!(split(f64::from_bits(1), (0.0, 0.0), 0.0), Err(InexactConeShape));
+
+        // Large powers of two stay exact: `2^1000 (y + 1) z`.
+        let (big, half) = (2f64.powi(1000), 2f64.powi(999));
+        let large = split(big, (0.0, -big), 0.0).unwrap();
+        assert_eq!((large.u, large.v), ((half, half), (1.0, 0.0)));
+    }
+
+    #[test]
+    fn square_roots_round_down() {
+        let ks =
+            [0.0, 1.0, 2.0, 3.0, 4.0, 0.1, 1e300, 1e-300, f64::from_bits(1), f64::MIN_POSITIVE];
+        for k in ks {
+            let root = sqrt_down(k);
+            let scale = if k < 1e-200 { 2f64.powi(600) } else { 1.0 };
+            let (scaled_root, scaled_k) = (root * scale, k * scale * scale);
+            assert!(scaled_root.mul_add(scaled_root, -scaled_k) <= 0.0, "k={k}: root^2 <= k");
+            let up = root.next_up() * scale;
+            assert!(up.mul_add(up, -scaled_k) >= 0.0, "k={k}: at most an ulp below");
+        }
+        // Exact squares keep their root.
+        assert_eq!(sqrt_down(4.0), 2.0);
+        assert_eq!(sqrt_down(1.0), 1.0);
+    }
+
+    #[test]
+    fn exact_products_reject_underflow() {
+        assert_eq!(exact_product(3.0, 0.5), Some(1.5));
+        assert_eq!(exact_product(3.0, 1.0 / 3.0), None);
+        assert_eq!(exact_product(1e-200, 1e-200), None, "underflows to zero");
+        assert_eq!(exact_product(0.0, 1e300), Some(0.0));
+        assert_eq!(exact_product(0.0, f64::INFINITY), None);
+
+        let (a, b) = (1.0 + f64::EPSILON, f64::from_bits(1 << 52 | 1));
+        assert!(b.is_normal() && (a * b).is_normal());
+        assert_eq!(a.mul_add(b, -(a * b)), 0.0, "the fma residual underflows");
+        assert_eq!(exact_product(a, b), None);
+        assert_eq!(exact_product(2f64.powi(600), 2f64.powi(-1000)), Some(2f64.powi(-400)));
+        assert_eq!(exact_product(-0.75, 2f64.powi(1000)), Some(-0.75 * 2f64.powi(1000)));
+        assert!(nonnegative(1.0, -1.0, 1.0));
+        assert!(!nonnegative(1e-200, -1e-200, 0.0), "a negative underflow stays negative");
+        assert!(!nonnegative(1.0, f64::NEG_INFINITY, 1.0));
+    }
 
     #[test]
     fn source_splitting_preserves_small_affine_terms_and_materializes_only_monomials() {

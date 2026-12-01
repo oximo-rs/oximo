@@ -1383,6 +1383,37 @@ fn zero_bound_mass_balances_allow_source_scaled_roundoff() {
 }
 
 #[test]
+fn homogeneous_quadratic_rows_reject_lost_precision() {
+    for (quadratic, equality) in [
+        (HullQuadratic::Homogeneous, true),
+        (HullQuadratic::Conic(HullConeForm::Explicit), true),
+        (HullQuadratic::Conic(HullConeForm::Explicit), false),
+    ] {
+        let model = Model::new("lost unit in quadratic row");
+        variable!(model, -1e16 <= x <= 1e16);
+        variable!(model, -2.0 <= z <= 2.0);
+        variable!(model, -2.0 <= w <= 2.0);
+        boolean_variable!(model, active);
+        if equality {
+            disjunct_constraint!(model, active, x + z + w * w == 0.0);
+        } else {
+            disjunct_constraint!(model, active, x + z - w * w <= 0.0);
+        }
+
+        let hull = Hull::default().with_quadratic(quadratic);
+        let options = GdpReformulationOptions::new(hull)
+            .with_hull_reference_coordinates([(x, 1e16), (z, 1.0)]);
+        let before = (model.num_variables(), model.num_constraints(), model.arena().len());
+        let result = model.reformulate_gdp(options);
+        assert!(
+            matches!(result, Err(GdpError::HullRowPrecisionLoss { .. })),
+            "{quadratic:?} equality={equality}"
+        );
+        assert_eq!(before, (model.num_variables(), model.num_constraints(), model.arena().len()));
+    }
+}
+
+#[test]
 fn zero_bound_roundoff_allowance_does_not_scale_with_references() {
     let model = Model::new("lost unit in zero-bound equation");
 
@@ -2182,6 +2213,346 @@ fn explicit_cones_stay_cones_under_a_big_m_parent() {
     }
 }
 
+/// Rotated-cone rows `x^2 <= y z` in different spellings, with
+/// `-2 <= x <= 2`, `0 <= y <= 4`, `1 <= z <= 4`.
+#[test]
+fn conic_hull_recognizes_rotated_cones_exactly_at_integer_points() {
+    type Rule = fn(f64, f64, f64) -> bool;
+    let cases: [(&str, Rule); 7] = [
+        ("x^2 <= y z", |x, y, z| x * x <= y * z),
+        ("y z >= x^2", |x, y, z| x * x <= y * z),
+        ("1 <= y z", |_, y, z| 1.0 <= y * z),
+        ("x^2 <= (y + 1)(z - 0.5)", |x, y, z| x * x <= (y + 1.0) * (z - 0.5)),
+        ("x^2 <= 4 y^2", |x, y, _| x * x <= 4.0 * y * y),
+        // `k = 2`, whose root rounds.
+        ("x^2 + 2 <= y z", |x, y, z| x * x + 2.0 <= y * z),
+        // Exact only as `y (3 z + 1)`, not as `3 y (z + 1/3)`.
+        ("x^2 <= 3 y z + y", |x, y, z| x * x <= y * (3.0 * z + 1.0)),
+    ];
+    for (index, (name, rule)) in cases.into_iter().enumerate() {
+        for (reference, form) in [None, Some(0.5)]
+            .into_iter()
+            .flat_map(|r| [(r, HullConeForm::Explicit), (r, HullConeForm::Algebraic)])
+        {
+            let model = Model::new("rotated cone Hull");
+            variable!(model, -2.0 <= x <= 2.0);
+            variable!(model, 0.0 <= y <= 4.0);
+            variable!(model, 1.0 <= z <= 4.0);
+            boolean_variable!(model, a);
+            match index {
+                0 => disjunct_constraint!(model, a, x * x <= y * z),
+                1 => disjunct_constraint!(model, a, y * z >= x * x),
+                2 => disjunct_constraint!(model, a, y * z >= 1.0),
+                3 => disjunct_constraint!(model, a, x * x <= y * z - 0.5 * y + z - 0.5),
+                4 => disjunct_constraint!(model, a, x * x <= 4.0 * y * y),
+                5 => disjunct_constraint!(model, a, x * x + 2.0 <= y * z),
+                _ => disjunct_constraint!(model, a, x * x <= 3.0 * y * z + y),
+            };
+
+            let mut options = GdpReformulationOptions::new(
+                Hull::default().with_quadratic(HullQuadratic::Conic(form)),
+            );
+            if let Some(r) = reference {
+                options = options
+                    .with_hull_reference_coordinate(x, r)
+                    .with_hull_reference_coordinate(y, r)
+                    .with_hull_reference_coordinate(z, 3.0 * r);
+            }
+            let report = model.reformulate_gdp(options).unwrap();
+            assert!(report.hull_quadratic_fallbacks.is_empty(), "{name}");
+            assert!(report.hull_epigraphs.is_empty(), "{name}: cones need no epigraph");
+            let explicit = usize::from(form == HullConeForm::Explicit);
+            assert_eq!(report.generated_soc_constraints.len(), explicit, "{name}");
+            if form == HullConeForm::Explicit {
+                let cone = &model.soc_constraints()[0];
+                assert!(matches!(cone.head(), SocHead::Rotated(..)), "{name}");
+            }
+
+            for active in [0.0, 1.0] {
+                for x in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+                    for y in [0.0, 0.5, 1.0, 2.0, 4.0] {
+                        for z in [1.0, 2.0, 4.0] {
+                            let values = lift(&model, &report, &[x, y, z, active]);
+                            assert_eq!(
+                                satisfied(&model, &values),
+                                active == 0.0 || rule(x, y, z),
+                                "{name} {form:?} reference={reference:?} x={x} y={y} z={z} \
+                                 active={active}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_cone_shapes_outside_the_cone_fall_back() {
+    use oximo_gdp::GdpHullQuadraticFallbackReason as Reason;
+
+    let model = Model::new("rotated fallbacks");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, -1.0 <= y <= 4.0);
+    variable!(model, 0.0 <= z <= 4.0);
+    variable!(model, 0.0 <= w <= 1.0);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x * x <= y * z);
+    disjunct_constraint!(model, a, x * x + x <= z * z);
+    disjunct_constraint!(model, a, x * x <= z * z + 1.0);
+    disjunct_constraint!(model, a, x * x <= z * (z - 0.25 * y));
+    disjunct_constraint!(model, a, x * x <= 3.0 * y * z + y);
+    disjunct_constraint!(model, a, x * x <= z * z + w);
+    disjunct_constraint!(model, a, x * x <= 3.0 * y * z + y + z);
+    disjunct_constraint!(model, a, x * x == y * z);
+
+    let report = model.reformulate_gdp(conic()).unwrap();
+    let fallbacks: Vec<_> =
+        report.hull_quadratic_fallbacks.iter().map(|f| (f.source.index(), f.reason)).collect();
+    assert_eq!(
+        fallbacks,
+        [
+            (0, Reason::NegativeConeHead),
+            (1, Reason::ConeMemberLinearTerm),
+            (2, Reason::NegativeConeConstant),
+            (3, Reason::Nonconvex),
+            // Exact as `y (3z + 1)`, but `y` changes sign.
+            (4, Reason::NegativeConeHead),
+            (5, Reason::Nonconvex),
+            // `(3y + 1)(z + 1/3) - 1/3` has no exact split.
+            (6, Reason::InexactConeShape),
+            (7, Reason::Equality)
+        ]
+    );
+    let equality = &report.hull_quadratic_fallbacks[7];
+    assert_eq!(equality.side, None, "an equality falls back as a whole row");
+    assert!(report.generated_soc_constraints.is_empty());
+}
+
+/// Shifted heads and a rounded root under references, at fractional activations.
+#[test]
+fn shifted_rotated_cone_hull_is_the_perspective_closure_under_references() {
+    let model = Model::new("shifted fractional rotated cone");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, 0.0 <= y <= 4.0);
+    variable!(model, 1.0 <= z <= 4.0);
+    boolean_variable!(model, a);
+    // `x^2 + 2 <= (y + 1)(z - 0.5)`, so `k = 2`.
+    disjunct_constraint!(model, a, x * x + 2.0 <= y * z - 0.5 * y + z - 0.5);
+
+    let references = [0.5, 0.5, 1.5];
+    let mut options = GdpReformulationOptions::new(conic());
+    for (v, r) in [x, y, z].into_iter().zip(references) {
+        options = options.with_hull_reference_coordinate(v, r);
+    }
+    let report = model.reformulate_gdp(options).unwrap();
+    assert_eq!(report.hull_quadratic_fallbacks, []);
+    assert_eq!(report.generated_soc_constraints.len(), 1);
+    assert_eq!(report.hull_unshifted.len(), 3);
+
+    // `(source, copy, unshifted coordinate)` for `x`, `y`, `z`.
+    let coordinates: Vec<_> = [x, y, z]
+        .iter()
+        .map(|v| {
+            let id = v.var_id().unwrap();
+            let [copy] = &report
+                .hull_variables
+                .iter()
+                .filter(|c| c.source.raw_id() == id && c.indicator.is_some())
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("one copy")
+            };
+            let unshifted = report
+                .hull_unshifted
+                .iter()
+                .find(|u| u.copy == copy.generated)
+                .expect("one unshifted coordinate");
+            (id.index(), copy.generated.index(), unshifted.generated.index())
+        })
+        .collect();
+
+    let activation = 0.5;
+    let (mut inside, mut outside) = (0, 0);
+    for ux in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        for uy in [0.0, 0.5, 1.0, 2.0] {
+            for uz in [0.5, 1.0, 1.5, 2.0] {
+                let mut values = vec![0.0; model.num_variables()];
+                values[a.binary().var_id().unwrap().index()] = activation;
+                for (&(source, copy, unshifted), (u, r)) in
+                    coordinates.iter().zip([ux, uy, uz].into_iter().zip(references))
+                {
+                    // A standalone disjunct links `source = copy + r`.
+                    values[source] = u + r * (1.0 - activation);
+                    values[copy] = u - r * activation;
+                    values[unshifted] = u;
+                }
+
+                // `activation * h(u / activation) <= 0`.
+                let closure = ux * ux + 2.0 * activation * activation
+                    <= (uy + activation) * (uz - 0.5 * activation);
+                assert_eq!(satisfied(&model, &values), closure, "u=({ux}, {uy}, {uz})");
+                *if closure { &mut inside } else { &mut outside } += 1;
+            }
+        }
+    }
+    assert!(inside > 0 && outside > 0);
+}
+
+/// Rotated cones with non-positive heads, and a square head with a linear term.
+#[test]
+fn rotated_cones_accept_negative_heads_and_shifted_squares() {
+    type Rule = fn(f64, f64, f64) -> bool;
+    type Interval = (f64, f64);
+    type Case = (&'static str, Interval, Interval, Rule);
+    let cases: [Case; 3] = [
+        ("x^2 <= y z, y, z <= -1", (-4.0, -1.0), (-4.0, -1.0), |x, y, z| x * x <= y * z),
+        ("x^2 <= 4 y^2, y <= 0", (-4.0, 0.0), (0.0, 1.0), |x, y, _| x * x <= 4.0 * y * y),
+        ("x^2 <= (2y + 1)^2, y >= 0", (0.0, 4.0), (0.0, 1.0), |x, y, _| {
+            x * x <= (2.0 * y + 1.0).powi(2)
+        }),
+    ];
+    for (index, (name, (y_lower, y_upper), (z_lower, z_upper), rule)) in
+        cases.into_iter().enumerate()
+    {
+        for form in [HullConeForm::Explicit, HullConeForm::Algebraic] {
+            let model = Model::new("signed rotated cone Hull");
+            variable!(model, -3.0 <= x <= 3.0);
+            variable!(model, y_lower <= y <= y_upper);
+            variable!(model, z_lower <= z <= z_upper);
+            boolean_variable!(model, a);
+            match index {
+                0 => disjunct_constraint!(model, a, x * x <= y * z),
+                1 => disjunct_constraint!(model, a, x * x <= 4.0 * y * y),
+                _ => disjunct_constraint!(model, a, x * x <= 4.0 * y * y + 4.0 * y + 1.0),
+            };
+
+            let hull = Hull::default().with_quadratic(HullQuadratic::Conic(form));
+            let report = model.reformulate_gdp(GdpReformulationOptions::new(hull)).unwrap();
+            assert_eq!(report.hull_quadratic_fallbacks, [], "{name}");
+            let explicit = usize::from(form == HullConeForm::Explicit);
+            assert_eq!(report.generated_soc_constraints.len(), explicit, "{name}");
+
+            for active in [0.0, 1.0] {
+                for x in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0] {
+                    for y in [y_lower, -2.0, -1.0, 0.0, 1.0, y_upper] {
+                        for z in [z_lower, -2.0, 0.0, z_upper] {
+                            if !(y_lower..=y_upper).contains(&y)
+                                || !(z_lower..=z_upper).contains(&z)
+                            {
+                                continue;
+                            }
+                            let values = lift(&model, &report, &[x, y, z, active]);
+                            assert_eq!(
+                                satisfied(&model, &values),
+                                active == 0.0 || rule(x, y, z),
+                                "{name} {form:?} x={x} y={y} z={z} active={active}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rotated_cone_hull_is_the_perspective_closure_at_fractional_points() {
+    let model = Model::new("fractional rotated cone");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, 0.0 <= y <= 4.0);
+    variable!(model, 0.0 <= z <= 4.0);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x * x + 1.0 <= 2.0 * y * z);
+
+    let report = model.reformulate_gdp(conic()).unwrap();
+    assert_eq!(report.hull_quadratic_fallbacks, []);
+    assert_eq!(report.generated_soc_constraints.len(), 1);
+    let copies: Vec<_> = [x, y, z]
+        .iter()
+        .map(|v| {
+            let id = v.var_id().unwrap();
+            let [copy] = &report
+                .hull_variables
+                .iter()
+                .filter(|c| c.source.raw_id() == id && c.indicator.is_some())
+                .collect::<Vec<_>>()[..]
+            else {
+                panic!("one copy")
+            };
+            copy.generated
+        })
+        .collect();
+
+    let activation = 0.5;
+    let (mut inside, mut outside) = (0, 0);
+    for ux in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        for uy in [0.0, 0.25, 1.0, 2.0] {
+            for uz in [0.0, 0.25, 1.0, 2.0] {
+                let mut values = vec![0.0; model.num_variables()];
+                values[x.var_id().unwrap().index()] = ux;
+                values[y.var_id().unwrap().index()] = uy;
+                values[z.var_id().unwrap().index()] = uz;
+                values[a.binary().var_id().unwrap().index()] = activation;
+                for (copy, u) in copies.iter().zip([ux, uy, uz]) {
+                    values[copy.index()] = u;
+                }
+
+                // `activation * h(u / activation) <= 0`.
+                let closure = ux * ux + activation * activation <= 2.0 * uy * uz;
+                assert_eq!(satisfied(&model, &values), closure, "u=({ux}, {uy}, {uz})");
+                *if closure { &mut inside } else { &mut outside } += 1;
+            }
+        }
+    }
+    assert!(inside > 0 && outside > 0);
+}
+
+#[test]
+fn rotated_cones_stay_cones_under_a_big_m_parent() {
+    let model = Model::new("rotated child of Big-M");
+
+    variable!(model, -3.0 <= x <= 3.0);
+    variable!(model, 0.0 <= y <= 3.0);
+    variable!(model, 0.0 <= z <= 3.0);
+    let parent = disjunct!(model, parent, |_d| {});
+    let other = disjunct!(model, other, |d| {
+        constraint!(d, x >= 2.5);
+    });
+    let a = disjunct!(model, a, |d| {
+        constraint!(d, x * x <= y * z);
+    });
+    let b = disjunct!(model, b, |d| {
+        constraint!(d, y * z >= 2.0);
+    });
+    let top = disjunction!(model, [parent, other]);
+    disjunction!(model, [a, b], parent = parent);
+
+    let options = GdpReformulationOptions::new(conic()).with_method(top, BigM::default());
+    let report = model.reformulate_gdp(options).unwrap();
+    assert_eq!(report.hull_quadratic_fallbacks, []);
+    assert_eq!(report.generated_soc_constraints.len(), 2);
+
+    for [p, o, ia, ib] in [[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]] {
+        for x in [-3.0_f64, -1.0, 0.0, 1.0, 2.0, 3.0] {
+            for y in [0.0_f64, 1.0, 2.0, 3.0] {
+                for z in [0.0_f64, 0.5, 1.0, 3.0] {
+                    let feasible = (o == 0.0 || x >= 2.5)
+                        && (ia == 0.0 || x * x <= y * z)
+                        && (ib == 0.0 || y * z >= 2.0);
+                    let values = lift(&model, &report, &[x, y, z, p, o, ia, ib]);
+                    assert_eq!(
+                        satisfied(&model, &values),
+                        feasible,
+                        "{:?} x={x} y={y} z={z}",
+                        [p, o, ia, ib]
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn conic_rows_share_one_unshifted_coordinate_per_copy() {
     let model = Model::new("shared unshifted coordinate");
@@ -2258,12 +2629,13 @@ fn quadratic_hull_fallbacks_report_their_reasons() {
         fallbacks,
         [
             (0, None, Reason::NotQuadratic),
+            (1, None, Reason::Equality),
             (2, Some(BoundSide::Upper), Reason::Nonconvex),
             (3, Some(BoundSide::Lower), Reason::Nonconvex),
         ]
     );
     assert_eq!(report.hull_epigraphs.len(), 1);
-    assert!(report.to_string().contains("1 conic epigraph, 3 quadratic Hull fallbacks"));
+    assert!(report.to_string().contains("1 conic epigraph, 4 quadratic Hull fallbacks"));
 
     let model = Model::new("homogeneous fallbacks");
     variable!(model, 0.5 <= x <= 3.0);
