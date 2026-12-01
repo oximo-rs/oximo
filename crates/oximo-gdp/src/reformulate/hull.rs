@@ -3030,12 +3030,24 @@ fn exact_sum(a: f64, b: f64) -> Option<f64> {
 
 /// `a * b` when exact in floating point.
 ///
-/// A product in the subnormal range is rejected, since its `fma` residual may
-/// itself underflow to zero.
+/// A normal product is exact when the product of the odd
+/// significands of `a` and `b` fits in 53 bits.
+/// Subnormal products are rejected.
 fn exact_product(a: f64, b: f64) -> Option<f64> {
     let product = a * b;
-    let representable = product.is_normal() || a == 0.0 || b == 0.0;
-    (representable && a.mul_add(b, -product) == 0.0).then_some(product)
+    if a == 0.0 || b == 0.0 {
+        return product.is_finite().then_some(product);
+    }
+    let fits = u128::from(odd_significand(a)) * u128::from(odd_significand(b)) < 1 << 53;
+    (product.is_normal() && fits).then_some(product)
+}
+
+/// The significand of a finite nonzero `x` without its trailing zero bits.
+fn odd_significand(x: f64) -> u64 {
+    let bits = x.to_bits();
+    let fraction = bits & ((1 << 52) - 1);
+    let significand = if x.is_normal() { fraction | 1 << 52 } else { fraction };
+    significand >> significand.trailing_zeros()
 }
 
 /// `constant*guard + sum c*coordinate(v)` for `constant + sum c*v`, where
@@ -3308,6 +3320,14 @@ mod tests {
         assert_eq!(exact_product(3.0, 1.0 / 3.0), None);
         assert_eq!(exact_product(1e-200, 1e-200), None, "underflows to zero");
         assert_eq!(exact_product(0.0, 1e300), Some(0.0));
+        assert_eq!(exact_product(0.0, f64::INFINITY), None);
+
+        let (a, b) = (1.0 + f64::EPSILON, f64::from_bits(1 << 52 | 1));
+        assert!(b.is_normal() && (a * b).is_normal());
+        assert_eq!(a.mul_add(b, -(a * b)), 0.0, "the fma residual underflows");
+        assert_eq!(exact_product(a, b), None);
+        assert_eq!(exact_product(2f64.powi(600), 2f64.powi(-1000)), Some(2f64.powi(-400)));
+        assert_eq!(exact_product(-0.75, 2f64.powi(1000)), Some(-0.75 * 2f64.powi(1000)));
         assert!(nonnegative(1.0, -1.0, 1.0));
         assert!(!nonnegative(1e-200, -1e-200, 0.0), "a negative underflow stays negative");
         assert!(!nonnegative(1.0, f64::NEG_INFINITY, 1.0));
