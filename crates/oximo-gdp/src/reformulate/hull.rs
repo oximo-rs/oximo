@@ -1696,7 +1696,7 @@ impl Compiler<'_> {
                             &row,
                             ConicSide { sign, bound, exact_merge },
                             terms,
-                            &rotated,
+                            (residual, &rotated),
                             substitution,
                             cone_form == Some(HullConeForm::Algebraic),
                         )?,
@@ -1891,7 +1891,7 @@ impl Compiler<'_> {
         row: &Row,
         ConicSide { sign, bound, exact_merge }: ConicSide,
         terms: &LinearTerms<'_>,
-        rotated: &RotatedQuadratic,
+        (residual, rotated): (&QuadraticTerms, &RotatedQuadratic),
         substitution: &Substitution,
         algebraic: bool,
     ) -> Result<Result<Vec<Row>, GdpHullQuadraticFallbackReason>, GdpError> {
@@ -1962,9 +1962,15 @@ impl Compiler<'_> {
             return Ok(Ok(Vec::new()));
         }
 
+        let is_head = |v: VarId| v == head_y || v == head_z;
+        let remainder =
+            residual.quadratic().iter().filter(|&&(a, b, _)| !is_head(a) && !is_head(b));
+
         let mut output = Vec::new();
         let mut coordinates = FxHashMap::default();
-        for v in factor.rows().flatten().map(|&(v, _)| v).chain([head_y, head_z]) {
+        let remainder_variables = remainder.clone().flat_map(|&(a, b, _)| [a, b]);
+        let factor_variables = factor.rows().flatten().map(|&(v, _)| v);
+        for v in factor_variables.chain(remainder_variables).chain([head_y, head_z]) {
             if let Entry::Vacant(entry) = coordinates.entry(v) {
                 entry.insert(self.unshifted_coordinate(v, substitution, &mut output)?);
             }
@@ -1985,9 +1991,10 @@ impl Compiler<'_> {
         let (u, v) = (head(head_y, split.u), head(head_z, split.v));
 
         let mut products = Products::default();
-        for member in &members {
-            products.multiply(member, member, 1.0);
+        for &(a, b, c) in remainder {
+            products.quadratic.push((coordinates[&a], coordinates[&b], sign * c));
         }
+        products.multiply(guard, guard, constant);
         products.multiply(&u, &v, -2.0);
         let RowBody::Expression(expression) = products.body(&mut self.arena)? else {
             unreachable!("products build expression bodies")
