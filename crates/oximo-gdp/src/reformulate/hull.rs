@@ -12,24 +12,30 @@
 //! - Sergey Gusev and David E. Bernal Neira, "Exact Hull Reformulation for
 //!   Quadratically Constrained Generalized Disjunctive Programs",
 //!   <https://doi.org/10.48550/arXiv.2508.16093>
+//! - Sebastián Ceria and João Soares (1999), "Convex programming for disjunctive
+//!   convex optimization", Mathematical Programming 86, 595–614.
+//!   <https://doi.org/10.1007/s101070050106>
 
-use super::big_m::{BigMRowAnalysis, analyze_big_m_row, checked_big_m_row, row_m};
-use super::plan::{Linear, PlanBuilder};
+use super::big_m::{
+    BigMRowAnalysis, ConicBigM, analyze_big_m_row, checked_big_m_row, conic_big_m, row_m,
+};
+use super::plan::{Linear, PlanBuilder, Products};
 use super::{
-    BigMValues, GdpError, GdpHullDomainContext, GdpHullScope, GdpMethod, GdpReformulationOptions,
-    GdpSizeLimits, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic,
+    GdpError, GdpHullDomainContext, GdpHullScope, GdpMethod, GdpReformulationOptions,
+    GdpSizeLimits, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic, Overrides,
 };
 use crate::bounds::{BoundError, Bounder, Bounds};
 use oximo_core::gdp::{
-    BooleanId, BoundSide, DisjunctConstraintId, DisjunctConstraintRecord, DisjunctionId,
-    DisjunctionKind, GdpDisjunctionArtifacts, GdpHullActivation, GdpHullBranchSumMapping,
-    GdpHullEpigraphMapping, GdpHullPatternMapping, GdpHullQuadraticFallback,
-    GdpHullQuadraticFallbackReason, GdpHullUnshiftedMapping, GdpHullVariableMapping, GdpMethodKind,
-    GdpRowArtifacts, GdpSnapshot,
+    BooleanId, BoundSide, DisjunctConstraintId, DisjunctConstraintRecord, DisjunctSocConstraintId,
+    DisjunctionId, DisjunctionKind, GdpDisjunctionArtifacts, GdpHullActivation,
+    GdpHullBranchSumMapping, GdpHullEpigraphMapping, GdpHullPatternMapping,
+    GdpHullQuadraticFallback, GdpHullQuadraticFallbackReason, GdpHullUnshiftedMapping,
+    GdpHullVariableMapping, GdpMethodKind, GdpPendingStarts, GdpRowArtifacts, GdpSnapshot,
+    GdpSocArtifacts,
 };
 use oximo_core::{
     Domain, ExprArena, ExprId, ExprNode, GeneratedConstraintId, GeneratedSocConstraintId,
-    GeneratedVarId, Model, VarId,
+    GeneratedVarId, Model, SocHead, VarId,
 };
 use oximo_expr::{
     AffineResidual, CurvatureError, EvalContext, LinearTerms, ParamId, QuadraticFactor,
@@ -172,6 +178,7 @@ enum Origin {
     Bounds(usize),
     Unshifted(usize),
     Epigraph(usize),
+    Cone(usize),
 }
 
 /// Whether a coordinate is physical or local to a Boolean activation subtree.
@@ -184,6 +191,7 @@ enum CoordinateScope {
 #[derive(Clone, Copy, Debug)]
 enum RowKind {
     Source(DisjunctConstraintId),
+    SourceCone(DisjunctSocConstraintId),
     CopyBound,
     Selection,
     PatternExclusion,
@@ -195,6 +203,13 @@ impl RowKind {
     fn source_constraint(self) -> Option<DisjunctConstraintId> {
         match self {
             Self::Source(source) => Some(source),
+            _ => None,
+        }
+    }
+
+    fn source_cone(self) -> Option<DisjunctSocConstraintId> {
+        match self {
+            Self::SourceCone(source) => Some(source),
             _ => None,
         }
     }
@@ -224,13 +239,16 @@ struct AffineBody {
     support: Arc<[VarId]>,
 }
 
-/// Explicit rotated cone `||members||^2 <= 2 u v` with nonnegative heads.
+/// Explicit cone `||members|| <= t` or `||members||^2 <= 2 u v`, `u, v >= 0`.
 #[derive(Clone, Debug)]
 struct ConeBody {
     members: Vec<Linear>,
-    u: Linear,
-    v: Linear,
-    expression: ExprId,
+    head: SocHead<Linear>,
+    /// Exact algebraic form of a CEHR cone, `sign*x'Qx - 2 u v`.
+    expression: Option<ExprId>,
+    signed_heads: bool,
+    /// Every coordinate of a component.
+    support: Arc<[VarId]>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +259,22 @@ enum RowBody {
 }
 
 impl ConeBody {
+    fn new(
+        members: Vec<Linear>,
+        head: SocHead<Linear>,
+        expression: Option<ExprId>,
+        signed_heads: bool,
+    ) -> Self {
+        let mut support: Vec<_> = members
+            .iter()
+            .chain(head.iter())
+            .flat_map(|l| l.terms.iter().map(|&(v, _)| v))
+            .collect();
+        support.sort_unstable_by_key(|v| v.index());
+        support.dedup();
+        Self { members, head, expression, signed_heads, support: support.into() }
+    }
+
     /// `||L'u||^2 <= 2 (t/2) y` for `sign*u'Qu <= t*y` with `sign*Q = L L'`,
     /// where `coordinates` maps the factor's variables to `u`.
     fn epigraph(
@@ -257,7 +291,8 @@ impl ConeBody {
                 terms: f.iter().map(|&(v, c)| (coordinates[&v], c)).collect(),
             })
             .collect();
-        Self { members, u: Linear::variable(epigraph).scaled(0.5), v: guard.clone(), expression }
+        let head = SocHead::Rotated(Linear::variable(epigraph).scaled(0.5), guard.clone());
+        Self::new(members, head, Some(expression), false)
     }
 }
 
@@ -276,7 +311,7 @@ impl RowBody {
                 (LinearTerms::borrowed(&body.linear.terms, body.linear.constant), Vec::new())
             }
             Self::Expression(root) => split_linear(arena, *root),
-            Self::Cone(cone) => split_linear(arena, cone.expression),
+            Self::Cone(_) => unreachable!("cone rows are handled before splitting"),
         }
     }
 }
@@ -293,16 +328,6 @@ struct Row {
     /// Roundoff allowance from source coefficients, propagated unchanged through
     /// transformations so large reference/M coefficients cannot inflate it.
     roundoff: f64,
-}
-
-impl Row {
-    /// With `algebraic`, an explicit cone written as its algebraic form.
-    fn with_algebraic_cone(mut self, algebraic: bool) -> Self {
-        if algebraic && let RowBody::Cone(cone) = &self.body {
-            self.body = RowBody::Expression(cone.expression);
-        }
-        self
-    }
 }
 
 struct PreparedSource {
@@ -417,10 +442,12 @@ struct Compiler<'a> {
     leave: Vec<usize>,
     enumeration_above: Vec<bool>,
     methods: &'a FxHashMap<DisjunctionId, GdpMethod>,
-    overrides: &'a FxHashMap<DisjunctConstraintId, BigMValues>,
+    overrides: &'a Overrides,
     row_reports: Vec<GdpRowArtifacts>,
+    soc_reports: Vec<GdpSocArtifacts>,
     disjunction_reports: Vec<GdpDisjunctionArtifacts>,
     row_start: usize,
+    soc_start: usize,
     disjunction_start: usize,
     domain_checks: Vec<(ExprId, SmolStr, GdpHullScope)>,
     pure_big_m: FxHashSet<BooleanId>,
@@ -433,18 +460,21 @@ struct Compiler<'a> {
 }
 
 impl PlanBuilder {
-    #[expect(clippy::too_many_arguments, reason = "shared atomic planning inputs")]
     pub(super) fn plan_hull(
         &mut self,
         model: &Model,
         options: &GdpReformulationOptions,
         data: &GdpSnapshot,
-        row_start: usize,
-        disjunction_start: usize,
+        starts: GdpPendingStarts,
         methods: &FxHashMap<DisjunctionId, GdpMethod>,
-        overrides: &FxHashMap<DisjunctConstraintId, BigMValues>,
+        overrides: &Overrides,
     ) -> Result<(), GdpError> {
-        if row_start == data.rows.len() && disjunction_start == data.disjunctions.len() {
+        let (row_start, soc_start) = (starts.rows, starts.soc_constraints);
+        let disjunction_start = starts.disjunctions;
+        if row_start == data.rows.len()
+            && soc_start == data.soc_constraints.len()
+            && disjunction_start == data.disjunctions.len()
+        {
             return Ok(());
         }
 
@@ -452,30 +482,26 @@ impl PlanBuilder {
         let pure_big_m = big_m_components(data, options, methods);
 
         if !pure_big_m.is_empty() {
-            self.plan_big_m(
-                model,
-                options,
-                data,
-                row_start,
-                methods,
-                overrides,
-                Some(&pure_big_m),
-            )?;
+            self.plan_big_m(model, options, data, starts, methods, overrides, Some(&pure_big_m))?;
         }
 
-        let boxes = effective_boxes(model, self, options, data, row_start)?;
+        let boxes = effective_boxes(model, self, options, data, starts)?;
         let references = options
             .reference_points
             .iter()
             .map(|(&(.., v), &a)| (v.expect("validated reference handle"), a))
             .collect();
+        let mut arena =
+            PlanningArena::new(&source_arena, options.planning_limits.expression_nodes)?;
+        for node in std::mem::take(&mut self.generated_nodes) {
+            arena.push(node)?;
+        }
         let mut compiler = Compiler {
             model,
             options,
             data,
             plan: self,
-            // One private copy for the entire transformation, we never do one copy per scope.
-            arena: PlanningArena::new(&source_arena, options.planning_limits.expression_nodes)?,
+            arena,
             boxes,
             references,
             binary_booleans: data
@@ -492,6 +518,7 @@ impl PlanBuilder {
             methods,
             overrides,
             row_start,
+            soc_start,
             disjunction_start,
             domain_checks: Vec::new(),
             pure_big_m,
@@ -514,6 +541,7 @@ impl PlanBuilder {
                     hierarchical_m: Vec::new(),
                 })
                 .collect(),
+            soc_reports: (soc_start..data.soc_constraints.len()).map(empty_soc_report).collect(),
             disjunction_reports: data
                 .disjunctions
                 .iter()
@@ -540,10 +568,22 @@ impl PlanBuilder {
                 .filter(|r| !compiler.pure_big_m.contains(&data.rows[r.source.index()].indicator)),
         );
         compiler.plan.report.rows.sort_unstable_by_key(|r| r.source.index());
+        compiler.plan.report.soc_constraints.extend(compiler.soc_reports.into_iter().filter(|r| {
+            !compiler.pure_big_m.contains(&data.soc_constraints[r.source.index()].indicator)
+        }));
+        compiler.plan.report.soc_constraints.sort_unstable_by_key(|r| r.source.index());
 
         compiler.plan.report.disjunctions.extend(compiler.disjunction_reports);
 
         Ok(())
+    }
+}
+
+fn empty_soc_report(index: usize) -> GdpSocArtifacts {
+    GdpSocArtifacts {
+        source: DisjunctSocConstraintId(u32::try_from(index).expect("cone ID")),
+        constraints: Vec::new(),
+        upper_m: None,
     }
 }
 
@@ -552,12 +592,17 @@ fn effective_boxes(
     plan: &mut PlanBuilder,
     options: &GdpReformulationOptions,
     data: &GdpSnapshot,
-    row_start: usize,
+    starts: GdpPendingStarts,
 ) -> Result<Vec<Bounds>, GdpError> {
     let arena = model.arena();
 
-    for row in &data.rows[row_start..] {
+    for row in &data.rows[starts.rows..] {
         plan.dependencies(&arena, row.lhs);
+    }
+    for cone in &data.soc_constraints[starts.soc_constraints..] {
+        for &root in cone.components() {
+            plan.dependencies(&arena, root);
+        }
     }
 
     let source = model.resolved_variables();
@@ -817,7 +862,98 @@ impl Compiler<'_> {
             blocks[source.indicator.index()].push(row);
         }
 
+        for i in self.soc_start..self.data.soc_constraints.len() {
+            let indicator = self.data.soc_constraints[i].indicator;
+            if self.pure_big_m.contains(&indicator) {
+                continue;
+            }
+
+            self.plan.record_row_expansions(1)?;
+            let row = self.source_cone(i)?;
+            blocks[indicator.index()].push(row);
+        }
+
         Ok(blocks)
+    }
+
+    /// An explicit source cone with active selectors fixed to one.
+    fn source_cone(&mut self, index: usize) -> Result<Row, GdpError> {
+        let source = &self.data.soc_constraints[index];
+        let affine = |compiler: &mut Self, root: ExprId| {
+            let (terms, residual) = compiler.arena.split_source(root)?;
+            if !residual.is_empty() {
+                return Err(GdpError::InvalidExpression(source.name.clone()));
+            }
+
+            let mut linear = Linear::constant(terms.constant);
+            for &(variable, coefficient) in terms.coeffs.iter() {
+                if compiler.selector_is_active(variable, source.indicator) {
+                    linear.constant += coefficient;
+                } else {
+                    linear.terms.push((variable, coefficient));
+                }
+            }
+            if !linear.constant.is_finite() {
+                return Err(GdpError::NumericOverflow);
+            }
+            linear.normalize(&mut compiler.arena.coefficient_slots)?;
+            Ok(linear)
+        };
+
+        let members =
+            source.terms().iter().map(|&root| affine(self, root)).collect::<Result<Vec<_>, _>>()?;
+        let head = source.head().try_map(|root| affine(self, root))?;
+        let roundoff = coefficient_roundoff(
+            members.iter().chain(head.iter()).flat_map(|l| l.terms.iter().map(|&(_, c)| c)),
+        );
+
+        Ok(Row {
+            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, true))),
+            lower: f64::NEG_INFINITY,
+            upper: 0.0,
+            name: source.name.clone(),
+            origins: vec![Origin::Cone(index - self.soc_start)],
+            kind: RowKind::SourceCone(DisjunctSocConstraintId(
+                u32::try_from(index).expect("cone ID"),
+            )),
+            enforcement: RowEnforcement::Conditional,
+            roundoff,
+        })
+    }
+
+    /// With `algebraic`, an explicit cone written as its algebraic form, plus
+    /// `head >= 0` rows when the cone itself had to enforce them.
+    fn algebraic(&mut self, mut row: Row, algebraic: bool) -> Result<Vec<Row>, GdpError> {
+        let RowBody::Cone(cone) = &row.body else {
+            return Ok(vec![row]);
+        };
+        if !algebraic {
+            return Ok(vec![row]);
+        }
+
+        let cone = Arc::clone(cone);
+        row.body = match cone.expression {
+            Some(expression) => RowBody::Expression(expression),
+            None => Products::cone(&cone.members, &cone.head).body(&mut self.arena)?,
+        };
+        let mut output = Vec::with_capacity(1 + cone.head.component_count());
+        if cone.signed_heads {
+            for head in cone.head.iter().filter(|head| !head.is_nonnegative_constant()) {
+                self.plan.record_row_expansions(1)?;
+                output.push(Row {
+                    body: self.arena.affine_body(head.clone())?,
+                    lower: 0.0,
+                    upper: f64::INFINITY,
+                    name: row.name.clone(),
+                    origins: row.origins.clone(),
+                    kind: RowKind::Reformulated,
+                    enforcement: row.enforcement,
+                    roundoff: row.roundoff,
+                });
+            }
+        }
+        output.insert(0, row);
+        Ok(output)
     }
 
     fn selector_is_active(&self, variable: VarId, branch: BooleanId) -> bool {
@@ -973,9 +1109,11 @@ impl Compiler<'_> {
                     blocks[parent.index()].push(row);
                 }
                 _ => {
-                    let algebraic =
-                        matches!(row.body, RowBody::Cone(_)) && self.algebraic_cones_above(parent);
-                    self.emit(row.with_algebraic_cone(algebraic))?;
+                    let algebraic = matches!(row.body, RowBody::Cone(_))
+                        && (self.plan.algebraic_cones() || self.algebraic_cones_above(parent));
+                    for row in self.algebraic(row, algebraic)? {
+                        self.emit(row)?;
+                    }
                 }
             }
         }
@@ -1012,7 +1150,7 @@ impl Compiler<'_> {
         match &row.body {
             RowBody::Affine(body) => Arc::clone(&body.support),
             RowBody::Expression(root) => self.expression_support(*root),
-            RowBody::Cone(cone) => self.expression_support(cone.expression),
+            RowBody::Cone(cone) => Arc::clone(&cone.support),
         }
     }
 
@@ -1033,12 +1171,14 @@ impl Compiler<'_> {
 
     fn emit(&mut self, row: Row) -> Result<(), GdpError> {
         if let RowBody::Cone(cone) = row.body {
-            let ConeBody { members, u, v, .. } = Arc::unwrap_or_clone(cone);
+            debug_assert!(row.kind.source_cone().is_none(), "unrelaxed source cone");
+            let ConeBody { members, head, .. } = Arc::unwrap_or_clone(cone);
             let generated =
-                GeneratedSocConstraintId::from_raw(self.plan.cone(self.model, members, u, v)?);
+                GeneratedSocConstraintId::from_raw(self.plan.cone(self.model, members, head)?);
             for origin in row.origins {
                 match origin {
                     Origin::Numeric(i) => self.row_reports[i].constraints.push(generated.into()),
+                    Origin::Cone(i) => self.soc_reports[i].constraints.push(generated.into()),
                     Origin::Epigraph(i) => {
                         self.plan.report.hull_epigraphs[i].cones.push(generated.into());
                     }
@@ -1070,6 +1210,7 @@ impl Compiler<'_> {
         for origin in row.origins {
             match origin {
                 Origin::Numeric(i) => self.row_reports[i].constraints.push(generated.into()),
+                Origin::Cone(i) => self.soc_reports[i].constraints.push(generated.into()),
                 Origin::Disjunction(i) => self.disjunction_reports[i].constraints.push(generated),
                 Origin::Bounds(i) => self.plan.report.hull_variables[i].constraints.push(generated),
                 Origin::Unshifted(i) => {
@@ -1416,7 +1557,7 @@ impl Compiler<'_> {
 
             for row in rows {
                 if self.row_is_local_to(&row, branch) && !disaggregate_local {
-                    output.push(row.with_algebraic_cone(algebraic_cones));
+                    output.extend(self.algebraic(row, algebraic_cones)?);
                     continue;
                 }
 
@@ -1472,9 +1613,8 @@ impl Compiler<'_> {
         if let RowBody::Cone(cone) = &row.body {
             let cone = Arc::clone(cone);
             let algebraic = settings.cone_form() == Some(HullConeForm::Algebraic);
-            return Ok(vec![
-                self.hull_cone(&row, &cone, substitution)?.with_algebraic_cone(algebraic),
-            ]);
+            let row = self.hull_cone(&row, &cone, substitution)?;
+            return self.algebraic(row, algebraic);
         }
 
         let mut output = Vec::new();
@@ -2001,19 +2141,19 @@ impl Compiler<'_> {
             unreachable!("products build expression bodies")
         };
 
-        output.push(
-            Row {
-                body: RowBody::Cone(Arc::new(ConeBody { members, u, v, expression })),
-                lower: f64::NEG_INFINITY,
-                upper: 0.0,
-                name: row.name.clone(),
-                origins: row.origins.clone(),
-                kind: RowKind::Reformulated,
-                enforcement: RowEnforcement::Homogeneous { activation: substitution.activation },
-                roundoff: row.roundoff,
-            }
-            .with_algebraic_cone(algebraic),
-        );
+        // The fallback check above certified both heads' signs.
+        let cone = ConeBody::new(members, SocHead::Rotated(u, v), Some(expression), false);
+        let cone = Row {
+            body: RowBody::Cone(Arc::new(cone)),
+            lower: f64::NEG_INFINITY,
+            upper: 0.0,
+            name: row.name.clone(),
+            origins: row.origins.clone(),
+            kind: RowKind::Reformulated,
+            enforcement: RowEnforcement::Homogeneous { activation: substitution.activation },
+            roundoff: row.roundoff,
+        };
+        output.extend(self.algebraic(cone, algebraic)?);
 
         Ok(Ok(output))
     }
@@ -2090,18 +2230,10 @@ impl Compiler<'_> {
         };
 
         let members: Vec<_> = cone.members.iter().map(homogenized).collect();
-        let (u, v) = (homogenized(&cone.u), homogenized(&cone.v));
-        let mut products = Products::default();
-        for member in &members {
-            products.multiply(member, member, 1.0);
-        }
-        products.multiply(&u, &v, -2.0);
-        let RowBody::Expression(expression) = products.body(&mut self.arena)? else {
-            unreachable!("products build expression bodies")
-        };
+        let head = cone.head.as_ref().map(homogenized);
 
         Ok(Row {
-            body: RowBody::Cone(Arc::new(ConeBody { members, u, v, expression })),
+            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, cone.signed_heads))),
             lower: f64::NEG_INFINITY,
             upper: 0.0,
             name: row.name.clone(),
@@ -2197,6 +2329,11 @@ impl Compiler<'_> {
             return Ok(vec![row]);
         }
 
+        if let RowBody::Cone(cone) = &row.body {
+            let cone = Arc::clone(cone);
+            return self.conic_big_m(&row, &cone, branch);
+        }
+
         let BigMRowAnalysis { bounds, mut affine, residual } = match &row.body {
             RowBody::Affine(body) => super::big_m::analyze_big_m_affine(
                 &Bounder::from_boxes(&self.arena, &self.boxes),
@@ -2209,18 +2346,13 @@ impl Compiler<'_> {
                 &row.name,
                 &mut self.arena.coefficient_slots,
             )?,
-            RowBody::Cone(cone) => analyze_big_m_row(
-                &mut Bounder::from_boxes(&self.arena.inner, &self.boxes),
-                cone.expression,
-                &row.name,
-                &mut self.arena.coefficient_slots,
-            )?,
+            RowBody::Cone(_) => unreachable!("cones are relaxed above"),
         };
 
         let explicit = row
             .kind
             .source_constraint()
-            .and_then(|id| self.overrides.get(&id).copied())
+            .and_then(|id| self.overrides.rows.get(&id).copied())
             .unwrap_or_default();
         let amounts = row_m(
             Bounds { lower: row.lower, upper: row.upper },
@@ -2287,6 +2419,46 @@ impl Compiler<'_> {
         }
 
         Ok(output)
+    }
+
+    /// Conic Big-M `||w|| <= t + M (1 - y)` of a cone row.
+    fn conic_big_m(
+        &mut self,
+        row: &Row,
+        cone: &ConeBody,
+        branch: BooleanId,
+    ) -> Result<Vec<Row>, GdpError> {
+        let source = row.kind.source_cone();
+        let bounder = Bounder::from_boxes(&self.arena.inner, &self.boxes);
+        let ConicBigM { members, head, m } = conic_big_m(
+            &bounder,
+            &cone.members,
+            &cone.head,
+            &row.name,
+            &self.data.booleans[branch.index()],
+            self.options,
+            self.methods,
+            source.and_then(|id| self.overrides.cones.get(&id).copied()),
+            &mut self.arena.coefficient_slots,
+        )?;
+
+        if let Some(id) = source {
+            self.soc_reports[id.index() - self.soc_start].upper_m = Some(m);
+        }
+
+        self.plan.record_row_expansions(1)?;
+        let head = SocHead::Standard(head);
+
+        Ok(vec![Row {
+            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, true))),
+            lower: f64::NEG_INFINITY,
+            upper: 0.0,
+            name: row.name.clone(),
+            origins: row.origins.clone(),
+            kind: RowKind::Reformulated,
+            enforcement: RowEnforcement::Conditional,
+            roundoff: row.roundoff,
+        }])
     }
 
     fn enumerate(
@@ -2733,35 +2905,6 @@ impl RecoverySum {
     }
 }
 
-/// Polynomial coefficients accumulated from products of affine forms.
-#[derive(Clone, Default)]
-struct Products {
-    quadratic: Vec<(VarId, VarId, f64)>,
-    linear: Vec<(VarId, f64)>,
-    constant: f64,
-}
-
-impl Products {
-    /// Add `scale*a*b`.
-    fn multiply(&mut self, a: &Linear, b: &Linear, scale: f64) {
-        if scale == 0.0 {
-            return;
-        }
-
-        for &(u, x) in &a.terms {
-            for &(v, y) in &b.terms {
-                self.quadratic.push((u, v, scale * x * y));
-            }
-            self.linear.push((u, scale * x * b.constant));
-        }
-        for &(v, y) in &b.terms {
-            self.linear.push((v, scale * a.constant * y));
-        }
-
-        self.constant += scale * a.constant * b.constant;
-    }
-}
-
 /// The degree-one part of the exact quadratic Hull, expanded at the
 /// references `r` with compensated sums:
 ///
@@ -2834,8 +2977,7 @@ fn lifted(substitution: &Substitution, v: VarId) -> Linear {
 
 impl Products {
     fn body(self, arena: &mut PlanningArena) -> Result<RowBody, GdpError> {
-        let body = QuadraticTerms::from_coefficients(self.quadratic, self.linear, self.constant)
-            .map_err(|_| GdpError::NumericOverflow)?;
+        let body = self.terms()?;
         Ok(RowBody::Expression(arena.push(ExprNode::Quadratic(Arc::new(body)))?))
     }
 }

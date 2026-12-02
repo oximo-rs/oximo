@@ -8,8 +8,8 @@ use smol_str::SmolStr;
 use super::fmt_num;
 use crate::Model;
 use crate::gdp::{
-    BooleanId, Cardinality, DisjunctConstraintId, DisjunctState, DisjunctionId, DisjunctionKind,
-    LogicalConstraintId, LogicalExpr, ReformulationState,
+    BooleanId, Cardinality, DisjunctConstraintId, DisjunctSocConstraintId, DisjunctState,
+    DisjunctionId, DisjunctionKind, LogicalConstraintId, LogicalExpr, ReformulationState,
 };
 use crate::var::var_name;
 
@@ -25,6 +25,13 @@ pub struct BooleanDisplay<'a> {
 pub struct DisjunctConstraintDisplay<'a> {
     model: &'a Model,
     id: DisjunctConstraintId,
+}
+
+/// Displays a named conditional cone with its indicator and state.
+#[derive(Debug)]
+pub struct DisjunctSocConstraintDisplay<'a> {
+    model: &'a Model,
+    id: DisjunctSocConstraintId,
 }
 
 /// Displays a disjunction's selection rule, branches, parent, and state.
@@ -69,6 +76,15 @@ impl Model {
         id: impl Into<DisjunctConstraintId>,
     ) -> DisjunctConstraintDisplay<'_> {
         DisjunctConstraintDisplay { model: self, id: id.into() }
+    }
+
+    /// Display a conditional cone, resolving expressions and Boolean names.
+    #[must_use]
+    pub fn display_disjunct_soc_constraint(
+        &self,
+        id: impl Into<DisjunctSocConstraintId>,
+    ) -> DisjunctSocConstraintDisplay<'_> {
+        DisjunctSocConstraintDisplay { model: self, id: id.into() }
     }
 
     /// Display a disjunction's named branches and optional parent guard.
@@ -148,6 +164,18 @@ impl fmt::Display for DisjunctConstraintDisplay<'_> {
             (false, false) => write!(f, "{expression} free")?,
         }
         f.write_str(state_suffix(row.state()))
+    }
+}
+
+impl fmt::Display for DisjunctSocConstraintDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data = self.model.gdp.borrow();
+        let arena = self.model.arena.borrow();
+        let vars = self.model.variables.borrow();
+        let cone = &data.soc_constraints[self.id.index()];
+        write!(f, "{}: {} -> ", cone.name, data.booleans[cone.indicator.index()].name)?;
+        super::write_soc_body(f, &arena, cone.terms(), cone.head(), &|v| var_name(&vars, v))?;
+        f.write_str(state_suffix(cone.state()))
     }
 }
 
@@ -300,6 +328,7 @@ impl fmt::Display for GdpDisplay<'_> {
 
         if data.booleans.is_empty()
             && data.rows.is_empty()
+            && data.soc_constraints.is_empty()
             && data.disjunctions.is_empty()
             && data.logical_constraints.is_empty()
         {
@@ -315,6 +344,12 @@ impl fmt::Display for GdpDisplay<'_> {
         for index in 0..data.rows.len() {
             let id = DisjunctConstraintId(u32::try_from(index).expect("GDP row count fits u32"));
             writeln!(f, "  {}", self.model.display_disjunct_constraint(id))?;
+        }
+
+        for index in 0..data.soc_constraints.len() {
+            let id =
+                DisjunctSocConstraintId(u32::try_from(index).expect("GDP cone count fits u32"));
+            writeln!(f, "  {}", self.model.display_disjunct_soc_constraint(id))?;
         }
 
         for index in 0..data.disjunctions.len() {

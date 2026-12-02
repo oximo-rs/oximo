@@ -7,15 +7,80 @@ use super::{
     GdpSizeLimits,
 };
 use oximo_core::gdp::{
-    BooleanId, GdpBooleanMapping, GdpPendingStarts, GdpReformulationReport,
+    BooleanId, GdpBooleanMapping, GdpGeneratedConstraint, GdpPendingStarts, GdpReformulationReport,
     GdpReformulationReportData,
 };
 use oximo_core::{
     Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, Model, ParamId,
-    ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, UnaryOp, VarId,
+    ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
 };
-use oximo_expr::SignedExpr;
+use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId};
+use oximo_expr::{QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
+
+/// The standard cone `||members|| <= head` equivalent to a cone with this head.
+/// A rotated cone `||w||^2 <= 2 u v`, `u, v >= 0` becomes
+/// `||(2 w, u - 2 v)|| <= u + 2 v`.
+pub(super) fn standard_cone(members: &[Linear], head: &SocHead<Linear>) -> (Vec<Linear>, Linear) {
+    match head {
+        SocHead::Standard(t) => (members.to_vec(), t.clone()),
+        SocHead::Rotated(u, v) => (
+            members
+                .iter()
+                .map(|w| w.clone().scaled(2.0))
+                .chain([u.clone().add(v.clone().scaled(-2.0))])
+                .collect(),
+            u.clone().add(v.clone().scaled(2.0)),
+        ),
+    }
+}
+
+/// Polynomial coefficients accumulated from products of affine forms.
+#[derive(Clone, Default)]
+pub(super) struct Products {
+    pub(super) quadratic: Vec<(VarId, VarId, f64)>,
+    pub(super) linear: Vec<(VarId, f64)>,
+    pub(super) constant: f64,
+}
+
+impl Products {
+    /// Add `scale*a*b`.
+    pub(super) fn multiply(&mut self, a: &Linear, b: &Linear, scale: f64) {
+        if scale == 0.0 {
+            return;
+        }
+
+        for &(u, x) in &a.terms {
+            for &(v, y) in &b.terms {
+                self.quadratic.push((u, v, scale * x * y));
+            }
+            self.linear.push((u, scale * x * b.constant));
+        }
+        for &(v, y) in &b.terms {
+            self.linear.push((v, scale * a.constant * y));
+        }
+
+        self.constant += scale * a.constant * b.constant;
+    }
+
+    /// `||members||^2 - t^2` or `||members||^2 - 2 u v`, nonpositive on the cone.
+    pub(super) fn cone(members: &[Linear], head: &SocHead<Linear>) -> Self {
+        let mut products = Self::default();
+        for member in members {
+            products.multiply(member, member, 1.0);
+        }
+        match head {
+            SocHead::Standard(t) => products.multiply(t, t, -1.0),
+            SocHead::Rotated(u, v) => products.multiply(u, v, -2.0),
+        }
+        products
+    }
+
+    pub(super) fn terms(self) -> Result<QuadraticTerms, GdpError> {
+        QuadraticTerms::from_coefficients(self.quadratic, self.linear, self.constant)
+            .map_err(|_| GdpError::NumericOverflow)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Linear {
@@ -49,6 +114,11 @@ impl Linear {
 
     pub(super) fn not(self) -> Self {
         Self::constant(1.0).add(self.scaled(-1.0))
+    }
+
+    /// A constant `>= 0`, so a sign row on it would be redundant.
+    pub(super) fn is_nonnegative_constant(&self) -> bool {
+        self.terms.iter().all(|&(_, c)| c == 0.0) && self.constant >= 0.0
     }
 
     pub(super) fn normalize(
@@ -99,18 +169,21 @@ struct Row {
     canonical: bool,
 }
 
-/// Rotated cone `||members||^2 <= 2 u v`, `u, v >= 0`.
+/// Cone `||members|| <= t` or rotated cone `||members||^2 <= 2 u v`, `u, v >= 0`.
 #[derive(Debug)]
 struct Cone {
     name: String,
     members: Vec<Linear>,
-    u: Linear,
-    v: Linear,
+    head: SocHead<Linear>,
 }
 
 impl Cone {
     fn components_mut(&mut self) -> impl Iterator<Item = &mut Linear> {
-        [&mut self.u, &mut self.v].into_iter().chain(&mut self.members)
+        let (first, second) = match &mut self.head {
+            SocHead::Standard(t) => (t, None),
+            SocHead::Rotated(u, v) => (u, Some(v)),
+        };
+        std::iter::once(first).chain(second).chain(&mut self.members)
     }
 
     /// Register the validated cone.
@@ -126,9 +199,16 @@ impl Cone {
             ScalarAffineFunction::try_from(Expr::new(id, model.__sum_context()))
                 .expect("planned cone components are affine")
         };
-        let Self { name, members, u, v } = self;
+        let Self { name, members, head } = self;
         let members: Vec<_> = members.into_iter().map(affine).collect();
-        model.add_rotated_soc_constraint(name, members, affine(u), affine(v));
+        match head {
+            SocHead::Standard(t) => {
+                model.add_soc_constraint(name, members, affine(t));
+            }
+            SocHead::Rotated(u, v) => {
+                model.add_rotated_soc_constraint(name, members, affine(u), affine(v));
+            }
+        }
     }
 }
 
@@ -150,6 +230,7 @@ pub(super) struct PlanBuilder {
     source_constraints: usize,
     size_limits: GdpSizeLimits,
     planning_limits: GdpPlanningLimits,
+    cone_output: super::GdpConeOutput,
     pub(super) logic: LogicCompiler,
     pub(super) generated_nodes: Vec<ExprNode>,
     pub(super) source_nodes: usize,
@@ -203,8 +284,20 @@ impl PlanBuilder {
             validate_m(values.upper)?;
         }
 
+        for (&handle, &value) in &options.soc_big_m {
+            if handle.model_id() != model.id() || handle.id().index() >= data.soc_constraints.len()
+            {
+                return Err(GdpError::ForeignHandle("conditional cone"));
+            }
+
+            validate_m(Some(value))?;
+        }
+
         let methods: FxHashMap<_, _> = options.methods.iter().map(|(h, m)| (h.id(), *m)).collect();
-        let overrides: FxHashMap<_, _> = options.big_m.iter().map(|(h, m)| (h.id(), *m)).collect();
+        let overrides = super::Overrides {
+            rows: options.big_m.iter().map(|(h, m)| (h.id(), *m)).collect(),
+            cones: options.soc_big_m.iter().map(|(h, m)| (h.id(), *m)).collect(),
+        };
         let mut plan = Self {
             variables: Vec::new(),
             rows: Vec::new(),
@@ -222,6 +315,7 @@ impl PlanBuilder {
             source_constraints: model.num_constraints(),
             size_limits: options.size_limits,
             planning_limits: options.planning_limits,
+            cone_output: options.cone_output,
             logic: LogicCompiler::new(data.booleans.len() + 2),
             generated_nodes: Vec::new(),
             source_nodes: model.arena().len(),
@@ -243,27 +337,20 @@ impl PlanBuilder {
         }
 
         let arena = model.arena();
+        let starts = model.__gdp_pending_starts();
         let GdpPendingStarts {
-            rows: row_start,
             disjunctions: disjunction_start,
             logical_constraints: logical_start,
-        } = model.__gdp_pending_starts();
+            ..
+        } = starts;
 
         let has_hull = matches!(options.default_method, super::GdpMethod::Hull(_))
             || methods.values().any(|m| matches!(m, super::GdpMethod::Hull(_)));
 
         if has_hull {
-            plan.plan_hull(
-                model,
-                options,
-                &data,
-                row_start,
-                disjunction_start,
-                &methods,
-                &overrides,
-            )?;
+            plan.plan_hull(model, options, &data, starts, &methods, &overrides)?;
         } else {
-            plan.plan_big_m(model, options, &data, row_start, &methods, &overrides, None)?;
+            plan.plan_big_m(model, options, &data, starts, &methods, &overrides, None)?;
         }
 
         plan.selection_rows(model, &data, disjunction_start, options, &methods)?;
@@ -354,7 +441,9 @@ impl PlanBuilder {
 
         self.expression_nodes =
             self.cones.iter().try_fold(self.expression_nodes, |total, cone| {
-                total.checked_add(cone.members.len() + 2).ok_or(GdpError::Capacity)
+                total
+                    .checked_add(cone.members.len() + cone.head.component_count())
+                    .ok_or(GdpError::Capacity)
             })?;
         u32::try_from(arena_len.checked_add(self.expression_nodes).ok_or(GdpError::Capacity)?)
             .map_err(|_| GdpError::Capacity)?;
@@ -572,15 +661,27 @@ impl PlanBuilder {
         Ok(id)
     }
 
-    /// Plan the rotated cone `||members||^2 <= 2 u v`.
+    /// Plan the cone `||members|| <= t` or `||members||^2 <= 2 u v`.
     pub(super) fn cone(
         &mut self,
         model: &Model,
         members: Vec<Linear>,
-        u: Linear,
-        v: Linear,
+        head: SocHead<Linear>,
     ) -> Result<SocConstraintId, GdpError> {
-        debug_assert!(!members.is_empty(), "a planned rotated cone needs a member");
+        debug_assert!(!members.is_empty(), "a planned cone needs a member");
+        debug_assert!(self.cone_output != super::GdpConeOutput::Algebraic, "algebraic cone output");
+        let (members, head) = match (self.cone_output, head) {
+            (super::GdpConeOutput::Standard, head @ SocHead::Rotated(..)) => {
+                let (members, head) = standard_cone(&members, &head);
+                (members, SocHead::Standard(head))
+            }
+
+            // `||w|| <= t` iff `||w||^2 <= 2 (t / 2) t`, `t >= 0`.
+            (super::GdpConeOutput::Rotated, SocHead::Standard(t)) => {
+                (members, SocHead::Rotated(t.clone().scaled(0.5), t))
+            }
+            (_, head) => (members, head),
+        };
         self.check_size(0, 1, 0)?;
         self.record_row_expansions(1)?;
         let index = self.next_cone.checked_add(self.cones.len()).ok_or(GdpError::Capacity)?;
@@ -598,9 +699,40 @@ impl PlanBuilder {
             }
         }
 
-        self.cones.push(Cone { name, members, u, v });
+        self.cones.push(Cone { name, members, head });
 
         Ok(id)
+    }
+
+    /// Whether cones must be written as quadratic rows.
+    pub(super) fn algebraic_cones(&self) -> bool {
+        self.cone_output == super::GdpConeOutput::Algebraic
+    }
+
+    /// Plan a relaxed cone in the backend's form.
+    pub(super) fn cone_constraints(
+        &mut self,
+        model: &Model,
+        members: Vec<Linear>,
+        head: SocHead<Linear>,
+    ) -> Result<Vec<GdpGeneratedConstraint>, GdpError> {
+        if !self.algebraic_cones() {
+            let id = self.cone(model, members, head)?;
+            return Ok(vec![GeneratedSocConstraintId::from_raw(id).into()]);
+        }
+
+        let terms = Products::cone(&members, &head).terms()?;
+        let index = self.source_nodes.checked_add(self.generated_nodes.len());
+        let node = ExprId(index.and_then(|i| u32::try_from(i).ok()).ok_or(GdpError::Capacity)?);
+        self.generated_nodes.push(ExprNode::Quadratic(std::sync::Arc::new(terms)));
+        let residual = [SignedExpr { id: node, neg: false }];
+        let mut ids =
+            vec![self.row(model, Some(&residual), Linear::default(), f64::NEG_INFINITY, 0.0)?];
+        for head in head.iter().filter(|head| !head.is_nonnegative_constant()) {
+            ids.push(self.row(model, None, head.clone(), 0.0, f64::INFINITY)?);
+        }
+
+        Ok(ids.into_iter().map(|id| GeneratedConstraintId::from_raw(id).into()).collect())
     }
 
     /// Numeric bodies are normalized before checked shifts append or update
@@ -742,6 +874,7 @@ impl ValidatedPlan {
         let report = GdpReformulationReport::from(report).__with_model_id(model.id());
 
         if report.rows.is_empty()
+            && report.soc_constraints.is_empty()
             && report.disjunctions.is_empty()
             && report.logical_constraints.is_empty()
         {

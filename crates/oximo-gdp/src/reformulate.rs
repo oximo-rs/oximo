@@ -1,8 +1,8 @@
 //! Plan first, then append solver-independent algebraic rows.
 
 use oximo_core::gdp::{
-    BooleanId, BoundSide, DisjunctConstraintHandle, DisjunctionHandle, DisjunctionId,
-    GdpPlanningStatistics, GdpRangeHandles, GdpReformulationReport,
+    BooleanId, BoundSide, DisjunctConstraintHandle, DisjunctSocConstraintHandle, DisjunctionHandle,
+    DisjunctionId, GdpPlanningStatistics, GdpRangeHandles, GdpReformulationReport,
 };
 use oximo_core::{Expr, Model, ModelId, ReformulatedModel, VarId};
 use rustc_hash::FxHashMap;
@@ -15,6 +15,13 @@ mod logic;
 mod plan;
 
 use plan::PlanBuilder;
+
+/// Asserted relaxation amounts by source ID.
+#[derive(Debug, Default)]
+struct Overrides {
+    rows: FxHashMap<oximo_core::gdp::DisjunctConstraintId, BigMValues>,
+    cones: FxHashMap<oximo_core::gdp::DisjunctSocConstraintId, f64>,
+}
 
 /// Big-M settings for a disjunction. Automatic estimates take precedence over fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,8 +143,9 @@ pub enum HullConeForm {
     /// Rotated second-order cone constraints `||L'u||^2 <= 2 (t/2) y` with
     /// `sign*Q = L L'`.
     ///
-    /// [`GdpSolver`](crate::GdpSolver) switches to [`Self::Algebraic`] for
-    /// backends that do not accept rotated cones.
+    /// [`GdpSolver`](crate::GdpSolver) rewrites rotated cones as equivalent
+    /// standard cones for backends with only standard cones, and switches to
+    /// [`Self::Algebraic`] only for backends without any cones.
     #[default]
     Explicit,
     /// Quadratic rows, for solvers or file writers without cone support.
@@ -301,11 +309,32 @@ pub struct GdpReformulationOptions {
     default_method: GdpMethod,
     methods: FxHashMap<DisjunctionHandle, GdpMethod>,
     big_m: FxHashMap<DisjunctConstraintHandle, BigMValues>,
+    soc_big_m: FxHashMap<DisjunctSocConstraintHandle, f64>,
     fallback: Option<f64>,
     bound_tightening: bool,
     reference_points: FxHashMap<(ModelId, Option<VarId>), f64>,
     size_limits: GdpSizeLimits,
     planning_limits: GdpPlanningLimits,
+    cone_output: GdpConeOutput,
+}
+
+/// How generated cones are written:
+/// Hull cones of conditional cones and of convex quadratic sides, and conic Big-M cones.
+///
+/// [`GdpSolver`](crate::GdpSolver) keeps this choice when the backend accepts
+/// it, otherwise it picks the closest form the backend's profile accepts.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GdpConeOutput {
+    #[default]
+    Native,
+    /// Rotated cones as the equivalent `||(2 w, u - 2 v)|| <= u + 2 v`.
+    Standard,
+    /// Standard cones as the equivalent `||w||^2 <= 2 (t / 2) t`.
+    Rotated,
+    /// Quadratic rows plus `head >= 0` rows, for backends and file formats
+    /// without cones.
+    Algebraic,
 }
 
 impl Default for GdpReformulationOptions {
@@ -341,16 +370,31 @@ impl GdpReformulationOptions {
             default_method: method.into(),
             methods: FxHashMap::default(),
             big_m: FxHashMap::default(),
+            soc_big_m: FxHashMap::default(),
             fallback: None,
             bound_tightening: true,
             reference_points: FxHashMap::default(),
             size_limits: GdpSizeLimits::default(),
             planning_limits: GdpPlanningLimits::default(),
+            cone_output: GdpConeOutput::Native,
         }
     }
 
+    /// Write every generated cone in this form, including conic Big-M cones.
+    #[must_use]
+    pub fn with_cone_output(mut self, output: GdpConeOutput) -> Self {
+        self.cone_output = output;
+        if output == GdpConeOutput::Algebraic { self.with_algebraic_cones() } else { self }
+    }
+
+    /// The form of generated cones.
+    #[must_use]
+    pub const fn cone_output(&self) -> GdpConeOutput {
+        self.cone_output
+    }
+
     /// Write every [`HullConeForm::Explicit`] cone algebraically.
-    pub(crate) fn with_algebraic_cones(mut self) -> Self {
+    fn with_algebraic_cones(mut self) -> Self {
         let lower = |method: &mut GdpMethod| {
             if let GdpMethod::Hull(hull) = method
                 && hull.cone_form() == Some(HullConeForm::Explicit)
@@ -458,6 +502,20 @@ impl GdpReformulationOptions {
     #[must_use]
     pub fn with_big_m(mut self, row: DisjunctConstraintHandle, values: BigMValues) -> Self {
         self.big_m.insert(row, values);
+        self
+    }
+
+    /// Assert the head relaxation `M` of a conditional cone relaxed by Big-M
+    /// as `||w|| <= t + M (1 - y)`. Rotated cones use the eq. standard cone
+    /// `||(2 w, u - 2 v)|| <= u + 2 v`.
+    ///
+    /// `M` must satisfy `M >= ||w|| - t` at every point of the feasible
+    ///  region where the cone is inactive.
+    ///
+    /// Cones use a single `M` over the global box.
+    #[must_use]
+    pub fn with_soc_big_m(mut self, cone: DisjunctSocConstraintHandle, value: f64) -> Self {
+        self.soc_big_m.insert(cone, value);
         self
     }
 

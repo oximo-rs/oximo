@@ -13,7 +13,8 @@ use smol_str::SmolStr;
 
 use crate::constraint::{ConstraintId, IntoRhs, Relate};
 use crate::function_set::{
-    FunctionDegree, IntoFunction, PreparedScalarConstraint, ScalarConstraintInput,
+    FunctionDegree, IntoAffineFunction, IntoFunction, PreparedScalarConstraint, RotatedHead,
+    ScalarConstraintInput, SocHeadInput, SocMember,
 };
 use crate::{FromIndexKey, IndexKey, Model, ReformulatedModel, Set, display_index_key};
 
@@ -33,6 +34,7 @@ macro_rules! gdp_id {
 gdp_id!(BooleanId);
 gdp_id!(DisjunctionId);
 gdp_id!(DisjunctConstraintId);
+gdp_id!(DisjunctSocConstraintId);
 gdp_id!(LogicalConstraintId);
 
 /// A logical decision with an explicit algebraic binary counterpart.
@@ -378,6 +380,7 @@ macro_rules! gdp_handle {
 }
 gdp_handle!(DisjunctionHandle, DisjunctionId);
 gdp_handle!(DisjunctConstraintHandle, DisjunctConstraintId);
+gdp_handle!(DisjunctSocConstraintHandle, DisjunctSocConstraintId);
 gdp_handle!(LogicalConstraintHandle, LogicalConstraintId);
 
 /// One or two conditional rows returned by a range declaration.
@@ -479,6 +482,38 @@ pub struct DisjunctConstraintRecord {
     state: ReformulationState,
 }
 
+/// Conditional explicit second-order cone.
+/// `||w||_2 <= t` ([`crate::SocKind::Standard`]) or `||w||_2^2 <= 2 u v`,
+/// `u, v >= 0` ([`crate::SocKind::Rotated`]), with affine components.
+#[derive(Clone, Debug)]
+pub struct DisjunctSocConstraintRecord {
+    pub name: SmolStr,
+    pub indicator: BooleanId,
+    pub kind: crate::SocKind,
+    components: crate::SharedSlice<ExprId>,
+    state: ReformulationState,
+}
+
+impl DisjunctSocConstraintRecord {
+    /// The head roots.
+    ///
+    /// # Panics
+    /// Never panics since registration checks that the head fits.
+    pub fn head(&self) -> crate::SocHead<ExprId> {
+        crate::SocHead::from_prefix(self.kind, &self.components).expect("validated SOC dimension")
+    }
+
+    /// The norm terms `w`.
+    pub fn terms(&self) -> &[ExprId] {
+        &self.components[self.kind.head_len()..]
+    }
+
+    /// Every affine root in declared order, heads first.
+    pub fn components(&self) -> &[ExprId] {
+        &self.components
+    }
+}
+
 /// Disjunction source record.
 #[derive(Clone, Debug)]
 pub struct DisjunctionRecord {
@@ -509,7 +544,12 @@ macro_rules! source_state {
         pub const fn state(&self) -> ReformulationState { self.state }
     })+ };
 }
-source_state!(DisjunctConstraintRecord, DisjunctionRecord, LogicalConstraintRecord);
+source_state!(
+    DisjunctConstraintRecord,
+    DisjunctSocConstraintRecord,
+    DisjunctionRecord,
+    LogicalConstraintRecord
+);
 
 /// Side of an interval used by a Big-M diagnostic or override.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -836,6 +876,15 @@ pub struct GdpRowArtifacts {
     pub hierarchical_m: Vec<GdpBigMTerm>,
 }
 
+/// Generated cones and rows for one conditional explicit cone.
+#[derive(Clone, Debug)]
+pub struct GdpSocArtifacts {
+    pub source: DisjunctSocConstraintId,
+    pub constraints: Vec<GdpGeneratedConstraint>,
+    /// Head relaxation `M` of a conic Big-M cone `||w|| <= t + M (1 - y)`.
+    pub upper_m: Option<BigMSide>,
+}
+
 /// Planning work across all pending groups, including nested expansion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GdpPlanningStatistics {
@@ -963,6 +1012,7 @@ pub struct GdpReformulationReportData {
     /// Auxiliary variables created by this call. Boolean counterparts are in `booleans`.
     pub variables: Vec<crate::GeneratedVarId>,
     pub rows: Vec<GdpRowArtifacts>,
+    pub soc_constraints: Vec<GdpSocArtifacts>,
     pub disjunctions: Vec<GdpDisjunctionArtifacts>,
     /// Rows newly emitted for each assertion.
     pub logical_constraints: Vec<GdpLogicalArtifacts>,
@@ -979,6 +1029,7 @@ pub struct GdpReformulationReportData {
 pub struct GdpSnapshot {
     pub booleans: Vec<BooleanRecord>,
     pub rows: Vec<DisjunctConstraintRecord>,
+    pub soc_constraints: Vec<DisjunctSocConstraintRecord>,
     pub disjunctions: Vec<DisjunctionRecord>,
     pub logical_constraints: Vec<LogicalConstraintRecord>,
 }
@@ -1003,6 +1054,7 @@ impl std::ops::Deref for GdpView<'_> {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GdpPendingStarts {
     pub rows: usize,
+    pub soc_constraints: usize,
     pub disjunctions: usize,
     pub logical_constraints: usize,
 }
@@ -1142,6 +1194,34 @@ impl GdpData {
         id
     }
 
+    fn register_soc(
+        &mut self,
+        name: SmolStr,
+        indicator: BooleanId,
+        kind: crate::SocKind,
+        components: crate::SharedSlice<ExprId>,
+    ) -> DisjunctSocConstraintId {
+        assert!(
+            self.snapshot.booleans[indicator.index()].state == DisjunctState::Open,
+            "cannot edit a transformed disjunct"
+        );
+        assert!(!self.names.contains(&name), "GDP name {name:?} already registered");
+        crate::soc::assert_soc_dimension(kind, components.len());
+        let id = DisjunctSocConstraintId(
+            u32::try_from(self.snapshot.soc_constraints.len())
+                .expect("conditional cone ID overflow"),
+        );
+        self.names.insert(name.clone());
+        self.snapshot.soc_constraints.push(DisjunctSocConstraintRecord {
+            name,
+            indicator,
+            kind,
+            components,
+            state: ReformulationState::Pending,
+        });
+        id
+    }
+
     fn finish(
         &mut self,
         report: GdpReformulationReport,
@@ -1150,6 +1230,12 @@ impl GdpData {
     ) {
         for row in &report.rows {
             let record = &mut self.snapshot.rows[row.source.index()];
+            record.state = ReformulationState::Reformulated;
+            self.snapshot.booleans[record.indicator.index()].state = DisjunctState::Sealed;
+        }
+
+        for cone in &report.soc_constraints {
+            let record = &mut self.snapshot.soc_constraints[cone.source.index()];
             record.state = ReformulationState::Reformulated;
             self.snapshot.booleans[record.indicator.index()].state = DisjunctState::Sealed;
         }
@@ -1180,11 +1266,13 @@ impl GdpData {
         self.locked_constraints.extend(constraints);
         self.pending_starts = GdpPendingStarts {
             rows: self.rows.len(),
+            soc_constraints: self.soc_constraints.len(),
             disjunctions: self.disjunctions.len(),
             logical_constraints: self.logical_constraints.len(),
         };
 
         if !report.rows.is_empty()
+            || !report.soc_constraints.is_empty()
             || !report.disjunctions.is_empty()
             || !report.logical_constraints.is_empty()
         {
@@ -1197,6 +1285,7 @@ impl GdpData {
         // Check the cheap incremental assertion path first.
         self.logical_constraints.len() != self.pending_starts.logical_constraints
             || self.rows.len() != self.pending_starts.rows
+            || self.soc_constraints.len() != self.pending_starts.soc_constraints
             || self.disjunctions.len() != self.pending_starts.disjunctions
     }
 
@@ -1242,6 +1331,14 @@ component_lookup!(
     rows,
     DisjunctConstraintId,
     DisjunctConstraintHandle
+);
+component_lookup!(
+    disjunct_soc_constraint_id,
+    disjunct_soc_constraint_handle,
+    disjunct_soc_constraint_handle_from_id,
+    soc_constraints,
+    DisjunctSocConstraintId,
+    DisjunctSocConstraintHandle
 );
 component_lookup!(
     disjunction_id,
@@ -1571,6 +1668,87 @@ impl<'a> DisjunctContext<'a> {
     #[doc(hidden)]
     pub fn __add_constraint_auto(&self, c: impl ScalarConstraintInput) -> DisjunctConstraintHandle {
         self.add_constraint(self.__gdp_auto_name("c"), c)
+    }
+
+    /// Register a conditional explicit cone `||terms||_2 <= t`, with names
+    /// scoped to this disjunct.
+    ///
+    /// # Panics
+    /// Panics under the conditions of [`Model::add_soc_constraint`], for
+    /// duplicate GDP names, or for edits to an already transformed disjunct.
+    pub fn add_soc_constraint<A: IntoAffineFunction<'a>, B: SocMember<'a>>(
+        &self,
+        name: impl Into<SmolStr>,
+        terms: impl IntoIterator<Item = A>,
+        t: B,
+    ) -> DisjunctSocConstraintHandle {
+        self.__add_soc_constraint_head(name, terms, t)
+    }
+
+    /// Register a conditional rotated cone `||terms||_2^2 <= 2 u v`,
+    /// `u, v >= 0`, with names scoped to this disjunct.
+    ///
+    /// # Panics
+    /// Panics under the conditions of [`Self::add_soc_constraint`].
+    pub fn add_rotated_soc_constraint<
+        A: IntoAffineFunction<'a>,
+        U: SocMember<'a>,
+        V: SocMember<'a>,
+    >(
+        &self,
+        name: impl Into<SmolStr>,
+        terms: impl IntoIterator<Item = A>,
+        u: U,
+        v: V,
+    ) -> DisjunctSocConstraintHandle {
+        self.__add_soc_constraint_head(name, terms, RotatedHead(u, v))
+    }
+
+    /// Backs `soc_constraint!` inside a disjunct body.
+    #[doc(hidden)]
+    pub fn __add_soc_constraint_head<A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+        &self,
+        name: impl Into<SmolStr>,
+        terms: impl IntoIterator<Item = A>,
+        head: B,
+    ) -> DisjunctSocConstraintHandle {
+        let name = SmolStr::new(self.qualify(&name.into()));
+        let pending = crate::model::PendingSoc::new(name, terms, head, &self.model.arena);
+        let id = self.model.gdp.borrow_mut().register_soc(
+            pending.name,
+            self.indicator,
+            pending.kind,
+            pending.components,
+        );
+        DisjunctSocConstraintHandle { id, model_id: self.model.id() }
+    }
+
+    #[doc(hidden)]
+    pub fn __add_soc_constraint_auto<A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+        &self,
+        terms: impl IntoIterator<Item = A>,
+        head: B,
+    ) -> DisjunctSocConstraintHandle {
+        self.__add_soc_constraint_head(self.__gdp_auto_name("soc"), terms, head)
+    }
+
+    #[doc(hidden)]
+    pub fn __add_soc_constraints_over<K, T, A, B>(
+        &self,
+        prefix: &str,
+        set: &Set<K>,
+        rule: impl Fn(K) -> (T, B),
+    ) -> GdpFamily<K, DisjunctSocConstraintHandle>
+    where
+        K: FromIndexKey,
+        T: IntoIterator<Item = A>,
+        A: IntoAffineFunction<'a>,
+        B: SocHeadInput<'a>,
+    {
+        self.model.__gdp_family_over(prefix, set, |k, name| {
+            let (terms, head) = rule(k);
+            self.__add_soc_constraint_head(name, terms, head)
+        })
     }
 
     #[doc(hidden)]

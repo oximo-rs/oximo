@@ -224,15 +224,15 @@ impl PendingConstraint {
 }
 
 #[derive(Debug)]
-pub(super) struct PendingSoc {
-    pub(super) name: SmolStr,
-    pub(super) components: crate::SharedSlice<ExprId>,
-    pub(super) kind: crate::SocKind,
+pub(crate) struct PendingSoc {
+    pub(crate) name: SmolStr,
+    pub(crate) components: crate::SharedSlice<ExprId>,
+    pub(crate) kind: crate::SocKind,
 }
 
 impl PendingSoc {
     /// Collect the affine SOC bound and terms while checking shared model ownership.
-    pub(super) fn new<'a, A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+    pub(crate) fn new<'a, A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
         name: SmolStr,
         terms: impl IntoIterator<Item = A>,
         head: B,

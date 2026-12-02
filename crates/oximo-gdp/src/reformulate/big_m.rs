@@ -1,15 +1,15 @@
 //! Conditional numeric rows and disjunction selection.
 
-use super::plan::{Linear, PlanBuilder};
-use super::{BigMValues, GdpError, GdpMethod, GdpReformulationOptions};
+use super::plan::{Linear, PlanBuilder, standard_cone};
+use super::{BigMValues, GdpError, GdpMethod, GdpReformulationOptions, Overrides};
 use crate::bounds::{BoundError, BoundScopes, Bounder, Bounds, PropagationScratch};
 use oximo_core::gdp::{
-    BigMOrigin, BigMSide, BooleanId, BooleanRecord, BoundSide, DisjunctConstraintId, DisjunctionId,
-    DisjunctionKind, GdpBigMTerm, GdpDisjunctionArtifacts, GdpMethodKind, GdpRowArtifacts,
-    GdpSnapshot,
+    BigMOrigin, BigMSide, BooleanId, BooleanRecord, BoundSide, DisjunctConstraintId,
+    DisjunctSocConstraintId, DisjunctionId, DisjunctionKind, GdpBigMTerm, GdpDisjunctionArtifacts,
+    GdpMethodKind, GdpPendingStarts, GdpRowArtifacts, GdpSnapshot, GdpSocArtifacts,
 };
-use oximo_core::{ExprId, Model, VarId};
-use oximo_expr::{SignedExpr, split_linear};
+use oximo_core::{ExprId, Model, SocHead, VarId};
+use oximo_expr::{SignedExpr, extract_linear, split_linear};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -378,6 +378,70 @@ fn estimate_contexts(
     }
 }
 
+/// A cone relaxed as `||members|| <= head + M (1 - y)`.
+pub(super) struct ConicBigM {
+    pub(super) members: Vec<Linear>,
+    pub(super) head: Linear,
+    pub(super) m: BigMSide,
+}
+
+/// Conic Big-M of `||members|| <= head` for the indicator `binary`, with
+/// `M >= sup (||members|| - head)` over the bounder's box.
+#[expect(clippy::too_many_arguments, reason = "shared M precedence inputs")]
+pub(super) fn conic_big_m(
+    bounder: &Bounder<'_>,
+    members: &[Linear],
+    head: &SocHead<Linear>,
+    name: &SmolStr,
+    boolean: &BooleanRecord,
+    options: &GdpReformulationOptions,
+    methods: &FxHashMap<DisjunctionId, GdpMethod>,
+    explicit: Option<f64>,
+    slots: &mut FxHashMap<VarId, usize>,
+) -> Result<ConicBigM, GdpError> {
+    let (mut members, mut head) = standard_cone(members, head);
+
+    // We merge terms like `u - 2 v` with `u = v` so cancellation tightens M.
+    for component in members.iter_mut().chain([&mut head]) {
+        component.normalize(slots)?;
+    }
+    let interval = |linear: &Linear| {
+        bounder
+            .affine_box(linear.constant, &linear.terms)
+            .map_err(|_| GdpError::InvalidExpression(name.clone()))
+    };
+
+    // We round every step up so the estimate encloses the true norm.
+    let mut squares = 0.0_f64;
+    for member in &members {
+        let bounds = interval(member)?;
+        let radius = bounds.lower.abs().max(bounds.upper.abs());
+        squares = round_up(squares + round_up(radius * radius));
+    }
+    let required = round_up(squares.sqrt()) - interval(&head)?.lower;
+    let required = if required.is_nan() { f64::INFINITY } else { required };
+
+    let [_, m] = row_m(
+        Bounds { lower: f64::NEG_INFINITY, upper: 0.0 },
+        Bounds { lower: f64::NEG_INFINITY, upper: required },
+        name,
+        boolean,
+        options,
+        methods,
+        BigMValues { lower: None, upper: explicit },
+    )?;
+    let m = m.expect("a finite upper side has an M");
+
+    let negated =
+        Linear { constant: 0.0, terms: head.terms.iter().map(|&(v, c)| (v, -c)).collect() };
+    let (body, bound) =
+        checked_big_m_row(negated, boolean.binary, head.constant, m.value, name, BoundSide::Upper)?;
+    let head =
+        Linear { constant: bound, terms: body.terms.iter().map(|&(v, c)| (v, -c)).collect() };
+
+    Ok(ConicBigM { members, head, m })
+}
+
 /// Domain validation, affine extraction and coefficient normalization are shared
 /// by pure Big-M forests and Big-M stages inside mixed Hull hierarchies.
 pub(super) struct BigMRowAnalysis {
@@ -430,12 +494,13 @@ impl PlanBuilder {
         model: &Model,
         options: &GdpReformulationOptions,
         data: &GdpSnapshot,
-        row_start: usize,
+        starts: GdpPendingStarts,
         methods: &FxHashMap<DisjunctionId, GdpMethod>,
-        overrides: &FxHashMap<DisjunctConstraintId, BigMValues>,
+        overrides: &Overrides,
         selected: Option<&FxHashSet<BooleanId>>,
     ) -> Result<(), GdpError> {
-        if row_start == data.rows.len() {
+        let row_start = starts.rows;
+        if row_start == data.rows.len() && starts.soc_constraints == data.soc_constraints.len() {
             return Ok(());
         }
 
@@ -444,6 +509,11 @@ impl PlanBuilder {
 
         for row in &data.rows[row_start..] {
             self.dependencies(&arena, row.lhs);
+        }
+        for cone in &data.soc_constraints[starts.soc_constraints..] {
+            for &root in cone.components() {
+                self.dependencies(&arena, root);
+            }
         }
 
         let mut bounder = Bounder::new(&arena, &vars);
@@ -481,7 +551,7 @@ impl PlanBuilder {
                 boolean,
                 options,
                 methods,
-                overrides.get(&source).copied().unwrap_or_default(),
+                overrides.rows.get(&source).copied().unwrap_or_default(),
             )?;
 
             contexts.clear();
@@ -555,6 +625,43 @@ impl PlanBuilder {
                 lower_m,
                 upper_m,
                 hierarchical_m,
+            });
+        }
+
+        for (index, cone) in data.soc_constraints.iter().enumerate().skip(starts.soc_constraints) {
+            if selected.is_some_and(|s| !s.contains(&cone.indicator)) {
+                continue;
+            }
+            let source = DisjunctSocConstraintId(index.try_into().map_err(|_| GdpError::Capacity)?);
+            let mut affine = |root: ExprId| {
+                let terms = extract_linear(&arena, root)
+                    .ok_or_else(|| GdpError::InvalidExpression(cone.name.clone()))?;
+                let mut linear =
+                    Linear { constant: terms.constant, terms: terms.coeffs.into_owned() };
+                linear.normalize(&mut coefficient_slots)?;
+                Ok::<_, GdpError>(linear)
+            };
+            let members =
+                cone.terms().iter().map(|&root| affine(root)).collect::<Result<Vec<_>, _>>()?;
+            let head = cone.head().try_map(&mut affine)?;
+            let relaxed = conic_big_m(
+                &bounder,
+                &members,
+                &head,
+                &cone.name,
+                &data.booleans[cone.indicator.index()],
+                options,
+                methods,
+                overrides.cones.get(&source).copied(),
+                &mut coefficient_slots,
+            )?;
+            let constraints =
+                self.cone_constraints(model, relaxed.members, SocHead::Standard(relaxed.head))?;
+
+            self.report.soc_constraints.push(GdpSocArtifacts {
+                source,
+                constraints,
+                upper_m: Some(relaxed.m),
             });
         }
 

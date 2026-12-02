@@ -9,7 +9,7 @@ use oximo_solver::reconstruct::{
 use oximo_solver::{Solver, SolverError, SolverResult};
 use thiserror::Error;
 
-use crate::{GdpError, GdpModelExt, GdpReformulationOptions};
+use crate::{GdpConeOutput, GdpError, GdpModelExt, GdpReformulationOptions};
 
 /// A reformulation or backend failure from [`GdpSolver::solve`].
 #[derive(Debug, Error)]
@@ -51,8 +51,11 @@ impl<S: Solver> GdpSolver<S> {
     /// Reformulate pending GDP in place, solve, and project the result back to
     /// source coordinates.
     ///
-    /// Backends whose profile does not confirm rotated second-order cones get
-    /// [`HullConeForm::Algebraic`](crate::HullConeForm::Algebraic) cones.
+    /// Generated cones keep the requested [`GdpConeOutput`] when the backend's
+    /// profile accepts it. Otherwise rotated cones become equivalent standard
+    /// cones when only standard cones are supported, standard cones become
+    /// rotated cones in the reverse case, and backends without cones get
+    /// quadratic rows, including conic Big-M cones.
     ///
     /// The returned result carries only source variables plus the generated
     /// Hull activation variables that [`crate::GdpResultExt`] queries while
@@ -73,10 +76,27 @@ impl<S: Solver> GdpSolver<S> {
         model: &Model,
         opts: &S::Options,
     ) -> Result<SolverResult, GdpSolveError> {
-        let mut options = self.options.clone();
-        if !self.solver.profile(opts).supports_rotated_soc() {
-            options = options.with_algebraic_cones();
-        }
+        let profile = self.solver.profile(opts);
+        let (soc, rotated) = (profile.supports_soc(), profile.supports_rotated_soc());
+        drop(profile);
+        let requested = self.options.cone_output();
+        let accepted = match requested {
+            GdpConeOutput::Native => soc && rotated,
+            GdpConeOutput::Standard => soc,
+            GdpConeOutput::Rotated => rotated,
+            GdpConeOutput::Algebraic => true,
+        };
+        let output = if accepted {
+            requested
+        } else {
+            match (soc, rotated) {
+                (true, true) => GdpConeOutput::Native,
+                (true, false) => GdpConeOutput::Standard,
+                (false, true) => GdpConeOutput::Rotated,
+                (false, false) => GdpConeOutput::Algebraic,
+            }
+        };
+        let options = self.options.clone().with_cone_output(output);
         model.reformulate_gdp(options)?;
 
         // Without any in-place reformulation there are no generated
