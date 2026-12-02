@@ -705,7 +705,15 @@ fn pending_logic_invalidates_cached_requirements_before_any_native_rows_exist() 
 #[derive(Debug)]
 struct ConeSolver {
     soc: bool,
+    rotated: bool,
     cones: Vec<usize>,
+    heads: Vec<SocKind>,
+}
+
+impl ConeSolver {
+    const fn new(soc: bool, rotated: bool) -> Self {
+        Self { soc, rotated, cones: Vec::new(), heads: Vec::new() }
+    }
 }
 
 impl Solver for ConeSolver {
@@ -716,12 +724,23 @@ impl Solver for ConeSolver {
     }
 
     fn profile(&self, _opts: &()) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned(oximo_solver::SolverProfile::new(self.name()).with_soc(self.soc))
+        let mut profile = oximo_solver::SolverProfile::new(self.name()).with_soc(self.soc);
+        if !self.rotated {
+            profile = profile.with_support(
+                oximo_solver::Requirement::Constraint(oximo_solver::ConstraintSignature::of::<
+                    oximo_gdp::core::VectorAffineData,
+                    oximo_gdp::core::RotatedSecondOrderCone,
+                >()),
+                oximo_solver::RequirementSupport::Unsupported,
+            );
+        }
+        std::borrow::Cow::Owned(profile)
     }
 
     fn solve(&mut self, model: &Model, (): &()) -> Result<SolverResult, SolverError> {
         model.ensure_gdp_reformulated()?;
         self.cones.push(model.num_soc_constraints());
+        self.heads.extend(model.soc_constraints().iter().map(oximo_gdp::core::SocConstraint::kind));
         let mut result = SolverResult {
             model_id: model.id(),
             dual_status: DualStatus::FeasiblePoint,
@@ -758,7 +777,7 @@ fn conic_hull() -> Hull {
 fn generated_cones_are_dropped_around_later_source_cones() {
     let model = Model::new("interleaved cones");
     let (first, x, z) = conic_disks(&model);
-    let mut solver = ConeSolver { soc: true, cones: Vec::new() }.with_gdp(conic_hull());
+    let mut solver = ConeSolver::new(true, true).with_gdp(conic_hull());
 
     let result = solver.solve(&model, &()).unwrap();
     let generated = model.gdp_reformulations()[0].generated_soc_constraints.clone();
@@ -776,7 +795,7 @@ fn generated_cones_are_dropped_around_later_source_cones() {
 fn backends_without_rotated_cones_get_algebraic_cones() {
     let model = Model::new("algebraic cones");
     conic_disks(&model);
-    let mut solver = ConeSolver { soc: false, cones: Vec::new() }.with_gdp(conic_hull());
+    let mut solver = ConeSolver::new(false, false).with_gdp(conic_hull());
 
     solver.solve(&model, &()).unwrap();
     let reports = model.gdp_reformulations();
@@ -789,4 +808,19 @@ fn backends_without_rotated_cones_get_algebraic_cones() {
             .all(|e| { matches!(e.cones[..], [GdpGeneratedConstraint::Algebraic(_)]) })
     );
     assert_eq!(solver.into_inner().cones, [1]);
+}
+
+#[test]
+fn backends_with_only_standard_cones_get_exact_standard_cones() {
+    let model = Model::new("standard cones");
+    conic_disks(&model);
+    let mut solver = ConeSolver::new(true, false).with_gdp(conic_hull());
+
+    solver.solve(&model, &()).unwrap();
+    let reports = model.gdp_reformulations();
+    // Both epigraph cones stay explicit, rewritten as standard cones.
+    assert_eq!(reports[0].generated_soc_constraints, 1..3);
+    let solver = solver.into_inner();
+    assert_eq!(solver.cones, [3]);
+    assert_eq!(solver.heads, [SocKind::Standard; 3]);
 }
