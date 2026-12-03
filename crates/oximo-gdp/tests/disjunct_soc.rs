@@ -65,6 +65,21 @@ fn lift(model: &Model, report: &GdpReformulationReport, source: &[f64]) -> Vec<f
                 activation * (values[copy.source.index()] - copy.reference);
         }
     }
+
+    let constraints = model.constraints();
+    let rows = constraints.algebraic();
+    for cone in &report.soc_constraints {
+        let definitions = cone
+            .constraints
+            .iter()
+            .filter_map(|c| c.algebraic())
+            .map(|id| &rows[id.index()])
+            .filter(|row| row.lower == 0.0 && row.upper == 0.0);
+        for (copy, row) in cone.head_copies.iter().zip(definitions) {
+            values[copy.index()] = 0.0;
+            values[copy.index()] = -evaluate(&arena, row.lhs, &&values[..]).unwrap();
+        }
+    }
     values
 }
 
@@ -704,4 +719,38 @@ fn rotated_big_m_merges_cancelling_head_terms() {
     let m = report.soc_constraints[0].upper_m.unwrap().value;
     let expected = 8.0_f64.sqrt();
     assert!(m >= expected && m <= expected + 1e-12, "{m}");
+}
+
+#[test]
+fn algebraic_big_m_cones_keep_active_cone_with_large_m() {
+    for nested in [false, true] {
+        let model = Model::new("large M algebraic cone");
+        variable!(model, -1.0 <= x <= 1.0);
+        variable!(model, -1e6 <= t <= 1.0);
+        boolean_variable!(model, a);
+        boolean_variable!(model, b);
+        boolean_variable!(model, outer);
+        boolean_variable!(model, other);
+        a.context().add_soc_constraint("c", [x], t + 0.3);
+        let inner = if nested {
+            disjunct_constraint!(model, other, x <= 1.0);
+            disjunction!(model, [outer, other]);
+            disjunction!(model, [a, b], parent = outer)
+        } else {
+            disjunction!(model, [a, b])
+        };
+        let options = GdpReformulationOptions::new(Hull::default())
+            .with_method(inner, BigM::default())
+            .with_cone_output(GdpConeOutput::Algebraic);
+        let report = model.reformulate_gdp(options).unwrap();
+        let cone = &report.soc_constraints[0];
+        assert!(cone.upper_m.unwrap().value > 1e6, "nested={nested}");
+        assert_eq!(cone.head_copies.len(), 1, "nested={nested}");
+
+        for x in [-0.3001_f64, -0.30001, -0.29999, 0.0, 0.29999, 0.30001, 0.3001] {
+            let feasible = x.abs() <= 0.3;
+            let values = lift(&model, &report, &[x, 0.0, 1.0, 0.0, 1.0, 0.0]);
+            assert_eq!(satisfied(&model, &values), feasible, "nested={nested} x={x}");
+        }
+    }
 }

@@ -14,7 +14,7 @@ use oximo_core::{
     Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, Model, ParamId,
     ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
 };
-use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId};
+use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
 use oximo_expr::{QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -34,6 +34,9 @@ pub(super) fn standard_cone(members: &[Linear], head: &SocHead<Linear>) -> (Vec<
         ),
     }
 }
+
+/// Head copies `s` with their definitions `s - head`.
+pub(super) type HeadCopies = Vec<(VarId, Linear)>;
 
 /// Polynomial coefficients accumulated from products of affine forms.
 #[derive(Clone, Default)]
@@ -116,9 +119,13 @@ impl Linear {
         Self::constant(1.0).add(self.scaled(-1.0))
     }
 
+    pub(super) fn is_constant(&self) -> bool {
+        self.terms.iter().all(|&(_, c)| c == 0.0)
+    }
+
     /// A constant `>= 0`, so a sign row on it would be redundant.
     pub(super) fn is_nonnegative_constant(&self) -> bool {
-        self.terms.iter().all(|&(_, c)| c == 0.0) && self.constant >= 0.0
+        self.is_constant() && self.constant >= 0.0
     }
 
     pub(super) fn normalize(
@@ -709,18 +716,20 @@ impl PlanBuilder {
         self.cone_output == super::GdpConeOutput::Algebraic
     }
 
-    /// Plan a relaxed cone in the backend's form.
+    /// Plan a relaxed cone in the backend's form, with the head copies that
+    /// algebraic output squares.
     pub(super) fn cone_constraints(
         &mut self,
         model: &Model,
         members: Vec<Linear>,
         head: SocHead<Linear>,
-    ) -> Result<Vec<GdpGeneratedConstraint>, GdpError> {
+    ) -> Result<(Vec<GdpGeneratedConstraint>, Vec<GeneratedVarId>), GdpError> {
         if !self.algebraic_cones() {
             let id = self.cone(model, members, head)?;
-            return Ok(vec![GeneratedSocConstraintId::from_raw(id).into()]);
+            return Ok((vec![GeneratedSocConstraintId::from_raw(id).into()], Vec::new()));
         }
 
+        let (head, copies) = self.head_copies(model, head)?;
         let terms = Products::cone(&members, &head).terms()?;
         let index = self.source_nodes.checked_add(self.generated_nodes.len());
         let node = ExprId(index.and_then(|i| u32::try_from(i).ok()).ok_or(GdpError::Capacity)?);
@@ -728,11 +737,39 @@ impl PlanBuilder {
         let residual = [SignedExpr { id: node, neg: false }];
         let mut ids =
             vec![self.row(model, Some(&residual), Linear::default(), f64::NEG_INFINITY, 0.0)?];
-        for head in head.iter().filter(|head| !head.is_nonnegative_constant()) {
+        for (_, definition) in &copies {
+            ids.push(self.row(model, None, definition.clone(), 0.0, 0.0)?);
+        }
+
+        // Carries `head >= 0` as their lb.
+        for head in head.iter().filter(|head| head.is_constant() && !head.is_nonnegative_constant())
+        {
             ids.push(self.row(model, None, head.clone(), 0.0, f64::INFINITY)?);
         }
 
-        Ok(ids.into_iter().map(|id| GeneratedConstraintId::from_raw(id).into()).collect())
+        let constraints = ids.into_iter().map(|id| GeneratedConstraintId::from_raw(id).into());
+        let copies = copies.into_iter().map(|(v, _)| GeneratedVarId::from_raw(v));
+        Ok((constraints.collect(), copies.collect()))
+    }
+
+    /// Replace each nonconstant head component `h` by a copy `s` in `[0, inf)`.
+    /// Returns the new head and each copy with its definition `s - h`.
+    pub(super) fn head_copies(
+        &mut self,
+        model: &Model,
+        head: SocHead<Linear>,
+    ) -> Result<(SocHead<Linear>, HeadCopies), GdpError> {
+        let mut copies = Vec::new();
+        let head = head.try_map(|component| {
+            if component.is_constant() {
+                return Ok(component);
+            }
+            let copy = self.push_variable(model, Domain::Real, 0.0, f64::INFINITY)?;
+            copies.push((copy, Linear::variable(copy).add(component.scaled(-1.0))));
+            Ok::<_, GdpError>(Linear::variable(copy))
+        })?;
+
+        Ok((head, copies))
     }
 
     /// Numeric bodies are normalized before checked shifts append or update
@@ -751,6 +788,11 @@ impl PlanBuilder {
         Ok(id)
     }
 
+    /// Bounds of the planned variables, in ID order.
+    pub(super) fn variable_bounds(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.variables.iter().map(|&(_, _, _, lower, upper)| (lower, upper))
+    }
+
     pub(super) fn auxiliary(&mut self, model: &Model) -> Result<Linear, GdpError> {
         Ok(Linear::variable(self.variable(model, Domain::Binary, 0.0, 1.0)?))
     }
@@ -766,6 +808,16 @@ impl PlanBuilder {
             return Err(GdpError::NumericOverflow);
         }
 
+        self.push_variable(model, domain, lower, upper)
+    }
+
+    fn push_variable(
+        &mut self,
+        model: &Model,
+        domain: Domain,
+        lower: f64,
+        upper: f64,
+    ) -> Result<VarId, GdpError> {
         self.check_size(1, 0, 0)?;
         let index =
             self.next_variable.checked_add(self.variables.len()).ok_or(GdpError::Capacity)?;

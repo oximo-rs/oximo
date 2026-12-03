@@ -655,13 +655,14 @@ impl PlanBuilder {
                 overrides.cones.get(&source).copied(),
                 &mut coefficient_slots,
             )?;
-            let constraints =
+            let (constraints, head_copies) =
                 self.cone_constraints(model, relaxed.members, SocHead::Standard(relaxed.head))?;
 
             self.report.soc_constraints.push(GdpSocArtifacts {
                 source,
                 constraints,
                 upper_m: Some(relaxed.m),
+                head_copies,
             });
         }
 

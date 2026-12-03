@@ -247,6 +247,7 @@ struct ConeBody {
     /// Exact algebraic form of a CEHR cone, `sign*x'Qx - 2 u v`.
     expression: Option<ExprId>,
     signed_heads: bool,
+    relaxed: bool,
     /// Every coordinate of a component.
     support: Arc<[VarId]>,
 }
@@ -272,7 +273,12 @@ impl ConeBody {
             .collect();
         support.sort_unstable_by_key(|v| v.index());
         support.dedup();
-        Self { members, head, expression, signed_heads, support: support.into() }
+        Self { members, head, expression, signed_heads, relaxed: false, support: support.into() }
+    }
+
+    const fn relaxed(mut self, relaxed: bool) -> Self {
+        self.relaxed = relaxed;
+        self
     }
 
     /// `||L'u||^2 <= 2 (t/2) y` for `sign*u'Qu <= t*y` with `sign*Q = L L'`,
@@ -584,6 +590,7 @@ fn empty_soc_report(index: usize) -> GdpSocArtifacts {
         source: DisjunctSocConstraintId(u32::try_from(index).expect("cone ID")),
         constraints: Vec::new(),
         upper_m: None,
+        head_copies: Vec::new(),
     }
 }
 
@@ -616,10 +623,12 @@ fn effective_boxes(
     }
     plan.locked_constraints.extend(bounder.supporting_constraints());
 
-    source
+    let mut boxes = source
         .iter()
         .map(|v| bounder.variable(v.id).map_err(|_| GdpError::InvalidExpression(v.name.clone())))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    boxes.extend(plan.variable_bounds().map(|(lower, upper)| Bounds { lower, upper }));
+    Ok(boxes)
 }
 
 impl Compiler<'_> {
@@ -955,13 +964,40 @@ impl Compiler<'_> {
         }
 
         let cone = Arc::clone(cone);
+        let mut output = Vec::with_capacity(1 + cone.head.component_count());
+        let mut head = cone.head.clone();
+        let copied = cone.relaxed && cone.expression.is_none();
+        if copied {
+            let copies;
+            (head, copies) = self.plan.head_copies(self.model, head)?;
+            for (copy, definition) in copies {
+                self.boxes.push(Bounds { lower: 0.0, upper: f64::INFINITY });
+                self.plan.locked_variables.insert(copy);
+                for origin in &row.origins {
+                    if let Origin::Cone(i) = *origin {
+                        self.soc_reports[i].head_copies.push(GeneratedVarId::from_raw(copy));
+                    }
+                }
+                self.plan.record_row_expansions(1)?;
+                output.push(Row {
+                    body: self.arena.affine_body(definition)?,
+                    lower: 0.0,
+                    upper: 0.0,
+                    name: row.name.clone(),
+                    origins: row.origins.clone(),
+                    kind: RowKind::Reformulated,
+                    enforcement: row.enforcement,
+                    roundoff: row.roundoff,
+                });
+            }
+        }
         row.body = match cone.expression {
             Some(expression) => RowBody::Expression(expression),
-            None => Products::cone(&cone.members, &cone.head).body(&mut self.arena)?,
+            None => Products::cone(&cone.members, &head).body(&mut self.arena)?,
         };
-        let mut output = Vec::with_capacity(1 + cone.head.component_count());
         if cone.signed_heads {
-            for head in cone.head.iter().filter(|head| !head.is_nonnegative_constant()) {
+            let signed = |h: &&Linear| !h.is_nonnegative_constant() && (!copied || h.is_constant());
+            for head in head.iter().filter(signed) {
                 self.plan.record_row_expansions(1)?;
                 output.push(Row {
                     body: self.arena.affine_body(head.clone())?,
@@ -2274,7 +2310,9 @@ impl Compiler<'_> {
         let head = cone.head.as_ref().map(homogenized);
 
         Ok(Row {
-            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, cone.signed_heads))),
+            body: RowBody::Cone(Arc::new(
+                ConeBody::new(members, head, None, cone.signed_heads).relaxed(cone.relaxed),
+            )),
             lower: f64::NEG_INFINITY,
             upper: 0.0,
             name: row.name.clone(),
@@ -2491,7 +2529,7 @@ impl Compiler<'_> {
         let head = SocHead::Standard(head);
 
         Ok(vec![Row {
-            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, true))),
+            body: RowBody::Cone(Arc::new(ConeBody::new(members, head, None, true).relaxed(true))),
             lower: f64::NEG_INFINITY,
             upper: 0.0,
             name: row.name.clone(),

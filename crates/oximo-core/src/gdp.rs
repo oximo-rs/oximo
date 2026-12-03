@@ -883,6 +883,7 @@ pub struct GdpSocArtifacts {
     pub constraints: Vec<GdpGeneratedConstraint>,
     /// Head relaxation `M` of a conic Big-M cone `||w|| <= t + M (1 - y)`.
     pub upper_m: Option<BigMSide>,
+    pub head_copies: Vec<crate::GeneratedVarId>,
 }
 
 /// Planning work across all pending groups, including nested expansion.
