@@ -382,15 +382,23 @@ impl GdpReformulationOptions {
 
     /// Write every generated cone in this form, including conic Big-M cones.
     #[must_use]
-    pub fn with_cone_output(mut self, output: GdpConeOutput) -> Self {
+    pub const fn with_cone_output(mut self, output: GdpConeOutput) -> Self {
         self.cone_output = output;
-        if output == GdpConeOutput::Algebraic { self.with_algebraic_cones() } else { self }
+        self
     }
 
     /// The form of generated cones.
     #[must_use]
     pub const fn cone_output(&self) -> GdpConeOutput {
         self.cone_output
+    }
+
+    fn planned(&self) -> std::borrow::Cow<'_, Self> {
+        if self.cone_output == GdpConeOutput::Algebraic {
+            std::borrow::Cow::Owned(self.clone().with_algebraic_cones())
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
     }
 
     /// Write every [`HullConeForm::Explicit`] cone algebraically.

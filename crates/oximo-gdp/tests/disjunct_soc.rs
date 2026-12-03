@@ -754,3 +754,30 @@ fn algebraic_big_m_cones_keep_active_cone_with_large_m() {
         }
     }
 }
+
+#[test]
+fn algebraic_cone_output_does_not_depend_on_call_order() {
+    let explicit = Hull::default().with_quadratic(HullQuadratic::Conic(HullConeForm::Explicit));
+    for later_method in [false, true] {
+        let model = Model::new("later method");
+        disks(&model);
+        let disks = model.disjunction_handle("_gdp0").unwrap();
+        let mut options = GdpReformulationOptions::new(Hull::default())
+            .with_cone_output(GdpConeOutput::Algebraic);
+        if later_method {
+            options = options.with_method(disks, explicit);
+        }
+        let report = model.reformulate_gdp(options).unwrap();
+        assert_eq!(model.num_soc_constraints(), 0, "later_method={later_method}");
+        assert_exact_on_grid(&model, &report, "algebraic");
+    }
+
+    let model = Model::new("output changed back");
+    disks(&model);
+    let options = GdpReformulationOptions::new(explicit)
+        .with_cone_output(GdpConeOutput::Algebraic)
+        .with_cone_output(GdpConeOutput::Native);
+    let report = model.reformulate_gdp(options).unwrap();
+    assert_eq!(model.num_soc_constraints(), 2);
+    assert_exact_on_grid(&model, &report, "native");
+}

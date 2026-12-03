@@ -251,6 +251,7 @@ impl PlanBuilder {
         model: &Model,
         options: &GdpReformulationOptions,
     ) -> Result<ValidatedPlan, GdpError> {
+        let options = &*options.planned();
         let data = model.gdp();
 
         validate_m(options.fallback)?;
