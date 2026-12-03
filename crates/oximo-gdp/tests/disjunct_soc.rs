@@ -813,3 +813,22 @@ fn source_cone_selector_terms_cancel_exactly() {
         }
     }
 }
+
+#[test]
+fn conic_big_m_covers_extreme_member_radii() {
+    for radius in [1e200, 1e-200] {
+        let model = Model::new("extreme radius");
+        variable!(model, -radius <= x <= radius);
+        variable!(model, 0.0 <= t <= 1.0);
+        let a = disjunct!(model, a, |d| {
+            soc_constraint!(d, [x] <= t);
+        });
+        let b = disjunct!(model, b, |_d| {});
+        disjunction!(model, [a, b]);
+
+        let report = model.reformulate_gdp(BigM::default()).unwrap();
+        let m = report.soc_constraints[0].upper_m.unwrap();
+        assert_eq!(m.origin, BigMOrigin::Estimated, "radius={radius}");
+        assert!(m.value >= radius && m.value <= radius * (1.0 + 1e-12), "{m:?}");
+    }
+}

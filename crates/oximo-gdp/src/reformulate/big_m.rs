@@ -411,14 +411,11 @@ pub(super) fn conic_big_m(
             .map_err(|_| GdpError::InvalidExpression(name.clone()))
     };
 
-    // We round every step up so the estimate encloses the true norm.
-    let mut squares = 0.0_f64;
-    for member in &members {
-        let bounds = interval(member)?;
-        let radius = bounds.lower.abs().max(bounds.upper.abs());
-        squares = round_up(squares + round_up(radius * radius));
-    }
-    let required = round_up(squares.sqrt()) - interval(&head)?.lower;
+    let radii = members
+        .iter()
+        .map(|member| interval(member).map(|b| b.lower.abs().max(b.upper.abs())))
+        .collect::<Result<Vec<_>, _>>()?;
+    let required = norm_upper(&radii) - interval(&head)?.lower;
     let required = if required.is_nan() { f64::INFINITY } else { required };
 
     let [_, m] = row_m(
@@ -718,6 +715,24 @@ impl PlanBuilder {
 
         Ok(())
     }
+}
+
+/// An upper bound on `||radii||`, scaled by the largest radius so the squares
+/// cannot overflow.
+fn norm_upper(radii: &[f64]) -> f64 {
+    let scale = radii.iter().copied().fold(0.0_f64, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+
+    let mut squares = 0.0_f64;
+    for &radius in radii.iter().filter(|&&r| r > 0.0) {
+        let ratio = radius / scale;
+
+        // The extra ulp covers ratios whose square underflows.
+        squares = (squares + ratio * ratio).next_up();
+    }
+    round_up(round_up(squares.sqrt()) * scale)
 }
 
 fn round_up(value: f64) -> f64 {
