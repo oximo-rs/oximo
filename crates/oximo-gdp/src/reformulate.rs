@@ -145,7 +145,8 @@ pub enum HullConeForm {
     ///
     /// [`GdpSolver`](crate::GdpSolver) rewrites rotated cones as equivalent
     /// standard cones for backends with only standard cones, and switches to
-    /// [`Self::Algebraic`] only for backends without any cones.
+    /// [`Self::Algebraic`] for backends without any cones. It always keeps a
+    /// requested [`GdpConeOutput::Algebraic`].
     #[default]
     Explicit,
     /// Quadratic rows, for solvers or file writers without cone support.

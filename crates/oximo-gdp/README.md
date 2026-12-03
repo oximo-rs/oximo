@@ -80,9 +80,11 @@ activations. Changing epsilon affects the nonlinear relaxation.
 Quadratic rows can use an exact Hull via `Hull::default().with_quadratic(...)`.
 `HullQuadratic::Conic(HullConeForm::Explicit)` writes convex sides as explicit
 rotated cones, and `HullConeForm::Algebraic` as quadratic rows while other sides
-fall back to `HullQuadratic::Homogeneous`. `GdpSolver` rewrites rotated cones to
-the equivalent standard cone when the backend supports only standard cones, and
-writes every cone algebraically only when the backend supports no cones.
+fall back to `HullQuadratic::Homogeneous`. `GdpSolver` keeps a requested cone
+output the backend accepts, including `GdpConeOutput::Algebraic` on any backend.
+Otherwise, it rewrites rotated cones to the equivalent standard cone when the
+backend supports only standard cones, and writes cones algebraically only when
+the backend supports no cones.
 
 Reference coordinates default to zero. Restricted-domain functions such as
 `ln(x)` may require an explicit reference:
