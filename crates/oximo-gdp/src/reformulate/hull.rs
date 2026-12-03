@@ -917,18 +917,30 @@ impl Compiler<'_> {
                 return Err(GdpError::InvalidExpression(source.name.clone()));
             }
 
-            let mut linear = Linear::constant(terms.constant);
+            let mut linear = Linear::default();
+            let mut constant = RecoverySum::default();
+            constant.add(terms.constant)?;
             for &(variable, coefficient) in terms.coeffs.iter() {
                 if compiler.selector_is_active(variable, source.indicator)
                     && !retained.contains(&variable)
                 {
-                    linear.constant += coefficient;
+                    constant.add(coefficient)?;
                 } else {
                     linear.terms.push((variable, coefficient));
                 }
             }
-            if !linear.constant.is_finite() {
-                return Err(GdpError::NumericOverflow);
+            linear.constant = constant.value()?;
+            constant.add(-linear.constant)?;
+            let error = constant.value()?.abs();
+            let roundoff = coefficient_roundoff(linear.terms.iter().map(|&(_, c)| c));
+            let tolerance = recovery_tolerance(linear.constant, roundoff);
+            if error > tolerance {
+                return Err(GdpError::HullRowPrecisionLoss {
+                    constraint: source.name.clone(),
+                    side: BoundSide::Upper,
+                    error,
+                    tolerance,
+                });
             }
             linear.normalize(&mut compiler.arena.coefficient_slots)?;
             Ok(linear)

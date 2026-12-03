@@ -781,3 +781,35 @@ fn algebraic_cone_output_does_not_depend_on_call_order() {
     assert_eq!(model.num_soc_constraints(), 2);
     assert_exact_on_grid(&model, &report, "native");
 }
+
+#[test]
+fn source_cone_selector_terms_cancel_exactly() {
+    let model = Model::new("cancelling selectors in a cone");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, 0.0 <= t <= 2.0);
+    boolean_variable!(model, a);
+    boolean_variable!(model, other);
+    boolean_variable!(model, c);
+    boolean_variable!(model, sibling);
+    let (sa, sc) = (a.binary(), c.binary());
+    c.context().add_soc_constraint("c", [x + 1.0 + 1e16 * sc - 1e16 * sa], t);
+    disjunct_constraint!(model, other, x >= 1.5);
+    disjunction!(model, [a, other]);
+    disjunction!(model, [c, sibling], parent = a);
+
+    let report = model.reformulate_gdp(Hull::default()).unwrap();
+    for [ia, io, ic, is] in [[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]] {
+        for x in [-2.0_f64, -1.0, -0.5, 0.0, 1.0, 1.5, 2.0] {
+            for t in [0.0, 0.5, 1.0, 2.0] {
+                let feasible = (io == 0.0 || x >= 1.5) && (ic == 0.0 || (x + 1.0).abs() <= t);
+                let values = lift(&model, &report, &[x, t, ia, io, ic, is]);
+                assert_eq!(
+                    satisfied(&model, &values),
+                    feasible,
+                    "pattern={:?} x={x} t={t}",
+                    [ia, io, ic, is]
+                );
+            }
+        }
+    }
+}
