@@ -138,7 +138,71 @@ fn inclusive_depth(depth: usize) -> (Model, GdpReformulationOptions) {
     )
 }
 
+fn quadratic(
+    groups: usize,
+    dimension: usize,
+    form: &str,
+    nested: bool,
+) -> (Model, GdpReformulationOptions) {
+    let model = Model::new("quadratic Hull forms");
+    let mut inner = Vec::new();
+
+    for group in 0..groups {
+        let x: Vec<_> = (0..dimension)
+            .map(|i| model.__var(format!("x{group}_{i}")).bounds(-5.0, 5.0).build())
+            .collect();
+        let branches: Vec<_> = [-1.0, 1.0]
+            .into_iter()
+            .enumerate()
+            .map(|(branch, center)| {
+                let b = model.add_boolean(format!("b{group}_{branch}"));
+                let mut body = ((x[0] - center) * (x[0] - center)).into_dynamic();
+                for (i, &xi) in x.iter().enumerate() {
+                    if i > 0 {
+                        body = (body + (xi - center) * (xi - center)).into_dynamic();
+                    }
+                    if let Some(&next) = x.get(i + 1) {
+                        body = (body + 0.5 * xi * next).into_dynamic();
+                    }
+                }
+                b.context().add_constraint("ball", body.le(4.0));
+                b
+            })
+            .collect();
+        if nested {
+            let parent = model.add_boolean(format!("p{group}"));
+            let other = model.add_boolean(format!("q{group}"));
+            other.context().add_constraint("low", x[0].le(0.0));
+            inner.push(disjunction!(model, branches, parent = parent));
+            disjunction!(model, [parent, other], AtLeastOne);
+        } else {
+            disjunction!(model, branches);
+        }
+    }
+
+    let quadratic = match form {
+        "perspective" => HullQuadratic::Perspective,
+        "auto" => HullQuadratic::Auto(HullConeForm::Explicit),
+        "auto-algebraic" => HullQuadratic::Auto(HullConeForm::Algebraic),
+        _ => panic!("unknown quadratic form {form}"),
+    };
+    let hull = Hull::default()
+        .with_quadratic(quadratic)
+        .with_inclusive_policy(HullInclusivePolicy::Enumerate { max_patterns: 3 });
+    let mut options = GdpReformulationOptions::new(hull);
+    for disjunction in inner {
+        options = options.with_method(disjunction, BigM::default());
+    }
+    (model, options)
+}
+
 fn build_case(name: &str) -> (Model, GdpReformulationOptions) {
+    if let Some(form) = name.strip_prefix("quadratic_nested_") {
+        return quadratic(200, 8, form, true);
+    }
+    if let Some(form) = name.strip_prefix("quadratic_") {
+        return quadratic(200, 8, form, false);
+    }
     match name {
         "wide_1000" => tree(1, 1, 1000, false),
         "deep_500" => tree(1, 500, 2, false),
@@ -220,6 +284,11 @@ fn hull(criterion: &mut Criterion) {
         "inclusive_depth_6",
         "nested_inclusive_100",
         "nested_inclusive_1000",
+        "quadratic_perspective",
+        "quadratic_auto",
+        "quadratic_auto-algebraic",
+        "quadratic_nested_perspective",
+        "quadratic_nested_auto",
     ] {
         cases.push(case.to_owned());
     }
