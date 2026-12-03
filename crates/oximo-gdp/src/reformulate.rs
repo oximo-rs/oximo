@@ -88,7 +88,7 @@ impl Default for Hull {
         Self {
             epsilon: 1e-6,
             inclusive_policy: HullInclusivePolicy::Reject,
-            quadratic: HullQuadratic::Perspective,
+            quadratic: HullQuadratic::default(),
         }
     }
 }
@@ -127,10 +127,11 @@ impl Hull {
         self.quadratic
     }
 
-    /// The form of the conic Hull's cones, if [`HullQuadratic::Conic`].
+    /// The form of the conic Hull's cones, if [`HullQuadratic::Conic`] or
+    /// [`HullQuadratic::Auto`].
     pub(crate) const fn cone_form(self) -> Option<HullConeForm> {
         match self.quadratic {
-            HullQuadratic::Conic(form) => Some(form),
+            HullQuadratic::Conic(form) | HullQuadratic::Auto(form) => Some(form),
             HullQuadratic::Perspective | HullQuadratic::Homogeneous => None,
         }
     }
@@ -156,11 +157,10 @@ pub enum HullConeForm {
 
 /// Hull transformation of disjunct rows whose nonlinear part is quadratic.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HullQuadratic {
     /// The regularized perspective `s * h(v/s)` with `s = eps + (1 - eps)*y`,
     /// shared with every other nonlinear row. Exact at binary activations only.
-    #[default]
     Perspective,
     /// Exact homogenization `y^2 * h(v/y)`, written without division as
     /// `v'Qv + (c'v)y + d y^2` in shifted coordinates. Degree two is
@@ -172,10 +172,18 @@ pub enum HullQuadratic {
     /// are listed in
     /// [`hull_quadratic_fallbacks`](oximo_core::gdp::GdpReformulationReportData::hull_quadratic_fallbacks).
     Homogeneous,
-    /// Conic exact Hull (CEHR) for each one-sided side of a source row whose
-    /// quadratic part is convex on that side (`Q` PSD for `<=`, `-Q` PSD for
-    /// `>=`), and [`Self::Homogeneous`] otherwise. A convex side
-    /// `x'Qx + c'x + d <= 0` becomes, with a local epigraph variable `t`,
+    /// Exact cones for each one-sided quadratic side of a source row that has
+    /// one, and [`Self::Homogeneous`] for every other quadratic side,
+    /// including equalities. Rows that are not quadratic, or that involve
+    /// coordinates without Hull copies, keep the regularized perspective.
+    ///
+    /// A side has a cone when its quadratic part is convex on that side (`Q`
+    /// PSD for `<=`, `-Q` PSD for `>=`) and the epigraph below is bounded,
+    /// or when it is a rotated cone `||Fx||^2 + k <= 2 u v` with affine heads
+    /// `u`, `v` of one sign over the variable box and `k >= 0`.
+    ///
+    /// A convex side `x'Qx + c'x + d <= 0` becomes the conic exact Hull
+    /// (CEHR), with a local epigraph variable `t`,
     ///
     /// ```text
     /// u'Qu <= t*y, t + c'u + d*y <= 0, 0 <= t <= U*y,
@@ -189,6 +197,48 @@ pub enum HullQuadratic {
     /// so that `y` appears only in the bilinear term, which helps solvers
     /// recognize the algebraic form as a cone.
     Conic(HullConeForm),
+    /// Selects the preferred Hull form for each side of a nonlinear row:
+    ///
+    /// | side                                | form                  |
+    /// |-------------------------------------|-----------------------|
+    /// | affine after cancellation           | exact affine Hull     |
+    /// | nonquadratic or uncopied coordinate | [`Self::Perspective`] |
+    /// | convex, with a cone                 | CEHR cone             |
+    /// | nonconvex, with a rotated cone      | rotated cone          |
+    /// | convex, without a cone              | [`Self::Perspective`] |
+    /// | too large to certify                | [`Self::Perspective`] |
+    /// | otherwise nonconvex, or an equality | [`Self::Homogeneous`] |
+    ///
+    /// Perspective preserves convexity when the side is convex, even if it
+    /// cannot be certified. [`Self::Conic`] may lose convexity.
+    ///
+    /// Only source rows use quadratic cones. Conditional cone constraints are
+    /// always hulled as cones. For nested reformulations, convex or uncertified
+    /// quadratic sides use [`Self::Perspective`], and other sides use
+    /// [`Self::Homogeneous`].
+    ///
+    /// Source-row sides that do not use an exact affine Hull are reported in
+    /// [`hull_quadratic_fallbacks`](oximo_core::gdp::GdpReformulationReportData::hull_quadratic_fallbacks).
+    /// [`is_loss`](oximo_core::gdp::GdpHullQuadraticFallback::is_loss) identifies
+    /// choices that lose exactness.
+    Auto(HullConeForm),
+}
+
+impl Default for HullQuadratic {
+    fn default() -> Self {
+        Self::Auto(HullConeForm::Explicit)
+    }
+}
+
+impl HullQuadratic {
+    /// This option with conic cones written in `form`.
+    const fn with_cone_form(self, form: HullConeForm) -> Self {
+        match self {
+            Self::Conic(_) => Self::Conic(form),
+            Self::Auto(_) => Self::Auto(form),
+            other => other,
+        }
+    }
 }
 
 /// Method selected independently for each disjunction.
@@ -320,13 +370,19 @@ pub struct GdpReformulationOptions {
 }
 
 /// How generated cones are written:
-/// Hull cones of conditional cones and of convex quadratic sides, and conic Big-M cones.
+/// Hull cones of conditional cones and of quadratic sides, and conic Big-M cones.
 ///
 /// [`GdpSolver`](crate::GdpSolver) keeps this choice when the backend accepts
 /// it, otherwise it picks the closest form the backend's profile accepts.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GdpConeOutput {
+    /// Standard and rotated second-order cone constraints.
+    ///
+    /// The NL, LP, and MPS writers do not support cones. Use [`Self::Algebraic`]
+    /// when writing reformulated models containing conditional cone constraints,
+    /// conic Big-M constraints, or convex quadratic and certified rotated-cone
+    /// disjunct rows under the default [`Hull`].
     #[default]
     Native,
     /// Rotated cones as the equivalent `||(2 w, u - 2 v)|| <= u + 2 v`.
@@ -402,13 +458,12 @@ impl GdpReformulationOptions {
         }
     }
 
-    /// Write every [`HullConeForm::Explicit`] cone algebraically.
+    /// Write every quadratic Hull cone algebraically.
     fn with_algebraic_cones(mut self) -> Self {
         let lower = |method: &mut GdpMethod| {
-            if let GdpMethod::Hull(hull) = method
-                && hull.cone_form() == Some(HullConeForm::Explicit)
-            {
-                *hull = hull.with_quadratic(HullQuadratic::Conic(HullConeForm::Algebraic));
+            if let GdpMethod::Hull(hull) = method {
+                *hull =
+                    hull.with_quadratic(hull.quadratic().with_cone_form(HullConeForm::Algebraic));
             }
         };
         lower(&mut self.default_method);

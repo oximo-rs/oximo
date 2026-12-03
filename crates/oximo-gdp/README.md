@@ -72,19 +72,47 @@ Before choosing Hull, check the following requirements:
 
 #### Nonlinear rows and references
 
-Nonlinear Hull uses regularized perspectives with epsilon `1e-6`. Set it with
-`Hull::default().with_epsilon(value)`, where the value is finite and strictly
-between zero and one. The formulation recovers the source behavior at binary
-activations. Changing epsilon affects the nonlinear relaxation.
+Nonlinear rows that cannot be represented exactly use regularized perspectives
+with epsilon `1e-6`. Set it with `Hull::default().with_epsilon(value)`, where
+`value` must be finite and strictly between zero and one. Perspectives recover
+the source behavior at binary activations. Epsilon only affects perspective
+rows and sides, not exact cones or homogenized rows.
 
-Quadratic rows can use an exact Hull via `Hull::default().with_quadratic(...)`.
-`HullQuadratic::Conic(HullConeForm::Explicit)` writes convex sides as explicit
-rotated cones, and `HullConeForm::Algebraic` as quadratic rows while other sides
-fall back to `HullQuadratic::Homogeneous`. `GdpSolver` keeps a requested cone
-output the backend accepts, including `GdpConeOutput::Algebraic` on any backend.
-Otherwise, it rewrites rotated cones to the equivalent standard cone when the
-backend supports only standard cones, and writes cones algebraically only when
-the backend supports no cones.
+By default, `HullQuadratic::Auto` selects the best exact or convex form for
+each quadratic side:
+
+| Side                                                        | Form                        |
+| ----------------------------------------------------------- | --------------------------- |
+| Nonquadratic or uses an uncopied coordinate                 | Regularized perspective     |
+| Convex, with a cone                                         | Exact cone (CEHR)           |
+| Nonconvex, with a certified rotated cone (e.g. `x^2 <= yz`) | Exact rotated cone          |
+| Convex, without a cone                                      | Regularized perspective     |
+| Too large to certify (over 512 coupled variables)           | Regularized perspective     |
+| Otherwise nonconvex, or an equality                         | Exact homogenization (GEHR) |
+
+Source sides that use neither a cone nor the exact affine Hull are listed in
+`report.hull_quadratic_fallbacks`, together with their selected form. Use
+`fallback.is_loss()` to identify cases that lose exactness or may lose
+convexity at fractional activations.
+
+Other quadratic strategies are available through
+`Hull::default().with_quadratic(...)`:
+
+- `HullQuadratic::Perspective` uses perspectives for all nonlinear rows,
+  as in Pyomo's `gdp.hull` and DisjunctiveProgramming.jl's `Hull()`.
+  It skips the curvature checks for coupled quadratic variables.
+- `HullQuadratic::Homogeneous` uses GEHR for all quadratic rows.
+- `HullQuadratic::Conic` behaves like `Auto`, but uses GEHR for quadratic
+  sides without a cone. Nonquadratic rows still use perspectives.
+
+`HullConeForm::Explicit` represents cones as explicit rotated cones, while
+`HullConeForm::Algebraic` represents them as quadratic rows and skips
+building cone factors.
+
+`GdpSolver` preserves the requested cone output when the backend supports it.
+Otherwise, it converts rotated cones to equivalent standard cones when only
+standard cones are supported, or writes cones algebraically when the backend
+does not support cones.
 
 Reference coordinates default to zero. Restricted-domain functions such as
 `ln(x)` may require an explicit reference:

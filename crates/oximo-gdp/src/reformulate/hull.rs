@@ -28,7 +28,7 @@ use crate::bounds::{BoundError, Bounder, Bounds};
 use oximo_core::gdp::{
     BooleanId, BoundSide, DisjunctConstraintId, DisjunctConstraintRecord, DisjunctSocConstraintId,
     DisjunctionId, DisjunctionKind, GdpDisjunctionArtifacts, GdpHullActivation,
-    GdpHullBranchSumMapping, GdpHullEpigraphMapping, GdpHullPatternMapping,
+    GdpHullBranchSumMapping, GdpHullEpigraphMapping, GdpHullFallbackForm, GdpHullPatternMapping,
     GdpHullQuadraticFallback, GdpHullQuadraticFallbackReason, GdpHullUnshiftedMapping,
     GdpHullVariableMapping, GdpMethodKind, GdpPendingStarts, GdpRowArtifacts, GdpSnapshot,
     GdpSocArtifacts,
@@ -419,6 +419,20 @@ struct Substitution {
 struct Perspective {
     body: ExprId,
     correction: Linear,
+}
+
+/// The form chosen for one side of a quadratic row.
+enum SideForm {
+    /// Exact cone rows, already built.
+    Cone(Vec<Row>),
+    /// A form without a cone.
+    Fallback(GdpHullFallbackForm),
+}
+
+/// A row's affine part in copies, with corrections, and its perspective terms.
+struct PerspectiveRow {
+    transformed: Linear,
+    parts: Vec<SignedExpr>,
 }
 
 struct ReferenceContext<'a>(&'a FxHashMap<VarId, f64>);
@@ -1710,7 +1724,6 @@ impl Compiler<'_> {
             return self.algebraic(row, algebraic);
         }
 
-        let mut output = Vec::new();
         let (terms, residual) = row.body.split(&self.arena);
         let terms = terms.into_owned();
 
@@ -1719,16 +1732,41 @@ impl Compiler<'_> {
                 Ok(quadratic) => {
                     return self.homogeneous_hull_row(
                         row,
-                        &terms,
+                        (&terms, &residual),
                         &quadratic,
                         substitution,
                         settings,
                     );
                 }
-                Err(reason) => self.record_fallback(&row, None, reason),
+                Err(reason) => {
+                    self.record_fallback(
+                        &row,
+                        None,
+                        reason,
+                        (GdpHullFallbackForm::Perspective, None),
+                    );
+                }
             }
         }
 
+        let perspective = self.perspective_row(&row, &terms, &residual, settings, substitution)?;
+        let mut output = Vec::new();
+        for side in sides(row.lower, row.upper) {
+            output.push(self.perspective_side(&row, &terms, &perspective, substitution, side)?);
+        }
+
+        Ok(output)
+    }
+
+    /// The affine part in copies and the perspectives of a row.
+    fn perspective_row(
+        &mut self,
+        row: &Row,
+        terms: &LinearTerms<'_>,
+        residual: &[SignedExpr],
+        settings: Hull,
+        substitution: &mut Substitution,
+    ) -> Result<PerspectiveRow, GdpError> {
         let mut transformed = Linear::default();
         transformed = transformed.add(substitution.guard.clone().scaled(terms.constant));
 
@@ -1758,40 +1796,65 @@ impl Compiler<'_> {
             parts.push(SignedExpr { id: part.body, neg: term.neg });
         }
 
-        for (bound, lower, upper) in sides(row.lower, row.upper) {
-            self.plan.record_row_expansions(1)?;
-            let affine = transformed.clone().add(substitution.guard.clone().scaled(-bound));
-            let side = if lower.is_finite() { BoundSide::Lower } else { BoundSide::Upper };
-            let bounded = checked_hull_body(
-                &mut self.arena,
-                affine,
-                &parts,
-                &terms,
-                substitution,
-                bound,
-                (&row.name, side, row.roundoff),
-            )?;
-            if let RowBody::Expression(root) = bounded {
-                self.domain_checks.push((root, row.name.clone(), substitution.scope));
-            }
+        Ok(PerspectiveRow { transformed, parts })
+    }
 
-            output.push(Row {
-                body: bounded,
-                lower,
-                upper,
-                name: row.name.clone(),
-                origins: row.origins.clone(),
-                kind: RowKind::Reformulated,
-                enforcement: if parts.is_empty() {
-                    RowEnforcement::Homogeneous { activation: substitution.activation }
-                } else {
-                    RowEnforcement::Perspective { activation: substitution.activation }
-                },
-                roundoff: row.roundoff,
-            });
+    /// One perspective side of a row whose other sides may use other forms.
+    fn lazy_perspective_side(
+        &mut self,
+        row: &Row,
+        (terms, residual): (&LinearTerms<'_>, &[SignedExpr]),
+        perspective: &mut Option<PerspectiveRow>,
+        (settings, substitution): (Hull, &mut Substitution),
+        side: (f64, f64, f64),
+    ) -> Result<Row, GdpError> {
+        if perspective.is_none() {
+            *perspective =
+                Some(self.perspective_row(row, terms, residual, settings, substitution)?);
+        }
+        let perspective = perspective.as_ref().expect("built above");
+        self.perspective_side(row, terms, perspective, substitution, side)
+    }
+
+    /// One side `lower <= body - bound*guard <= upper` of a perspective row.
+    fn perspective_side(
+        &mut self,
+        row: &Row,
+        terms: &LinearTerms<'_>,
+        PerspectiveRow { transformed, parts }: &PerspectiveRow,
+        substitution: &Substitution,
+        (bound, lower, upper): (f64, f64, f64),
+    ) -> Result<Row, GdpError> {
+        self.plan.record_row_expansions(1)?;
+        let affine = transformed.clone().add(substitution.guard.clone().scaled(-bound));
+        let side = if lower.is_finite() { BoundSide::Lower } else { BoundSide::Upper };
+        let bounded = checked_hull_body(
+            &mut self.arena,
+            affine,
+            parts,
+            terms,
+            substitution,
+            bound,
+            (&row.name, side, row.roundoff),
+        )?;
+        if let RowBody::Expression(root) = bounded {
+            self.domain_checks.push((root, row.name.clone(), substitution.scope));
         }
 
-        Ok(output)
+        Ok(Row {
+            body: bounded,
+            lower,
+            upper,
+            name: row.name.clone(),
+            origins: row.origins.clone(),
+            kind: RowKind::Reformulated,
+            enforcement: if parts.is_empty() {
+                RowEnforcement::Homogeneous { activation: substitution.activation }
+            } else {
+                RowEnforcement::Perspective { activation: substitution.activation }
+            },
+            roundoff: row.roundoff,
+        })
     }
 
     /// The residual as one quadratic in copied coordinates, or why the row
@@ -1835,13 +1898,13 @@ impl Compiler<'_> {
         row: &Row,
         side: Option<BoundSide>,
         reason: GdpHullQuadraticFallbackReason,
+        (used, convex): (GdpHullFallbackForm, Option<bool>),
     ) {
         if let Some(source) = row.kind.source_constraint() {
-            self.plan.report.hull_quadratic_fallbacks.push(GdpHullQuadraticFallback {
-                source,
-                side,
-                reason,
-            });
+            self.plan
+                .report
+                .hull_quadratic_fallbacks
+                .push(GdpHullQuadraticFallback::new(source, side, reason, used, convex));
         }
     }
 
@@ -1849,25 +1912,26 @@ impl Compiler<'_> {
     /// polynomial in the copies `z` and the activation `y`.
     ///
     /// Each coordinate `z` becomes `u = z + r*y`.
-    /// Conic settings use the epigraph for convex one-sided source rows.
+    /// Conic and Auto settings choose each side's form with [`Self::side_form`].
     fn homogeneous_hull_row(
         &mut self,
         row: Row,
-        terms: &LinearTerms<'_>,
+        (source_terms, source_parts): (&LinearTerms<'_>, &[SignedExpr]),
         residual: &QuadraticTerms,
-        substitution: &Substitution,
+        substitution: &mut Substitution,
         settings: Hull,
     ) -> Result<Vec<Row>, GdpError> {
+        let mut perspective = None;
         let cone_form = settings.cone_form();
-        let (merged, exact_merge) = merged_linear(terms, residual);
-        let constant = terms.constant + residual.constant();
-        let exact_merge = exact_merge && exact_sum(terms.constant, residual.constant()).is_some();
+        let (merged, exact_merge) = merged_linear(source_terms, residual);
+        let constant = source_terms.constant + residual.constant();
+        let exact_merge =
+            exact_merge && exact_sum(source_terms.constant, residual.constant()).is_some();
         if !constant.is_finite() || merged.iter().any(|(_, c)| !c.is_finite()) {
             return Err(GdpError::NumericOverflow);
         }
         let terms = &LinearTerms::owned(merged, constant);
 
-        let guard = &substitution.guard;
         // The affine part in unshifted copies, built only for the sides that use it.
         let mut transformed = None;
 
@@ -1882,8 +1946,9 @@ impl Compiler<'_> {
             quadratic.quadratic.push((a, b, c));
         }
 
-        let source = row.kind.source_constraint().filter(|_| cone_form.is_some());
-        let mut curvature = Curvature::new(residual, cone_form == Some(HullConeForm::Explicit));
+        let factor =
+            cone_form == Some(HullConeForm::Explicit) && row.kind.source_constraint().is_some();
+        let mut curvature = Curvature::new(residual, factor);
 
         let mut output = Vec::new();
         for (bound, lower, upper) in sides(row.lower, row.upper) {
@@ -1901,53 +1966,35 @@ impl Compiler<'_> {
                     (false, true) => Some(1.0),
                     _ => None,
                 };
-
-                // An equality keeps the exact homogeneous form.
-                if source.is_some() && sign.is_none() {
-                    self.record_fallback(&row, None, GdpHullQuadraticFallbackReason::Equality);
-                }
-                if let Some((source, sign)) = source.zip(sign) {
-                    let conic = match curvature.shape(sign) {
-                        Ok(Shape::Convex(factor)) => {
-                            let affine = self.side_affine(
-                                &mut transformed,
-                                terms,
-                                substitution,
-                                bound,
-                                diagnostic,
-                            )?;
-                            self.conic_side(
-                                &row,
-                                (source, sign, side, bound),
-                                terms,
-                                (residual, factor.as_deref()),
-                                &affine,
-                                substitution,
-                            )?
-                        }
-                        Ok(Shape::Rotated(rotated)) => self.rotated_side(
-                            &row,
-                            ConicSide { sign, bound, exact_merge },
-                            terms,
-                            (residual, &rotated),
-                            substitution,
-                            cone_form == Some(HullConeForm::Algebraic),
-                        )?,
-                        Err(reason) => Err(reason),
-                    };
-                    match conic {
-                        Ok(rows) => {
-                            output.extend(rows);
-                            continue;
-                        }
-                        Err(reason) => self.record_fallback(&row, Some(side), reason),
+                let conic = sign.map(|sign| ConicSide { sign, bound, exact_merge });
+                match self.side_form(
+                    &row,
+                    (side, conic),
+                    (terms, residual),
+                    (&mut curvature, &mut transformed),
+                    (settings, substitution),
+                )? {
+                    SideForm::Cone(rows) => {
+                        output.extend(rows);
+                        continue;
                     }
+                    SideForm::Fallback(GdpHullFallbackForm::Perspective) => {
+                        output.push(self.lazy_perspective_side(
+                            &row,
+                            (source_terms, source_parts),
+                            &mut perspective,
+                            (settings, substitution),
+                            (bound, lower, upper),
+                        )?);
+                        continue;
+                    }
+                    SideForm::Fallback(_) => {}
                 }
 
                 self.side_affine(&mut transformed, terms, substitution, bound, diagnostic)?;
                 let expansion = reference_expansion(terms, residual, substitution, bound)?;
                 let mut products = quadratic.clone();
-                products.multiply(guard, &expansion, 1.0);
+                products.multiply(&substitution.guard, &expansion, 1.0);
                 products.body(&mut self.arena)?
             };
 
@@ -1964,6 +2011,78 @@ impl Compiler<'_> {
         }
 
         Ok(output)
+    }
+
+    /// The form of one side of a row with a quadratic part, with `conic`
+    /// absent for an equality. Records fallbacks of source rows.
+    fn side_form(
+        &mut self,
+        row: &Row,
+        (side, conic): (BoundSide, Option<ConicSide>),
+        (terms, residual): (&LinearTerms<'_>, &QuadraticTerms),
+        (curvature, transformed): (&mut Curvature<'_>, &mut Option<Linear>),
+        (settings, substitution): (Hull, &Substitution),
+    ) -> Result<SideForm, GdpError> {
+        use GdpHullFallbackForm::{Homogeneous, Perspective};
+        use GdpHullQuadraticFallbackReason::{CurvatureDimension, Equality};
+        let homogeneous = SideForm::Fallback(Homogeneous);
+        let Some(cone_form) = settings.cone_form() else { return Ok(homogeneous) };
+        let auto = matches!(settings.quadratic(), HullQuadratic::Auto(_));
+        let source = row.kind.source_constraint();
+
+        // An equality keeps the exact homogeneous form.
+        let Some(conic) = conic else {
+            self.record_fallback(row, None, Equality, (Homogeneous, Some(false)));
+            return Ok(homogeneous);
+        };
+        if source.is_none() && !auto {
+            return Ok(homogeneous);
+        }
+
+        let ConicSide { sign, bound, .. } = conic;
+        let shape = curvature.shape(sign);
+
+        // A rotated shape `||Fx||^2 - c y z` is indefinite.
+        let convex = match shape {
+            Ok(Shape::Convex(_)) => Some(true),
+            Err(CurvatureDimension) => None,
+            Ok(Shape::Rotated(_)) | Err(_) => Some(false),
+        };
+        let used = if auto && convex != Some(false) { Perspective } else { Homogeneous };
+        let Some(source) = source else { return Ok(SideForm::Fallback(used)) };
+
+        let rows = match shape {
+            Ok(Shape::Convex(factor)) => {
+                let diagnostic = (&row.name, side, row.roundoff);
+                let affine =
+                    self.side_affine(transformed, terms, substitution, bound, diagnostic)?;
+                self.conic_side(
+                    row,
+                    (source, sign, side, bound),
+                    terms,
+                    (residual, factor.as_deref()),
+                    &affine,
+                    substitution,
+                )?
+            }
+            Ok(Shape::Rotated(rotated)) => self.rotated_side(
+                row,
+                conic,
+                terms,
+                (residual, &rotated),
+                substitution,
+                cone_form == HullConeForm::Algebraic,
+            )?,
+            Err(reason) => Err(reason),
+        };
+
+        Ok(match rows {
+            Ok(rows) => SideForm::Cone(rows),
+            Err(reason) => {
+                self.record_fallback(row, Some(side), reason, (used, convex));
+                SideForm::Fallback(used)
+            }
+        })
     }
 
     /// The checked affine row `transformed - bound*guard` of one side, with
@@ -2022,6 +2141,8 @@ impl Compiler<'_> {
         #[expect(clippy::cast_precision_loss, reason = "row length is far below 2^52")]
         let operations = 2.0 * terms.coeffs.len() as f64 + 2.0;
         let upper = (upper + operations * f64::EPSILON * magnitude).next_up();
+
+        // Generated variables need finite bounds.
         if !upper.is_finite() {
             return Ok(Err(GdpHullQuadraticFallbackReason::UnboundedEpigraph));
         }

@@ -11,12 +11,14 @@
 
 use oximo::prelude::*;
 
-/// GEHR, and CEHR with explicit and algebraic cones.
-fn exact_hulls() -> [Hull; 3] {
+/// GEHR, and CEHR and the automatic choice with explicit and algebraic cones.
+fn exact_hulls() -> [Hull; 5] {
     [
         Hull::default().with_quadratic(HullQuadratic::Homogeneous),
         Hull::default().with_quadratic(HullQuadratic::Conic(HullConeForm::Explicit)),
         Hull::default().with_quadratic(HullQuadratic::Conic(HullConeForm::Algebraic)),
+        Hull::default(),
+        Hull::default().with_quadratic(HullQuadratic::Auto(HullConeForm::Algebraic)),
     ]
 }
 
