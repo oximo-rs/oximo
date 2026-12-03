@@ -876,9 +876,32 @@ impl Compiler<'_> {
         Ok(blocks)
     }
 
-    /// An explicit source cone with active selectors fixed to one.
+    /// Selectors of `branch` and its Big-M ancestors below the first Hull one,
+    /// left unsubstituted because an explicit M bounds the source as written.
+    /// Empty without an override.
+    fn big_m_selectors(&self, branch: BooleanId, overridden: bool) -> FxHashSet<VarId> {
+        let mut selectors = FxHashSet::default();
+        let mut current = overridden.then_some(branch);
+        while let Some(b) = current {
+            let record = &self.data.booleans[b.index()];
+            let method =
+                record.owner.map_or(self.options.default_method, |d| self.method(d.index()));
+            if !matches!(method, GdpMethod::BigM(_)) {
+                break;
+            }
+            selectors.insert(record.binary);
+            current = record.parent;
+        }
+        selectors
+    }
+
+    /// The affine cone row `||members|| <= head` of disjunct cone `index`, with
+    /// active selectors fixed to one except [`Self::big_m_selectors`].
     fn source_cone(&mut self, index: usize) -> Result<Row, GdpError> {
         let source = &self.data.soc_constraints[index];
+        let id = DisjunctSocConstraintId(u32::try_from(index).expect("cone ID"));
+        let retained =
+            self.big_m_selectors(source.indicator, self.overrides.cones.contains_key(&id));
         let affine = |compiler: &mut Self, root: ExprId| {
             let (terms, residual) = compiler.arena.split_source(root)?;
             if !residual.is_empty() {
@@ -887,7 +910,9 @@ impl Compiler<'_> {
 
             let mut linear = Linear::constant(terms.constant);
             for &(variable, coefficient) in terms.coeffs.iter() {
-                if compiler.selector_is_active(variable, source.indicator) {
+                if compiler.selector_is_active(variable, source.indicator)
+                    && !retained.contains(&variable)
+                {
                     linear.constant += coefficient;
                 } else {
                     linear.terms.push((variable, coefficient));
@@ -913,9 +938,7 @@ impl Compiler<'_> {
             upper: 0.0,
             name: source.name.clone(),
             origins: vec![Origin::Cone(index - self.soc_start)],
-            kind: RowKind::SourceCone(DisjunctSocConstraintId(
-                u32::try_from(index).expect("cone ID"),
-            )),
+            kind: RowKind::SourceCone(id),
             enforcement: RowEnforcement::Conditional,
             roundoff,
         })
@@ -969,8 +992,15 @@ impl Compiler<'_> {
         cache: &mut FxHashMap<ExprId, ExprId>,
     ) -> Result<Row, GdpError> {
         let source = &self.data.rows[index];
+        let id = DisjunctConstraintId(u32::try_from(index).expect("row ID"));
+        let retained =
+            self.big_m_selectors(source.indicator, self.overrides.rows.contains_key(&id));
+        let mut private_cache = FxHashMap::default();
+        let cache = if retained.is_empty() { cache } else { &mut private_cache };
         let key = (source.indicator, source.lhs);
-        if let Some(prepared) = self.prepared_sources.get(&key) {
+        if retained.is_empty()
+            && let Some(prepared) = self.prepared_sources.get(&key)
+        {
             return prepared.row(source, index, self.row_start);
         }
 
@@ -984,15 +1014,22 @@ impl Compiler<'_> {
         let mut offsets = vec![constant];
 
         for (variable, coefficient) in coefficients {
-            if self.selector_is_active(variable, source.indicator) {
+            if self.selector_is_active(variable, source.indicator) && !retained.contains(&variable)
+            {
                 offsets.push(coefficient);
             } else {
                 affine.terms.push((variable, coefficient));
             }
         }
 
-        let residual =
-            self.source_residuals(source.indicator, residual, &mut affine, &mut offsets, cache)?;
+        let residual = self.source_residuals(
+            source.indicator,
+            &retained,
+            residual,
+            &mut affine,
+            &mut offsets,
+            cache,
+        )?;
         affine.normalize(&mut self.arena.coefficient_slots)?;
         let roundoff = coefficient_roundoff(
             affine.terms.iter().map(|&(_, c)| c).chain(residual.iter().map(|_| 1.0)),
@@ -1009,7 +1046,7 @@ impl Compiler<'_> {
         };
         let prepared = PreparedSource { body, offsets, roundoff };
         let row = prepared.row(source, index, self.row_start)?;
-        if nonlinear_source {
+        if nonlinear_source && retained.is_empty() {
             self.prepared_sources.insert(key, prepared);
         }
 
@@ -1019,6 +1056,7 @@ impl Compiler<'_> {
     fn source_residuals(
         &mut self,
         branch: BooleanId,
+        retained: &FxHashSet<VarId>,
         residual: Vec<SignedExpr>,
         affine: &mut Linear,
         offsets: &mut Vec<f64>,
@@ -1028,7 +1066,10 @@ impl Compiler<'_> {
 
         for term in &residual {
             for &v in self.expression_support(term.id).iter() {
-                if self.selector_is_active(v, branch) && !map.contains_key(&v) {
+                if self.selector_is_active(v, branch)
+                    && !retained.contains(&v)
+                    && !map.contains_key(&v)
+                {
                     map.insert(v, self.arena.constant(1.0)?);
                 }
             }

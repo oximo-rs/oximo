@@ -355,6 +355,48 @@ fn big_m_cones_are_exact_with_estimated_and_explicit_m() {
 }
 
 #[test]
+fn big_m_overrides_under_hull_parent_cover_the_source_as_written() {
+    let model = Model::new("selector in overridden sources");
+    variable!(model, -1.0 <= x <= 1.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    boolean_variable!(model, outer);
+    boolean_variable!(model, other);
+    boolean_variable!(model, a);
+    boolean_variable!(model, b);
+    let s = a.binary();
+    let cone = a.context().add_soc_constraint("c", [x - 2.0 * s], t);
+    let row = disjunct_constraint!(model, a, x + 2.0 * s - 2.0 <= t);
+    let nonlinear = disjunct_constraint!(model, a, x * x + 2.0 * s - 2.0 <= t);
+    disjunct_constraint!(model, b, x <= 1.0);
+    disjunct_constraint!(model, other, x <= 1.0);
+    disjunction!(model, [outer, other]);
+    let inner = disjunction!(model, [a, b], parent = outer);
+
+    let options = GdpReformulationOptions::new(Hull::default())
+        .with_method(inner, BigM::default())
+        .with_soc_big_m(cone, 1.0)
+        .with_big_m(row, BigMValues::upper(0.0))
+        .with_big_m(nonlinear, BigMValues::upper(0.0));
+    let report = model.reformulate_gdp(options).unwrap();
+
+    for [o, ot, ia, ib] in [[1.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]] {
+        for x in [-1.0_f64, -0.5, 0.0, 0.5, 1.0] {
+            for t in [0.0, 0.5, 1.0, 2.0, 3.0] {
+                let feasible =
+                    ia == 0.0 || ((x - 2.0).abs() <= t && x <= t && x * x <= t + TOLERANCE);
+                let values = lift(&model, &report, &[x, t, o, ot, ia, ib]);
+                assert_eq!(
+                    satisfied(&model, &values),
+                    feasible,
+                    "pattern={:?} x={x} t={t}",
+                    [o, ot, ia, ib]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn big_m_override_rejects_foreign_and_negative_values() {
     let first = Model::new("first");
     variable!(first, x);
