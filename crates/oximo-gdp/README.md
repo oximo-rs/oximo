@@ -41,6 +41,8 @@ The main options are:
 | ----------------------------------------------------- | ----------------------------------------------------------------------------------------- |
 | `options.with_big_m(row, BigMValues::upper(m))`       | Supply an explicit M for one row side. Also available: `lower` and `symmetric`.           |
 | `options.with_range_big_m(range, values)`             | Supply values for a range, including split rows.                                          |
+| `options.with_soc_big_m(cone, m)`                     | Supply the head M of a conditional cone.                                                  |
+| `options.with_cone_output(GdpConeOutput::Algebraic)`  | Write generated cones as quadratic rows.                                                  |
 | `BigM::default().with_fallback_big_m(m)`              | Supply a fallback when an automatic estimate is unavailable.                              |
 | `BigM::default().with_hierarchical_tightening(false)` | Use the single-indicator formulation for nested rows.                                     |
 | `options.with_bound_tightening(false)`                | Skip affine propagation and use declared bounds. This also disables ancestor propagation. |
@@ -78,8 +80,11 @@ activations. Changing epsilon affects the nonlinear relaxation.
 Quadratic rows can use an exact Hull via `Hull::default().with_quadratic(...)`.
 `HullQuadratic::Conic(HullConeForm::Explicit)` writes convex sides as explicit
 rotated cones, and `HullConeForm::Algebraic` as quadratic rows while other sides
-fall back to `HullQuadratic::Homogeneous`. `GdpSolver` switches to algebraic cones
-for backends that don't accept rotated cones.
+fall back to `HullQuadratic::Homogeneous`. `GdpSolver` keeps a requested cone
+output the backend accepts, including `GdpConeOutput::Algebraic` on any backend.
+Otherwise, it rewrites rotated cones to the equivalent standard cone when the
+backend supports only standard cones, and writes cones algebraically only when
+the backend supports no cones.
 
 Reference coordinates default to zero. Restricted-domain functions such as
 `ln(x)` may require an explicit reference:
@@ -153,10 +158,13 @@ assert!(!model.has_unreformulated_gdp());
 ```
 
 Use `boolean_variable!` and `disjunct_constraint!` for individual conditional rows,
-and `logical_constraint!` for Boolean logic and cardinality rules. Add
+and `logical_constraint!` for Boolean logic and cardinality rules. Inside a
+disjunct body, `soc_constraint!(d, [x - 1.0, y] <= t)` and
+`soc_constraint!(d, [x] in rotated(u, v))` declare conditional cones (also
+`DisjunctContext::add_soc_constraint` and `add_rotated_soc_constraint`). Add
 `parent = ...` to a disjunction for nesting and `AtLeastOne` for inclusive selection.
 Declare variables and objectives on the global model. **Conditional variables,
-objectives, cones, native indicators, and SOS constraints are not supported.**
+objectives, native indicators, PSD constraints, and SOS constraints are not supported.**
 
 ### When to apply it
 

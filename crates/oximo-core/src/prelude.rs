@@ -5,8 +5,8 @@ pub use crate::constraint::{
 };
 #[cfg(feature = "gdp")]
 pub use crate::display::{
-    BooleanDisplay, DisjunctConstraintDisplay, DisjunctionDisplay, GdpDisplay,
-    LogicalConstraintDisplay, LogicalExprDisplay,
+    BooleanDisplay, DisjunctConstraintDisplay, DisjunctSocConstraintDisplay, DisjunctionDisplay,
+    GdpDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
 };
 pub use crate::domain::Domain;
 pub use crate::error::Error;
@@ -14,14 +14,15 @@ pub use crate::error::Error;
 pub use crate::gdp::{
     BigMOrigin, BigMSide, BooleanHandle, BooleanId, BooleanRecord, BoundSide, Cardinality,
     DisjunctConstraintHandle, DisjunctConstraintId, DisjunctConstraintRecord, DisjunctContext,
-    DisjunctHandle, DisjunctState, DisjunctionHandle, DisjunctionId, DisjunctionKind,
+    DisjunctHandle, DisjunctSocConstraintHandle, DisjunctSocConstraintId,
+    DisjunctSocConstraintRecord, DisjunctState, DisjunctionHandle, DisjunctionId, DisjunctionKind,
     DisjunctionRecord, GdpBigMTerm, GdpBooleanMapping, GdpDisjunctionArtifacts, GdpFamily,
     GdpGeneratedConstraint, GdpHullActivation, GdpHullActivationHandle, GdpHullBranchSumMapping,
     GdpHullPatternMapping, GdpHullVariableMapping, GdpLogicalArtifacts, GdpMethodKind,
     GdpPlanningStatistics, GdpRangeHandles, GdpReformulationReport, GdpReformulationReportData,
-    GdpRowArtifacts, GdpSnapshot, GdpView, LogicalConstraintHandle, LogicalConstraintId,
-    LogicalConstraintRecord, LogicalExpr, ReformulationState, at_least, at_most, exactly, iff,
-    implies, logical_and, logical_or,
+    GdpRowArtifacts, GdpSnapshot, GdpSocArtifacts, GdpView, LogicalConstraintHandle,
+    LogicalConstraintId, LogicalConstraintRecord, LogicalExpr, ReformulationState, at_least,
+    at_most, exactly, iff, implies, logical_and, logical_or,
 };
 pub use crate::indexed::{
     IndexedConstraint, IndexedIndicatorConstraint, IndexedParam, IndexedRangeConstraint,

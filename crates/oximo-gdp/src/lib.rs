@@ -16,8 +16,8 @@ pub use oximo_core::prelude::{
     boolean_variable, disjunct, disjunct_constraint, disjunction, logical_constraint,
 };
 pub use oximo_core::{
-    BooleanDisplay, DisjunctConstraintDisplay, DisjunctionDisplay, GdpDisplay,
-    LogicalConstraintDisplay, LogicalExprDisplay,
+    BooleanDisplay, DisjunctConstraintDisplay, DisjunctSocConstraintDisplay, DisjunctionDisplay,
+    GdpDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
 };
 pub use reformulate::*;
 pub use result::{BooleanValueError, GdpResultExt};

@@ -20,8 +20,8 @@ use crate::var::{ResolvedVariable as Variable, var_name};
 mod gdp;
 #[cfg(feature = "gdp")]
 pub use gdp::{
-    BooleanDisplay, DisjunctConstraintDisplay, DisjunctionDisplay, GdpDisplay,
-    LogicalConstraintDisplay, LogicalExprDisplay,
+    BooleanDisplay, DisjunctConstraintDisplay, DisjunctSocConstraintDisplay, DisjunctionDisplay,
+    GdpDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
 };
 
 /// Compact `f64` rendering (shortest round-trip).
@@ -174,33 +174,38 @@ impl fmt::Display for SocDisplay<'_> {
         let vars = self.model.variables.borrow();
         let socs = self.model.soc_constraints.borrow();
         let c = &socs[self.id.index()];
-        let resolve = |v| var_name(&vars, v);
-        write!(f, "{}: ||", c.name)?;
-        for (i, t) in c.terms().iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            f.write_str(&render_expr(&arena, *t, &resolve))?;
-        }
-        match c.head() {
-            crate::SocHead::Standard(t) => {
-                write!(f, "|| {} {}", Sense::Le, render_expr(&arena, t, &resolve))?;
-            }
-            crate::SocHead::Rotated(u, v) => {
-                let (u, v) = (render_expr(&arena, u, &resolve), render_expr(&arena, v, &resolve));
-                write!(
-                    f,
-                    "||^2 {} 2 ({u}) ({v}), {u} {} 0, {v} {} 0",
-                    Sense::Le,
-                    Sense::Ge,
-                    Sense::Ge
-                )?;
-            }
-        }
+        write!(f, "{}: ", c.name)?;
+        write_soc_body(f, &arena, c.terms(), c.head(), &|v| var_name(&vars, v))?;
         if !c.active {
             f.write_str(" (inactive)")?;
         }
         Ok(())
+    }
+}
+
+/// `||w|| <= t` or `||w||^2 <= 2 (u) (v), u >= 0, v >= 0`.
+pub(crate) fn write_soc_body(
+    f: &mut fmt::Formatter<'_>,
+    arena: &oximo_expr::ExprArena,
+    terms: &[ExprId],
+    head: crate::SocHead<ExprId>,
+    resolve: &impl Fn(oximo_expr::VarId) -> String,
+) -> fmt::Result {
+    f.write_str("||")?;
+    for (i, t) in terms.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        f.write_str(&render_expr(arena, *t, resolve))?;
+    }
+    match head {
+        crate::SocHead::Standard(t) => {
+            write!(f, "|| {} {}", Sense::Le, render_expr(arena, t, resolve))
+        }
+        crate::SocHead::Rotated(u, v) => {
+            let (u, v) = (render_expr(arena, u, resolve), render_expr(arena, v, resolve));
+            write!(f, "||^2 {} 2 ({u}) ({v}), {u} {} 0, {v} {} 0", Sense::Le, Sense::Ge, Sense::Ge)
+        }
     }
 }
 
@@ -287,6 +292,7 @@ impl fmt::Display for Model {
             let data = self.gdp.borrow();
             if !data.booleans.is_empty()
                 || !data.rows.is_empty()
+                || !data.soc_constraints.is_empty()
                 || !data.disjunctions.is_empty()
                 || !data.logical_constraints.is_empty()
             {

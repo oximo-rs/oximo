@@ -7,6 +7,8 @@ mod semantic;
 mod variables;
 
 pub use classify::ModelKind;
+#[cfg(feature = "gdp")]
+pub(crate) use constraints::PendingSoc;
 pub use constraints::{ConstraintRef, ModelConstraints};
 pub use dependencies::{ModelParameterSnapshot, ParameterDependencies, ParameterTarget};
 pub use indexed::{IndexedVarBuilder, display_index_key};
