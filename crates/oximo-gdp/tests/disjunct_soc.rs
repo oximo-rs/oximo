@@ -76,8 +76,12 @@ fn lift(model: &Model, report: &GdpReformulationReport, source: &[f64]) -> Vec<f
             .map(|id| &rows[id.index()])
             .filter(|row| row.lower == 0.0 && row.upper == 0.0);
         for (copy, row) in cone.head_copies.iter().zip(definitions) {
+            let saved = values[copy.index()];
             values[copy.index()] = 0.0;
-            values[copy.index()] = -evaluate(&arena, row.lhs, &&values[..]).unwrap();
+            let at_zero = evaluate(&arena, row.lhs, &&values[..]).unwrap();
+            values[copy.index()] = 1.0;
+            let slope = evaluate(&arena, row.lhs, &&values[..]).unwrap() - at_zero;
+            values[copy.index()] = if slope == 1.0 { -at_zero } else { saved };
         }
     }
     values
@@ -830,5 +834,69 @@ fn conic_big_m_covers_extreme_member_radii() {
         let m = report.soc_constraints[0].upper_m.unwrap();
         assert_eq!(m.origin, BigMOrigin::Estimated, "radius={radius}");
         assert!(m.value >= radius && m.value <= radius * (1.0 + 1e-12), "{m:?}");
+    }
+}
+
+#[test]
+fn head_copies_inside_hull_stages_have_finite_bounds() {
+    let model = Model::new("head copy under enumeration");
+    variable!(model, -1.0 <= x <= 1.0);
+    variable!(model, 0.0 <= t <= 1.0);
+    boolean_variable!(model, top);
+    boolean_variable!(model, alt);
+    boolean_variable!(model, mid);
+    boolean_variable!(model, other);
+    boolean_variable!(model, a);
+    boolean_variable!(model, b);
+    a.context().add_soc_constraint("c", [x], t);
+    disjunct_constraint!(model, b, x >= 0.5);
+    disjunct_constraint!(model, other, x <= -0.5);
+    disjunct_constraint!(model, alt, t >= 0.5);
+    let enumerate = HullInclusivePolicy::Enumerate { max_patterns: 8 };
+    let algebraic = Hull::default()
+        .with_quadratic(HullQuadratic::Conic(HullConeForm::Algebraic))
+        .with_inclusive_policy(enumerate);
+    let outer = disjunction!(model, [top, alt], AtLeastOne);
+    disjunction!(model, [mid, other], parent = top);
+    let inner = disjunction!(model, [a, b], parent = mid);
+    let options = GdpReformulationOptions::new(algebraic)
+        .with_method(outer, Hull::default().with_inclusive_policy(enumerate))
+        .with_method(inner, BigM::default());
+    let report = model.reformulate_gdp(options).unwrap();
+    let cone = &report.soc_constraints[0];
+    assert_eq!(cone.head_copies.len(), 1);
+
+    let s = cone.head_copies[0].index();
+    let m = cone.upper_m.unwrap().value;
+    let resolved = model.resolved_variables();
+    assert_eq!(resolved[s].lb, 0.0);
+    assert!(resolved[s].ub >= 1.0 + m && resolved[s].ub.is_finite(), "{:?}", resolved[s]);
+
+    let patterns = [
+        [1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 1.0, 0.0],
+    ];
+    for [p, q, mid, o, ia, ib] in patterns {
+        for x in [-1.0_f64, -0.5, 0.0, 0.5, 1.0] {
+            for t in [0.0, 0.5, 1.0] {
+                let feasible = (q == 0.0 || t >= 0.5)
+                    && (o == 0.0 || x <= -0.5)
+                    && (ia == 0.0 || x.abs() <= t)
+                    && (ib == 0.0 || x >= 0.5);
+                let mut source = vec![0.0; s + 1];
+                source[..8].copy_from_slice(&[x, t, p, q, mid, o, ia, ib]);
+                source[s] = mid * (t + m * (1.0 - ia));
+                let values = lift(&model, &report, &source);
+                assert_eq!(
+                    satisfied(&model, &values),
+                    feasible,
+                    "pattern={:?} x={x} t={t}",
+                    [p, q, mid, o, ia, ib]
+                );
+            }
+        }
     }
 }

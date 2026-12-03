@@ -35,8 +35,8 @@ pub(super) fn standard_cone(members: &[Linear], head: &SocHead<Linear>) -> (Vec<
     }
 }
 
-/// Head copies `s` with their definitions `s - head`.
-pub(super) type HeadCopies = Vec<(VarId, Linear)>;
+/// Head copies `s` with their definitions `s - head` and upper bounds.
+pub(super) type HeadCopies = Vec<(VarId, Linear, f64)>;
 
 /// Polynomial coefficients accumulated from products of affine forms.
 #[derive(Clone, Default)]
@@ -730,7 +730,7 @@ impl PlanBuilder {
             return Ok((vec![GeneratedSocConstraintId::from_raw(id).into()], Vec::new()));
         }
 
-        let (head, copies) = self.head_copies(model, head)?;
+        let (head, copies) = self.head_copies(model, head, |_| f64::INFINITY)?;
         let terms = Products::cone(&members, &head).terms()?;
         let index = self.source_nodes.checked_add(self.generated_nodes.len());
         let node = ExprId(index.and_then(|i| u32::try_from(i).ok()).ok_or(GdpError::Capacity)?);
@@ -738,7 +738,7 @@ impl PlanBuilder {
         let residual = [SignedExpr { id: node, neg: false }];
         let mut ids =
             vec![self.row(model, Some(&residual), Linear::default(), f64::NEG_INFINITY, 0.0)?];
-        for (_, definition) in &copies {
+        for (_, definition, _) in &copies {
             ids.push(self.row(model, None, definition.clone(), 0.0, 0.0)?);
         }
 
@@ -749,7 +749,7 @@ impl PlanBuilder {
         }
 
         let constraints = ids.into_iter().map(|id| GeneratedConstraintId::from_raw(id).into());
-        let copies = copies.into_iter().map(|(v, _)| GeneratedVarId::from_raw(v));
+        let copies = copies.into_iter().map(|(v, ..)| GeneratedVarId::from_raw(v));
         Ok((constraints.collect(), copies.collect()))
     }
 
@@ -759,14 +759,16 @@ impl PlanBuilder {
         &mut self,
         model: &Model,
         head: SocHead<Linear>,
+        mut upper: impl FnMut(&Linear) -> f64,
     ) -> Result<(SocHead<Linear>, HeadCopies), GdpError> {
         let mut copies = Vec::new();
         let head = head.try_map(|component| {
             if component.is_constant() {
                 return Ok(component);
             }
-            let copy = self.push_variable(model, Domain::Real, 0.0, f64::INFINITY)?;
-            copies.push((copy, Linear::variable(copy).add(component.scaled(-1.0))));
+            let upper = upper(&component).max(0.0);
+            let copy = self.push_variable(model, Domain::Real, 0.0, upper)?;
+            copies.push((copy, Linear::variable(copy).add(component.scaled(-1.0)), upper));
             Ok::<_, GdpError>(Linear::variable(copy))
         })?;
 

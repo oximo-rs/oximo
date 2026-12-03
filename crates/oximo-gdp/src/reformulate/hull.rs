@@ -980,10 +980,14 @@ impl Compiler<'_> {
         let mut head = cone.head.clone();
         let copied = cone.relaxed && cone.expression.is_none();
         if copied {
+            let bounder = Bounder::from_boxes(&self.arena.inner, &self.boxes);
+            let upper = |h: &Linear| {
+                bounder.affine_box(h.constant, &h.terms).map_or(f64::INFINITY, |b| b.upper)
+            };
             let copies;
-            (head, copies) = self.plan.head_copies(self.model, head)?;
-            for (copy, definition) in copies {
-                self.boxes.push(Bounds { lower: 0.0, upper: f64::INFINITY });
+            (head, copies) = self.plan.head_copies(self.model, head, upper)?;
+            for (copy, definition, upper) in copies {
+                self.boxes.push(Bounds { lower: 0.0, upper });
                 self.plan.locked_variables.insert(copy);
                 for origin in &row.origins {
                     if let Origin::Cone(i) = *origin {
