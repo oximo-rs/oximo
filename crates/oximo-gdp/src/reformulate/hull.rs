@@ -2313,17 +2313,43 @@ impl Compiler<'_> {
     ) -> Result<Row, GdpError> {
         self.plan.record_row_expansions(1)?;
         let homogenized = |linear: &Linear| {
-            homogenized(linear, &substitution.guard, |out, v, c| {
-                if substitution.copies.contains_key(&v) {
-                    *out = std::mem::take(out).add(lifted(substitution, v).scaled(c));
+            let mut coefficient = RecoverySum::default();
+            coefficient.add(linear.constant)?;
+            let mut terms = Vec::with_capacity(linear.terms.len());
+            for &(v, c) in &linear.terms {
+                if let Some(&copy) = substitution.copies.get(&v) {
+                    let reference = substitution.references.get(&v).copied().unwrap_or(0.0);
+                    coefficient.add_product(c, reference)?;
+                    terms.push((copy, c));
                 } else {
-                    out.terms.push((v, c));
+                    terms.push((v, c));
                 }
-            })
+            }
+
+            let value = coefficient.value()?;
+            coefficient.add(-value)?;
+            let error = coefficient.value()?.abs();
+            let roundoff = coefficient_roundoff(terms.iter().map(|&(_, c)| c));
+            let tolerance = recovery_tolerance(value, roundoff);
+            if error > tolerance {
+                return Err(GdpError::HullRowPrecisionLoss {
+                    constraint: row.name.clone(),
+                    side: BoundSide::Upper,
+                    error,
+                    tolerance,
+                });
+            }
+
+            let guard = if value == 0.0 {
+                Linear::default()
+            } else {
+                substitution.guard.clone().scaled(value)
+            };
+            Ok(guard.add(Linear { constant: 0.0, terms }))
         };
 
-        let members: Vec<_> = cone.members.iter().map(homogenized).collect();
-        let head = cone.head.as_ref().map(homogenized);
+        let members = cone.members.iter().map(homogenized).collect::<Result<Vec<_>, _>>()?;
+        let head = cone.head.as_ref().try_map(homogenized)?;
 
         Ok(Row {
             body: RowBody::Cone(Arc::new(

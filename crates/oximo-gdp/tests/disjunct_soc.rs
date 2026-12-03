@@ -900,3 +900,28 @@ fn head_copies_inside_hull_stages_have_finite_bounds() {
         }
     }
 }
+
+#[test]
+fn hull_cone_reference_shifts_cancel_exactly() {
+    let model = Model::new("cone reference shifts");
+    variable!(model, 1e16 <= x <= 1e16 + 4.0);
+    variable!(model, 1e16 <= y <= 1e16 + 4.0);
+    variable!(model, 0.0 <= t <= 1.0);
+    let a = disjunct!(model, a, |d| {
+        soc_constraint!(d, [x - y + 0.5] <= t);
+    });
+    let b = disjunct!(model, b, |_d| {});
+    disjunction!(model, [a, b]);
+
+    let options = GdpReformulationOptions::new(Hull::default())
+        .with_hull_reference_coordinates([(x, 1e16), (y, 1e16)]);
+    let report = model.reformulate_gdp(options).unwrap();
+    for (dx, dy) in [(0.0, 0.0), (0.0, 2.0), (2.0, 0.0)] {
+        for t in [0.0, 0.4, 0.5, 1.0] {
+            let (xv, yv) = (1e16 + dx, 1e16 + dy);
+            let feasible = (dx - dy + 0.5_f64).abs() <= t;
+            let values = lift(&model, &report, &[xv, yv, t, 1.0, 0.0]);
+            assert_eq!(satisfied(&model, &values), feasible, "dx={dx} dy={dy} t={t}");
+        }
+    }
+}
