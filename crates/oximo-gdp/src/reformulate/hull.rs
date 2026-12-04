@@ -1752,6 +1752,7 @@ impl Compiler<'_> {
         let perspective = self.perspective_row(&row, &terms, &residual, settings, substitution)?;
         let mut output = Vec::new();
         for side in sides(row.lower, row.upper) {
+            self.plan.record_row_expansions(1)?;
             output.push(self.perspective_side(&row, &terms, &perspective, substitution, side)?);
         }
 
@@ -1825,7 +1826,6 @@ impl Compiler<'_> {
         substitution: &Substitution,
         (bound, lower, upper): (f64, f64, f64),
     ) -> Result<Row, GdpError> {
-        self.plan.record_row_expansions(1)?;
         let affine = transformed.clone().add(substitution.guard.clone().scaled(-bound));
         let side = if lower.is_finite() { BoundSide::Lower } else { BoundSide::Upper };
         let bounded = checked_hull_body(
