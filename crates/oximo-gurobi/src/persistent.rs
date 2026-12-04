@@ -7,8 +7,9 @@ use oximo_solver::{Iis, Snapshot, Solver, SolverError, SolverResult};
 use crate::GurobiOptions;
 use crate::options::apply as apply_options;
 use crate::translate::{
-    Built, ValidatedPreparation, build_validated, compute_iis_resident, default_env,
-    map_gurobi_err, run_and_collect, validate_declarations, validate_prepared,
+    Built, PlannedPreparation, build_planned, check_capabilities, compute_iis_resident,
+    default_env, map_gurobi_err, plan_checked, run_and_collect, validate_declarations,
+    validate_model_operators,
 };
 use crate::{Callback, CallbackMask};
 
@@ -98,7 +99,7 @@ impl GurobiPersistent {
     fn rebuild(
         &mut self,
         model: &Model,
-        validated: ValidatedPreparation<'_, '_>,
+        planned: PlannedPreparation<'_, '_>,
         opts: &GurobiOptions,
     ) -> Result<(), SolverError> {
         let env = match self.env.as_ref() {
@@ -108,14 +109,14 @@ impl GurobiPersistent {
         // The fast path needs a linear snapshot and is unsafe for SC/SI variables
         // (whose Gurobi lower bound is the gap floor, not `Variable::lb`), so
         // those rebuild every solve.
-        let snap = if matches!(validated.kind(), ModelKind::LP | ModelKind::MILP)
-            && !validated.variables().iter().any(|v| v.domain.semi_threshold().is_some())
+        let snap = if matches!(planned.kind(), ModelKind::LP | ModelKind::MILP)
+            && !planned.variables().iter().any(|v| v.domain.semi_threshold().is_some())
         {
-            Some(snapshot_prepared(model, &validated)?)
+            Some(snapshot_prepared(model, &planned)?)
         } else {
             None
         };
-        let built = build_validated(model, opts, env, validated, true)?;
+        let built = build_planned(model, opts, env, planned)?;
         self.state = Some(State { built, snap });
         self.callback_state = false;
         Ok(())
@@ -140,10 +141,10 @@ impl GurobiPersistent {
     ) -> Result<ModelKind, SolverError> {
         validate_declarations(model)?;
         let prepared = self.preparation.prepare(model)?;
-        let validated = validate_prepared(model, &prepared)?;
         let kind = prepared.kind();
         let callback_rebuild = self.callback_state
             && !matches!(self.preparation.change(), PreparationChange::Unchanged);
+        check_capabilities(model, &prepared)?;
         if !callback_rebuild
             && let Some(st) = self.state.as_mut()
             && st.built.refresh(&prepared, self.preparation.change())?
@@ -176,6 +177,7 @@ impl GurobiPersistent {
         {
             let snap = snapshot_prepared(model, &prepared)?;
             if snap.fingerprint == base.fingerprint {
+                validate_model_operators(&prepared)?;
                 push_deltas(&mut st.built, base, &snap, opts)?;
                 st.built.model_id = model.id();
                 st.built.parameters = snap.parameters.clone();
@@ -184,7 +186,8 @@ impl GurobiPersistent {
             }
         }
         if !updated {
-            self.rebuild(model, validated, opts)?;
+            let planned = plan_checked(&prepared, opts, true)?;
+            self.rebuild(model, planned, opts)?;
         }
         #[cfg(test)]
         if updated {

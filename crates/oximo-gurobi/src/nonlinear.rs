@@ -5,8 +5,6 @@
 //! [`flush`] adds every auxiliary column in one call, remaps the
 //! recipes to native indices, and uploads their rows in a few batches.
 
-use std::ffi::CString;
-
 use gurobi_rs::Opcode;
 use gurobi_rs::prelude::*;
 use oximo_core::Sense;
@@ -16,8 +14,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::translate::{GurobiRow, map_gurobi_err};
 use crate::upload::{
-    Batch, GeneralRow, LinearRows, QuadRows, Split, add_columns, chunked, chunked_mut, cname,
-    concat, merge_terms, native_sense,
+    Batch, GeneralRow, LinearRows, Name, Names, QuadRows, Split, add_columns, chunked, chunked_mut,
+    cname_of, concat, merge_terms, native_sense,
 };
 
 /// A column referenced while lowering.
@@ -67,8 +65,22 @@ struct AuxName {
 }
 
 impl AuxName {
-    fn native(self, base: u32) -> Result<CString, SolverError> {
-        cname(&format!("aux_{}_{}", self.tag, base.saturating_add(self.local)))
+    /// The native name once the recipe's names start at `base`.
+    fn native(self, base: u32) -> NativeAuxName {
+        NativeAuxName { tag: self.tag, number: base.saturating_add(self.local) }
+    }
+}
+
+/// A flushed auxiliary name, written straight into a name buffer.
+#[derive(Clone, Copy, Debug)]
+struct NativeAuxName {
+    tag: &'static str,
+    number: u32,
+}
+
+impl Name for NativeAuxName {
+    fn write_to(&self, out: &mut String) {
+        format_args!("aux_{}_{}", self.tag, self.number).write_to(out);
     }
 }
 
@@ -142,6 +154,28 @@ pub(crate) struct LoweringCtx {
     quadratic_cache: FxHashMap<ExprId, Option<LoweredExpr>>,
     materialized: FxHashMap<ExprId, Col>,
     reference_counts: FxHashMap<ExprId, usize>,
+    scratch: Scratch,
+}
+
+/// Traversal buffers (lowering many rows reuses their capacity).
+#[derive(Debug, Default)]
+struct Scratch {
+    seen: FxHashSet<ExprId>,
+    order: Vec<ExprId>,
+    stack: Vec<(ExprId, bool)>,
+    affine: FxHashMap<ExprId, Option<bool>>,
+    probes: Vec<Probe>,
+    region: Vec<(ExprId, bool)>,
+    dependency_seen: FxHashSet<ExprId>,
+    dependencies: Vec<(ExprId, bool, bool)>,
+    tree: Vec<(ExprId, Option<usize>)>,
+}
+
+/// A pending step of [`try_quadratic`].
+#[derive(Clone, Copy, Debug)]
+enum Probe {
+    Visit(ExprId),
+    Next { parent: ExprId, position: usize },
 }
 
 impl LoweringCtx {
@@ -152,6 +186,7 @@ impl LoweringCtx {
             quadratic_cache: FxHashMap::default(),
             materialized: FxHashMap::default(),
             reference_counts: FxHashMap::default(),
+            scratch: Scratch::default(),
         }
     }
 
@@ -357,61 +392,82 @@ fn try_quadratic(
         return Ok(Some(value));
     }
 
-    enum Task<'a> {
-        Visit(ExprId),
-        Next { parent: ExprId, child: ExprId, rest: &'a [ExprId] },
+    let mut scratch = Scratch {
+        affine: std::mem::take(&mut ctx.scratch.affine),
+        probes: std::mem::take(&mut ctx.scratch.probes),
+        region: std::mem::take(&mut ctx.scratch.region),
+        ..Scratch::default()
+    };
+    scratch.affine.clear();
+    scratch.probes.clear();
+    let probed = probe_quadratic(arena, id, ctx, &mut scratch);
+    ctx.scratch.affine = scratch.affine;
+    ctx.scratch.probes = scratch.probes;
+    ctx.scratch.region = scratch.region;
+    probed?;
+    Ok(ctx.quadratic_cache[&id].clone())
+}
+
+/// Children probed before a node itself.
+fn probe_children(arena: &ExprArena, id: ExprId) -> &[ExprId] {
+    match arena.get(id) {
+        ExprNode::Unary(UnaryOp::Neg, child) => std::slice::from_ref(child),
+        ExprNode::Add(children) | ExprNode::Mul(children) => children.as_slice(),
+        ExprNode::Pow(base, exp) if as_const(arena, *exp).is_some() => std::slice::from_ref(base),
+        ExprNode::Div(num, den) if as_const(arena, *den).is_some() => std::slice::from_ref(num),
+        _ => &[],
     }
-    // Visit one child at a time so a failed polynomial child stops its parent.
-    let mut affine = FxHashMap::default();
-    let mut pending = vec![Task::Visit(id)];
-    while let Some(task) = pending.pop() {
-        let (current, children) = match task {
-            Task::Next { parent, child, rest } => {
+}
+
+/// Fill the quadratic cache for `id`.
+fn probe_quadratic(
+    arena: &ExprArena,
+    id: ExprId,
+    ctx: &mut LoweringCtx,
+    scratch: &mut Scratch,
+) -> Result<(), SolverError> {
+    scratch.probes.push(Probe::Visit(id));
+    while let Some(probe) = scratch.probes.pop() {
+        let (current, position) = match probe {
+            Probe::Next { parent, position } => {
+                let child = probe_children(arena, parent)[position - 1];
                 if ctx.quadratic_cache[&child].is_none() {
                     cache_quadratic_none(ctx, parent);
                     continue;
                 }
-                (parent, rest)
+                (parent, position)
             }
-            Task::Visit(current) => {
+            Probe::Visit(current) => {
                 if ctx.quadratic_cache.contains_key(&current) {
                     continue;
                 }
                 if current != id
-                    && affine_region(arena, current, &mut affine).is_some()
+                    && affine_region(arena, current, &mut scratch.affine, &mut scratch.region)
+                        .is_some()
                     && let Some(terms) = extract_linear(arena, current)
                 {
                     let value = affine_terms(ctx, &terms.coeffs, terms.constant)?;
                     ctx.quadratic_cache.insert(current, Some(LoweredExpr::Linear(value)));
                     continue;
                 }
-                let children = match arena.get(current) {
-                    ExprNode::Unary(UnaryOp::Neg, child) => std::slice::from_ref(child),
-                    ExprNode::Add(children) | ExprNode::Mul(children) => children.as_slice(),
-                    ExprNode::Pow(base, exp) if as_const(arena, *exp).is_some() => {
-                        std::slice::from_ref(base)
-                    }
-                    ExprNode::Div(num, den) if as_const(arena, *den).is_some() => {
-                        if as_const(arena, *den) == Some(0.0) {
-                            return Err(SolverError::Backend(
-                                "division by zero: constant denominator is 0".into(),
-                            ));
-                        }
-                        std::slice::from_ref(num)
-                    }
-                    _ => &[],
-                };
-                (current, children)
+                if let ExprNode::Div(_, den) = arena.get(current)
+                    && as_const(arena, *den) == Some(0.0)
+                {
+                    return Err(SolverError::Backend(
+                        "division by zero: constant denominator is 0".into(),
+                    ));
+                }
+                (current, 0)
             }
         };
-        if let Some((&child, rest)) = children.split_first() {
-            pending.push(Task::Next { parent: current, child, rest });
-            pending.push(Task::Visit(child));
+        if let Some(&child) = probe_children(arena, current).get(position) {
+            scratch.probes.push(Probe::Next { parent: current, position: position + 1 });
+            scratch.probes.push(Probe::Visit(child));
         } else {
             probe_quadratic_node(arena, current, ctx)?;
         }
     }
-    Ok(ctx.quadratic_cache[&id].clone())
+    Ok(())
 }
 
 /// Return `Some(false)` if the region is constant, `Some(true)` if it is affine
@@ -422,11 +478,13 @@ fn affine_region(
     arena: &ExprArena,
     root: ExprId,
     cache: &mut FxHashMap<ExprId, Option<bool>>,
+    pending: &mut Vec<(ExprId, bool)>,
 ) -> Option<bool> {
     if let Some(value) = cache.get(&root) {
         return *value;
     }
-    let mut pending = vec![(root, false)];
+    pending.clear();
+    pending.push((root, false));
     while let Some((id, finish)) = pending.pop() {
         if cache.contains_key(&id) {
             continue;
@@ -611,10 +669,17 @@ fn for_each_child(node: &ExprNode, f: &mut impl FnMut(ExprId)) {
 }
 
 /// Path counts from `root` to each node of its subtree.
-fn reference_counts(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, usize> {
-    let mut seen = FxHashSet::default();
-    let mut order = Vec::new();
-    let mut stack = vec![(root, false)];
+fn reference_counts(
+    arena: &ExprArena,
+    root: ExprId,
+    scratch: &mut Scratch,
+    counts: &mut FxHashMap<ExprId, usize>,
+) {
+    let Scratch { seen, order, stack, .. } = scratch;
+    seen.clear();
+    order.clear();
+    stack.clear();
+    stack.push((root, false));
     while let Some((id, expanded)) = stack.pop() {
         if expanded {
             order.push(id);
@@ -627,16 +692,15 @@ fn reference_counts(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, usize>
         for_each_child(arena.get(id), &mut |child| stack.push((child, false)));
     }
 
-    let mut counts = FxHashMap::default();
+    counts.clear();
     counts.insert(root, 1_usize);
-    for id in order.into_iter().rev() {
+    for &id in order.iter().rev() {
         let count = counts.get(&id).copied().unwrap_or(0);
         for_each_child(arena.get(id), &mut |child| {
             let entry = counts.entry(child).or_insert(0);
             *entry = entry.saturating_add(count);
         });
     }
-    counts
 }
 
 #[derive(Debug)]
@@ -800,6 +864,7 @@ fn materialize_abs(ctx: &mut LoweringCtx, inner: ExprId) -> Result<Col, SolverEr
     Ok(result)
 }
 
+/// Check every node reachable from `roots` in one pass.
 pub(crate) fn validate_supported(
     arena: &ExprArena,
     roots: impl IntoIterator<Item = ExprId>,
@@ -810,45 +875,73 @@ pub(crate) fn validate_supported(
         if std::mem::replace(&mut seen[id.index()], true) {
             continue;
         }
-        match arena.get(id) {
-            ExprNode::Unary(op, child) => {
-                if !crate::supports_operator(oximo_solver::ExpressionOperator::Unary(*op)) {
-                    return Err(SolverError::UnsupportedNonlinearOperator {
-                        backend: "Gurobi",
-                        operator: op.name(),
-                    });
-                }
-                stack.push(*child);
+        check_node(arena, id, &mut stack)?;
+    }
+    Ok(())
+}
+
+/// Operator checks for many bodies, one at a time, sharing what was checked.
+#[derive(Debug, Default)]
+pub(crate) struct OperatorValidator {
+    seen: FxHashSet<ExprId>,
+    stack: Vec<ExprId>,
+}
+
+impl OperatorValidator {
+    pub(crate) fn validate(&mut self, arena: &ExprArena, root: ExprId) -> Result<(), SolverError> {
+        self.stack.clear();
+        self.stack.push(root);
+        while let Some(id) = self.stack.pop() {
+            if !self.seen.insert(id) {
+                continue;
             }
-            ExprNode::Add(children)
-            | ExprNode::Mul(children)
-            | ExprNode::Min(children)
-            | ExprNode::Max(children) => stack.extend(children.iter().copied()),
-            ExprNode::Div(a, b) => {
-                if as_const(arena, *b) == Some(0.0) {
-                    return Err(SolverError::Backend(
-                        "division by zero: constant denominator is 0".into(),
-                    ));
-                }
-                stack.push(*a);
-                stack.push(*b);
-            }
-            ExprNode::Pow(a, b) => {
-                stack.push(*a);
-                stack.push(*b);
-            }
-            ExprNode::Atan2(_, _) => {
+            check_node(arena, id, &mut self.stack)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reject an unsupported operator or constant zero denominator at `id`, then
+/// queue its children.
+fn check_node(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) -> Result<(), SolverError> {
+    match arena.get(id) {
+        ExprNode::Unary(op, child) => {
+            if !crate::supports_operator(oximo_solver::ExpressionOperator::Unary(*op)) {
                 return Err(SolverError::UnsupportedNonlinearOperator {
                     backend: "Gurobi",
-                    operator: "atan2",
+                    operator: op.name(),
                 });
             }
-            ExprNode::Const(_)
-            | ExprNode::Var(_)
-            | ExprNode::Param(_)
-            | ExprNode::Linear { .. }
-            | ExprNode::Quadratic(_) => {}
+            stack.push(*child);
         }
+        ExprNode::Add(children)
+        | ExprNode::Mul(children)
+        | ExprNode::Min(children)
+        | ExprNode::Max(children) => stack.extend(children.iter().copied()),
+        ExprNode::Div(a, b) => {
+            if as_const(arena, *b) == Some(0.0) {
+                return Err(SolverError::Backend(
+                    "division by zero: constant denominator is 0".into(),
+                ));
+            }
+            stack.push(*a);
+            stack.push(*b);
+        }
+        ExprNode::Pow(a, b) => {
+            stack.push(*a);
+            stack.push(*b);
+        }
+        ExprNode::Atan2(_, _) => {
+            return Err(SolverError::UnsupportedNonlinearOperator {
+                backend: "Gurobi",
+                operator: "atan2",
+            });
+        }
+        ExprNode::Const(_)
+        | ExprNode::Var(_)
+        | ExprNode::Param(_)
+        | ExprNode::Linear { .. }
+        | ExprNode::Quadratic(_) => {}
     }
     Ok(())
 }
@@ -898,7 +991,6 @@ fn materialize_shared(
     Ok(result)
 }
 
-#[expect(clippy::too_many_lines)]
 fn append_tree(
     ctx: &mut LoweringCtx,
     arena: &ExprArena,
@@ -906,7 +998,21 @@ fn append_tree(
     parent: Option<usize>,
     tree: &mut TreeBuilder,
 ) -> Result<(), SolverError> {
-    let mut pending = vec![(id, parent)];
+    let mut pending = std::mem::take(&mut ctx.scratch.tree);
+    pending.clear();
+    pending.push((id, parent));
+    let appended = append_pending(ctx, arena, tree, &mut pending);
+    ctx.scratch.tree = pending;
+    appended
+}
+
+#[expect(clippy::too_many_lines)]
+fn append_pending(
+    ctx: &mut LoweringCtx,
+    arena: &ExprArena,
+    tree: &mut TreeBuilder,
+    pending: &mut Vec<(ExprId, Option<usize>)>,
+) -> Result<(), SolverError> {
     while let Some((id, parent)) = pending.pop() {
         if tree.materializing != Some(id)
             && let Some(&result) = ctx.materialized.get(&id)
@@ -958,10 +1064,10 @@ fn append_tree(
                 pending.push((*inner, Some(op)));
             }
             ExprNode::Add(children) => {
-                append_fold(children, Opcode::Plus, 0.0, parent, tree, &mut pending)?;
+                append_fold(children, Opcode::Plus, 0.0, parent, tree, pending)?;
             }
             ExprNode::Mul(children) => {
-                append_fold(children, Opcode::Multiply, 1.0, parent, tree, &mut pending)?;
+                append_fold(children, Opcode::Multiply, 1.0, parent, tree, pending)?;
             }
             ExprNode::Pow(base, exp) => {
                 let op = tree.push(Opcode::Pow, 0.0, parent)?;
@@ -1055,8 +1161,25 @@ fn materialize_dependencies(
     arena: &ExprArena,
     root: ExprId,
 ) -> Result<Col, SolverError> {
-    let mut seen = FxHashSet::default();
-    let mut pending = vec![(root, true, false)];
+    let mut seen = std::mem::take(&mut ctx.scratch.dependency_seen);
+    let mut pending = std::mem::take(&mut ctx.scratch.dependencies);
+    seen.clear();
+    pending.clear();
+    let visited = visit_dependencies(ctx, arena, root, &mut seen, &mut pending);
+    ctx.scratch.dependency_seen = seen;
+    ctx.scratch.dependencies = pending;
+    visited?;
+    materialized_argument(ctx, root)
+}
+
+fn visit_dependencies(
+    ctx: &mut LoweringCtx,
+    arena: &ExprArena,
+    root: ExprId,
+    seen: &mut FxHashSet<ExprId>,
+    pending: &mut Vec<(ExprId, bool, bool)>,
+) -> Result<(), SolverError> {
+    pending.push((root, true, false));
     while let Some((id, required, finish)) = pending.pop() {
         if finish {
             materialize_shared(ctx, arena, id)?;
@@ -1087,7 +1210,7 @@ fn materialize_dependencies(
         // children. Other operators inline unshared children in their tree.
         for_each_child(node, &mut |child| pending.push((child, general, false)));
     }
-    materialized_argument(ctx, root)
+    Ok(())
 }
 
 pub(crate) fn lower(
@@ -1098,7 +1221,7 @@ pub(crate) fn lower(
     if let Some(value) = try_quadratic(arena, id, ctx)? {
         return Ok(value);
     }
-    ctx.reference_counts = reference_counts(arena, id);
+    reference_counts(arena, id, &mut ctx.scratch, &mut ctx.reference_counts);
     Ok(LoweredExpr::Var(materialize_dependencies(ctx, arena, id)?))
 }
 
@@ -1142,7 +1265,7 @@ impl RowSpec<'_> {
     /// single row keeps the constraint name; two-sided rows are suffixed `_{i}`.
     pub(crate) fn each_row<E>(
         &self,
-        mut f: impl FnMut(CString, Sense, f64) -> Result<(), E>,
+        mut f: impl FnMut(RowName<'_>, Sense, f64) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<SolverError>,
@@ -1154,14 +1277,26 @@ impl RowSpec<'_> {
         for (i, (sense, rhs)) in
             sides.into_iter().flatten().filter(|(_, rhs)| rhs.is_finite()).enumerate()
         {
-            let name = if i == 0 && self.single.is_some() {
-                cname(self.name)?
-            } else {
-                cname(&format!("{}_{i}", self.name))?
-            };
-            f(name, sense, rhs)?;
+            let side = (i > 0 || self.single.is_none()).then_some(i);
+            f(RowName { name: self.name, side }, sense, rhs)?;
         }
         Ok(())
+    }
+}
+
+/// The native name of one comparison row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowName<'a> {
+    name: &'a str,
+    side: Option<usize>,
+}
+
+impl Name for RowName<'_> {
+    fn write_to(&self, out: &mut String) {
+        self.name.write_to(out);
+        if let Some(side) = self.side {
+            format_args!("_{side}").write_to(out);
+        }
     }
 }
 
@@ -1237,7 +1372,7 @@ fn push_native(
             Definition::Linear { name, result, value } => {
                 let terms = value.terms.iter().map(|&(col, c)| (column(col), -c));
                 chunk.linear.push(
-                    name.native(name_base)?,
+                    name.native(name_base),
                     terms.chain(std::iter::once((column(result), 1.0))),
                     ConstrSense::Equal,
                     value.constant,
@@ -1246,21 +1381,21 @@ fn push_native(
             Definition::Quadratic { name, result, value } => {
                 let terms = value.lin.terms.iter().map(|&(col, c)| (column(col), -c));
                 chunk.quadratic.push(
-                    name.native(name_base)?,
+                    name.native(name_base),
                     terms.chain(std::iter::once((column(result), 1.0))),
                     value.terms.iter().map(|&(a, b, c)| (column(a), column(b), -c)),
                     ConstrSense::Equal,
                     value.lin.constant,
-                );
+                )?;
             }
             Definition::Abs { name, result, argument } => chunk.general.push(GeneralRow::Abs {
-                name: name.native(name_base)?,
+                name: cname_of(name.native(name_base))?,
                 result: column(result),
                 argument: column(argument),
             }),
             Definition::Extremum { name, result, arguments, is_min } => {
                 chunk.general.push(GeneralRow::Extremum {
-                    name: name.native(name_base)?,
+                    name: cname_of(name.native(name_base))?,
                     result: column(result),
                     arguments: arguments.into_iter().map(column).collect(),
                     is_min,
@@ -1271,7 +1406,7 @@ fn push_native(
                     tree.data[position] = f64::from(column(col));
                 }
                 chunk.general.push(GeneralRow::Nl {
-                    name: name.native(name_base)?,
+                    name: cname_of(name.native(name_base))?,
                     result: column(result),
                     opcode: tree.opcode,
                     data: tree.data,
@@ -1297,7 +1432,7 @@ fn push_native(
                     quadratic(q, 1.0),
                     sense,
                     rhs - q.lin.constant,
-                ),
+                )?,
             }
             Ok::<(), SolverError>(())
         })?;
@@ -1361,20 +1496,20 @@ pub(crate) fn flush(
     }
 
     let columns = chunked(items, split, |start, chunk| {
-        let mut names = Vec::new();
+        let mut names = Names::default();
         let mut bounds = Vec::new();
         for (offset, (lowered, _)) in chunk.iter().enumerate() {
             for aux in &lowered.recipe.aux {
-                names.push(aux.name.native(name_bases[start + offset])?);
+                names.push(aux.name.native(name_bases[start + offset]))?;
                 bounds.push((aux.lb, aux.ub));
             }
         }
         Ok((names, bounds))
     })?;
-    let mut names = Vec::with_capacity(aux_total);
+    let mut names = Names::default();
     let (mut lb, mut ub) = (Vec::with_capacity(aux_total), Vec::with_capacity(aux_total));
     for (chunk_names, bounds) in columns {
-        names.extend(chunk_names);
+        names.append(chunk_names)?;
         for (l, u) in bounds {
             lb.push(l);
             ub.push(u);

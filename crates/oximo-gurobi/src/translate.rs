@@ -1,7 +1,6 @@
 use oximo_solver::SolutionValues;
-use oximo_solver::prepare::{AffineTerms, LoweringContext, PreparedExpressions};
+use oximo_solver::prepare::{AffineTerms, Extracted, LoweringContext, PreparedExpressions};
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result};
-use std::ffi::CString;
 use std::time::Instant;
 
 use gurobi_rs::expr::LinExpr;
@@ -11,7 +10,7 @@ use oximo_core::{
     ModelId, ModelKind, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
     SocForm, SosConstraint, SosConstraintId, SosType, VarId, var_name,
 };
-use oximo_expr::{ExprId, LinearTerms, QuadraticTerms, describe_nonlinear_term};
+use oximo_expr::{ExprArena, ExprId, LinearTerms, QuadraticTerms, describe_nonlinear_term};
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
     VarBoundKind,
@@ -20,13 +19,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::GurobiOptions;
 use crate::nonlinear::{
-    Col, Flushed, GeneratedConstraint, Lowered, LoweredExpr, LoweringCtx, RowSpec,
-    first_native_index, flush, lower_root, merged_linear, merged_quadratic, validate_supported,
+    Col, Flushed, GeneratedConstraint, Lowered, LoweredExpr, LoweringCtx, OperatorValidator,
+    RowSpec, first_native_index, flush, lower_root, merged_linear, merged_quadratic,
+    validate_supported,
 };
 use crate::options::apply as apply_options;
 use crate::upload::{
-    Batch, LinearRows, QuadRows, RangeRows, Split, Weight, add_columns, build_batch, chunked,
-    cname, concat, model_column, name_refs, native_sense,
+    Batch, LinearRows, Names, QuadRows, RangeRows, Split, Weight, add_columns, build_batch,
+    chunked, concat, model_column, native_sense,
 };
 
 pub(crate) fn map_gurobi_err(e: gurobi_rs::Error) -> SolverError {
@@ -47,10 +47,10 @@ pub(crate) fn map_gurobi_err(e: gurobi_rs::Error) -> SolverError {
 /// Panics if model variable or constraint indices overflow `u32`.
 pub fn solve(model: &Model, opts: &GurobiOptions) -> Result<SolverResult, SolverError> {
     let prepared = prepare_model(model)?;
-    let validated = validate_prepared(model, &prepared)?;
+    let planned = plan_prepared(model, &prepared, opts, false)?;
     let kind = prepared.kind();
     let env = default_env()?;
-    let mut built = build_validated(model, opts, &env, validated, false)?;
+    let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
     run_and_collect(&mut built, kind, model)
 }
@@ -182,6 +182,7 @@ impl Built {
                     return Ok(false);
                 }
             }
+            validate_targets(prepared, targets)?;
             let mut coefficients = Vec::new();
             let mut right_hand_sides = Vec::new();
             let mut lower_bounds = Vec::new();
@@ -192,6 +193,10 @@ impl Built {
                         if self.refresh_polynomial_objective(prepared)? {
                             continue;
                         }
+                        let plan = prepared
+                            .objective()
+                            .map(|o| plan_objective(prepared, o.expr, o.sense, self.vars.len()))
+                            .transpose()?;
                         self.model
                             .set_objective(LinExpr::new(), ModelSense::Minimize)
                             .map_err(map_gurobi_err)?;
@@ -203,11 +208,9 @@ impl Built {
                             self.model.remove(variable).map_err(map_gurobi_err)?;
                         }
                         self.model.update().map_err(map_gurobi_err)?;
-                        if let Some(o) = prepared.objective() {
-                            let (constant, generated, variables) = set_objective(
-                                prepared,
-                                o.expr,
-                                o.sense,
+                        if let Some(plan) = plan {
+                            let (constant, generated, variables) = apply_objective(
+                                plan,
                                 &mut self.model,
                                 &self.vars,
                                 &mut self.aux_counter,
@@ -252,15 +255,16 @@ impl Built {
                             right_hand_sides.push((*row, rhs - terms.constant));
                             handle.coefficients = Some(terms.coeffs.to_vec());
                         } else {
-                            let old = std::mem::replace(
-                                handle,
-                                ConstraintHandle {
-                                    rows: vec![],
-                                    generated: vec![],
-                                    variables: vec![],
-                                    coefficients: None,
-                                },
-                            );
+                            // Plan first: a rejected body leaves the old rows in place.
+                            let plan = plan_rows(
+                                prepared,
+                                std::slice::from_ref(source),
+                                self.vars.len(),
+                                true,
+                                false,
+                                Split::SERIAL,
+                            )?;
+                            let old = std::mem::replace(handle, ConstraintHandle::empty());
                             for row in old.rows {
                                 match row {
                                     GurobiRow::Lin(row) => self.model.remove(row),
@@ -273,13 +277,11 @@ impl Built {
                                 self.model.remove(v).map_err(map_gurobi_err)?;
                             }
                             self.model.update().map_err(map_gurobi_err)?;
-                            let mut replacement = add_constraints(
-                                prepared,
-                                std::slice::from_ref(source),
+                            let mut replacement = upload_rows(
+                                plan,
+                                1,
                                 &mut self.model,
-                                &self.vars,
                                 &mut self.aux_counter,
-                                true,
                                 Some(false),
                             )?;
                             self.constrs[id.index()] = replacement.pop().expect("one source group");
@@ -294,6 +296,15 @@ impl Built {
                             return Ok(false);
                         };
                         {
+                            let plans = plan_socs(
+                                prepared,
+                                prepared.variables(),
+                                std::slice::from_ref(source),
+                                Some(false),
+                            )?;
+                            if plans.is_empty() {
+                                return Ok(false);
+                            }
                             let old = self.soc_rows.remove(position);
                             self.model.remove(old.quadratic).map_err(map_gurobi_err)?;
                             for (aux, link) in old.links {
@@ -301,18 +312,9 @@ impl Built {
                                 self.model.remove(aux).map_err(map_gurobi_err)?;
                             }
                             self.model.update().map_err(map_gurobi_err)?;
-                            let source = &prepared.constraints().second_order_cones()[id.index()];
-                            let mut handles = add_soc_rows(
-                                prepared,
-                                prepared.variables(),
-                                std::slice::from_ref(source),
-                                &mut self.model,
-                                &self.vars,
-                                Some(false),
-                            )?;
-                            let Some(mut handle) = handles.pop() else {
-                                return Ok(false);
-                            };
+                            let mut handles =
+                                upload_socs(plans, &mut self.model, &self.vars, Some(false))?;
+                            let mut handle = handles.pop().expect("one planned cone");
                             handle.id = *id;
                             self.soc_rows.insert(position, handle);
                             self.soc_direct_heads = direct_soc_heads(&self.soc_rows);
@@ -329,21 +331,18 @@ impl Built {
                             return Ok(false);
                         };
                         {
+                            let plans = plan_indicators(prepared, std::slice::from_ref(source))?;
+                            if plans.is_empty() {
+                                return Ok(false);
+                            }
                             let (_, old) = self.indicators.remove(position);
                             for row in old {
                                 self.model.remove(row).map_err(map_gurobi_err)?;
                             }
                             self.model.update().map_err(map_gurobi_err)?;
-                            let source = &prepared.constraints().indicators()[id.index()];
-                            let mut handles = add_indicator_constraints(
-                                prepared,
-                                std::slice::from_ref(source),
-                                &mut self.model,
-                                &self.vars,
-                            )?;
-                            let Some((_, handles)) = handles.pop() else {
-                                return Ok(false);
-                            };
+                            let mut handles =
+                                upload_indicators(plans, &mut self.model, &self.vars)?;
+                            let (_, handles) = handles.pop().expect("one planned indicator");
                             self.indicators.insert(position, (*id, handles));
                         }
                     }
@@ -385,8 +384,8 @@ fn remove_generated(
 #[cfg(any(test, feature = "benchmark-support"))]
 pub(crate) fn build(model: &Model, opts: &GurobiOptions, env: &Env) -> Result<Built, SolverError> {
     let prepared = prepare_model(model)?;
-    let validated = validate_prepared(model, &prepared)?;
-    build_validated(model, opts, env, validated, false)
+    let planned = plan_prepared(model, &prepared, opts, false)?;
+    build_planned(model, opts, env, planned)
 }
 
 #[cfg(test)]
@@ -396,13 +395,25 @@ pub(crate) fn build_prepared(
     env: &Env,
     prepared: &LoweringContext<'_>,
 ) -> Result<Built, SolverError> {
-    let validated = validate_prepared(model, prepared)?;
-    build_validated(model, opts, env, validated, true)
+    let planned = plan_prepared(model, prepared, opts, true)?;
+    build_planned(model, opts, env, planned)
 }
 
-/// Proof that capability and operator checks completed before native mutation.
-#[derive(Debug)]
-pub(crate) struct ValidatedPreparation<'p, 'm>(&'p LoweringContext<'m>);
+/// A model translated for Gurobi but not yet uploaded.
+pub(crate) struct PlannedPreparation<'p, 'm> {
+    prepared: &'p LoweringContext<'m>,
+    objective: Option<ObjectivePlan<'p>>,
+    rows: RowPlan<'p>,
+    socs: Vec<SocPlan<'p>>,
+    indicators: Vec<IndicatorPlan<'p>>,
+}
+
+impl<'m> std::ops::Deref for PlannedPreparation<'_, 'm> {
+    type Target = LoweringContext<'m>;
+    fn deref(&self) -> &Self::Target {
+        self.prepared
+    }
+}
 
 pub(crate) fn validate_declarations(model: &Model) -> Result<(), SolverError> {
     // Keep complete compatibility diagnostics when no context can be captured.
@@ -418,34 +429,81 @@ fn prepare_model(model: &Model) -> Result<LoweringContext<'_>, SolverError> {
     LoweringContext::new(model)
 }
 
-impl<'m> std::ops::Deref for ValidatedPreparation<'_, 'm> {
-    type Target = LoweringContext<'m>;
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-pub(crate) fn validate_prepared<'p, 'm>(
-    model: &Model,
-    prepared: &'p LoweringContext<'m>,
-) -> Result<ValidatedPreparation<'p, 'm>, SolverError> {
-    crate::PROFILE.check_prepared(model, prepared)?.into_result()?;
-    validate_model_operators(prepared)?;
+fn check_psd(model: &Model) -> Result<(), SolverError> {
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
-
-    Ok(ValidatedPreparation(prepared))
+    Ok(())
 }
 
-pub(crate) fn build_validated(
+/// Check declared capabilities and reject PSD constraints.
+pub(crate) fn check_capabilities(
+    model: &Model,
+    prepared: &LoweringContext<'_>,
+) -> Result<(), SolverError> {
+    crate::PROFILE.check_prepared(model, prepared)?.into_result()?;
+    check_psd(model)
+}
+
+/// Check capabilities and every body's operators.
+#[cfg(test)]
+pub(crate) fn validate_prepared(
+    model: &Model,
+    prepared: &LoweringContext<'_>,
+) -> Result<(), SolverError> {
+    check_capabilities(model, prepared)?;
+    validate_model_operators(prepared)
+}
+
+/// Check capabilities, then validate and build every native buffer.
+pub(crate) fn plan_prepared<'p, 'm>(
+    model: &Model,
+    prepared: &'p LoweringContext<'m>,
+    opts: &GurobiOptions,
+    retain_coefficients: bool,
+) -> Result<PlannedPreparation<'p, 'm>, SolverError> {
+    check_capabilities(model, prepared)?;
+    plan_checked(prepared, opts, retain_coefficients)
+}
+
+/// Validate and build every native buffer, after [`check_capabilities`].
+pub(crate) fn plan_checked<'p, 'm>(
+    prepared: &'p LoweringContext<'m>,
+    opts: &GurobiOptions,
+    retain_coefficients: bool,
+) -> Result<PlannedPreparation<'p, 'm>, SolverError> {
+    let parallel = opts.parallel_build;
+    let n_vars = prepared.variables().len();
+    let constraints = prepared.constraints();
+    let objective = prepared
+        .objective()
+        .map(|o| plan_objective(prepared, o.expr, o.sense, n_vars))
+        .transpose()?;
+    let algebraic = constraints.algebraic();
+    let linear_only = matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP);
+    let weight = if linear_only { Weight::Light } else { Weight::Heavy };
+    let rows = plan_rows(
+        prepared,
+        algebraic,
+        n_vars,
+        retain_coefficients,
+        linear_only,
+        Split::new(weight, algebraic.len(), parallel),
+    )?;
+    let indicators = plan_indicators(prepared, constraints.indicators())?;
+    let socs =
+        plan_socs(prepared, prepared.variables(), constraints.second_order_cones(), parallel)?;
+
+    Ok(PlannedPreparation { prepared, objective, rows, socs, indicators })
+}
+
+pub(crate) fn build_planned(
     model: &Model,
     opts: &GurobiOptions,
     env: &Env,
-    validated: ValidatedPreparation<'_, '_>,
-    retain_coefficients: bool,
+    planned: PlannedPreparation<'_, '_>,
 ) -> Result<Built, SolverError> {
-    let prepared = validated.0;
+    let PlannedPreparation { prepared, objective, rows, socs, indicators } = planned;
     let parallel = opts.parallel_build;
     let kind = prepared.kind();
     let nonlinear_kind = matches!(
@@ -459,12 +517,7 @@ pub(crate) fn build_validated(
     );
 
     let vars = prepared.variables();
-    let model_constraints = prepared.constraints();
-    let constraints = model_constraints.algebraic();
-    let socs = prepared.constraints().second_order_cones();
     let sos = prepared.constraints().special_ordered_sets();
-    let indicators = prepared.constraints().indicators();
-    let objective = prepared.objective();
     let has_semi = vars.iter().any(|v| v.domain.semi_threshold().is_some());
 
     let mut gurobi_model = gurobi_rs::Model::with_env("oximo", env).map_err(map_gurobi_err)?;
@@ -474,29 +527,15 @@ pub(crate) fn build_validated(
     // Aux-variable counter shared by the constraint and objective lowering so the
     // synthetic variable names stay unique across both.
     let mut aux_counter = 0_u32;
-    let gurobi_constrs = add_constraints(
-        prepared,
-        constraints,
-        &mut gurobi_model,
-        &gurobi_vars,
-        &mut aux_counter,
-        retain_coefficients,
-        parallel,
-    )?;
-    let soc_rows = add_soc_rows(prepared, vars, socs, &mut gurobi_model, &gurobi_vars, parallel)?;
+    let row_count = prepared.constraints().algebraic().len();
+    let gurobi_constrs =
+        upload_rows(rows, row_count, &mut gurobi_model, &mut aux_counter, parallel)?;
+    let soc_rows = upload_socs(socs, &mut gurobi_model, &gurobi_vars, parallel)?;
     let special_ordered_sets = add_sos_constraints(sos, &mut gurobi_model, &gurobi_vars)?;
-    let indicator_handles =
-        add_indicator_constraints(prepared, indicators, &mut gurobi_model, &gurobi_vars)?;
+    let indicator_handles = upload_indicators(indicators, &mut gurobi_model, &gurobi_vars)?;
 
-    let (obj_constant, objective_generated, objective_variables) = match objective.as_ref() {
-        Some(o) => set_objective(
-            prepared,
-            o.expr,
-            o.sense,
-            &mut gurobi_model,
-            &gurobi_vars,
-            &mut aux_counter,
-        )?,
+    let (obj_constant, objective_generated, objective_variables) = match objective {
+        Some(plan) => apply_objective(plan, &mut gurobi_model, &gurobi_vars, &mut aux_counter)?,
         None => (0.0, Vec::new(), Vec::new()),
     };
 
@@ -530,32 +569,48 @@ pub(crate) fn build_validated(
     })
 }
 
-fn validate_model_operators(prepared: &LoweringContext<'_>) -> Result<(), SolverError> {
+/// Check the operators of every active body.
+pub(crate) fn validate_model_operators(prepared: &LoweringContext<'_>) -> Result<(), SolverError> {
+    let constraints = prepared.constraints();
+    let roots = prepared
+        .objective()
+        .map(|objective| objective.expr)
+        .into_iter()
+        .chain(constraints.algebraic().iter().filter(|c| c.active).map(|c| c.lhs))
+        .chain(constraints.indicators().iter().filter(|c| c.active).map(|c| c.lhs));
+    validate_roots(prepared, roots)
+}
+
+/// Check the operators of the bodies a refresh rebuilds or rewrites in place.
+fn validate_targets(
+    prepared: &LoweringContext<'_>,
+    targets: &[oximo_core::ParameterTarget],
+) -> Result<(), SolverError> {
+    use oximo_core::ParameterTarget;
+    let constraints = prepared.constraints();
+    let roots = targets.iter().filter_map(|target| match target {
+        ParameterTarget::Objective => prepared.objective().map(|objective| objective.expr),
+        ParameterTarget::Algebraic(id) => {
+            let row = &constraints.algebraic()[id.index()];
+            row.active.then_some(row.lhs)
+        }
+        ParameterTarget::Indicator(id) => {
+            let row = &constraints.indicators()[id.index()];
+            row.active.then_some(row.lhs)
+        }
+        _ => None,
+    });
+    validate_roots(prepared, roots)
+}
+
+fn validate_roots(
+    prepared: &LoweringContext<'_>,
+    roots: impl IntoIterator<Item = ExprId>,
+) -> Result<(), SolverError> {
     // Vocabulary was already checked by compatibility when available.
     // Division needs the native validator's value-dependent zero-denominator check.
-    let mut roots = Vec::new();
-    if let Some(objective) = prepared.objective()
-        && !prepared.has_only_polynomial_operators(objective.expr)
-    {
-        roots.push(objective.expr);
-    }
-    roots.extend(
-        prepared
-            .constraints()
-            .algebraic()
-            .iter()
-            .filter(|constraint| constraint.active)
-            .map(|constraint| constraint.lhs)
-            .chain(
-                prepared
-                    .constraints()
-                    .indicators()
-                    .iter()
-                    .filter(|constraint| constraint.active)
-                    .map(|constraint| constraint.lhs),
-            )
-            .filter(|&root| !prepared.has_only_polynomial_operators(root)),
-    );
+    let roots: Vec<_> =
+        roots.into_iter().filter(|&root| !prepared.has_only_polynomial_operators(root)).collect();
     if roots.is_empty() { Ok(()) } else { validate_supported(prepared.arena(), roots) }
 }
 
@@ -672,10 +727,10 @@ where
     F: gurobi_rs::callback::Callback,
 {
     let prepared = prepare_model(model)?;
-    let validated = validate_prepared(model, &prepared)?;
+    let planned = plan_prepared(model, &prepared, opts, false)?;
     let kind = prepared.kind();
     let env = default_env()?;
-    let mut built = build_validated(model, opts, &env, validated, false)?;
+    let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
     run_and_collect_with_callback(&mut built, kind, model, callback, mask)
 }
@@ -696,9 +751,9 @@ where
 /// Panics if a constraint, SOC, or variable index overflows `u32`.
 pub fn compute_iis(model: &Model, opts: &GurobiOptions) -> Result<Iis, SolverError> {
     let prepared = prepare_model(model)?;
-    let validated = validate_prepared(model, &prepared)?;
+    let planned = plan_prepared(model, &prepared, opts, false)?;
     let env = default_env()?;
-    let mut built = build_validated(model, opts, &env, validated, false)?;
+    let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
     // Force a definite Infeasible/Unbounded verdict so we don't ask for an IIS on an
     // unbounded model.
@@ -856,7 +911,8 @@ fn add_variables(
     let n = vars.len();
     let (mut lb, mut ub, mut vtype) =
         (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut names = Vec::with_capacity(n);
+    let mut names = Names::default();
+    names.reserve(n, vars.iter().map(|v| v.name.len() + 1).sum());
     for v in vars {
         vtype.push(match v.domain {
             Domain::Real => VarType::Continuous,
@@ -869,11 +925,10 @@ fn add_variables(
         // is Gurobi's lower bound: the value is 0 or in `[lb, ub]`.
         lb.push(v.domain.semi_threshold().unwrap_or(v.lb));
         ub.push(v.ub);
-        names.push(cname(v.name.as_str())?);
+        names.push(v.name.as_str())?;
     }
-    let added = gurobi_model
-        .add_vars_raw(&[], &lb, &ub, &vtype, &name_refs(&names))
-        .map_err(map_gurobi_err)?;
+    let added =
+        gurobi_model.add_vars_raw(&[], &lb, &ub, &vtype, &names.refs()).map_err(map_gurobi_err)?;
 
     // Row uploads address columns by native index, which a lazy-update
     // environment (`UpdateMode=0`) assigns only on update.
@@ -902,20 +957,44 @@ fn add_sos_constraints(
         .collect()
 }
 
-fn add_indicator_constraints(
-    prepared: &LoweringContext<'_>,
-    constraints: &[IndicatorConstraint],
-    gurobi_model: &mut gurobi_rs::Model,
-    gurobi_vars: &[gurobi_rs::Var],
-) -> Result<Vec<(IndicatorConstraintId, Vec<gurobi_rs::GenConstr>)>, SolverError> {
-    let mut result = Vec::new();
+/// An active indicator constraint with its affine body.
+pub(crate) struct IndicatorPlan<'a> {
+    index: usize,
+    constraint: &'a IndicatorConstraint,
+    terms: AffineTerms<'a>,
+}
+
+/// Extract every active indicator body, rejecting non-affine ones.
+fn plan_indicators<'a>(
+    prepared: &'a LoweringContext<'_>,
+    constraints: &'a [IndicatorConstraint],
+) -> Result<Vec<IndicatorPlan<'a>>, SolverError> {
+    let mut plans = Vec::new();
+    let mut validator = OperatorValidator::default();
     for (index, constraint) in constraints.iter().enumerate() {
         if !constraint.active {
             continue;
         }
-        let terms = prepared.require_linear(constraint.lhs, || {
-            format!("indicator constraint {:?}", constraint.name)
-        })?;
+        let Some(terms) = prepared.linear(constraint.lhs) else {
+            validator.validate(prepared.arena(), constraint.lhs)?;
+            return Err(prepared.nonlinear_error(
+                constraint.lhs,
+                format!("indicator constraint {:?}", constraint.name),
+            ));
+        };
+        validate_extracted(prepared, constraint.lhs, &mut validator)?;
+        plans.push(IndicatorPlan { index, constraint, terms });
+    }
+    Ok(plans)
+}
+
+fn upload_indicators(
+    plans: Vec<IndicatorPlan<'_>>,
+    gurobi_model: &mut gurobi_rs::Model,
+    gurobi_vars: &[gurobi_rs::Var],
+) -> Result<Vec<(IndicatorConstraintId, Vec<gurobi_rs::GenConstr>)>, SolverError> {
+    let mut result = Vec::with_capacity(plans.len());
+    for IndicatorPlan { index, constraint, terms } in plans {
         let make_expr = || {
             let mut expr = LinExpr::new();
             for &(variable, coefficient) in terms.coeffs.iter() {
@@ -1010,6 +1089,13 @@ pub(crate) struct ConstraintHandle {
     pub coefficients: Option<Vec<(VarId, f64)>>,
 }
 
+impl ConstraintHandle {
+    /// Constraint is currently inactive, free, or in the process of being replaced, so it has no native rows.
+    fn empty() -> Self {
+        Self { rows: Vec::new(), generated: Vec::new(), variables: Vec::new(), coefficients: None }
+    }
+}
+
 /// The native rows associated with one explicit second-order cone.
 ///
 /// The quadratic row and every generated `aux = member` link belong
@@ -1033,228 +1119,242 @@ fn direct_soc_heads(rows: &[SocHandle]) -> FxHashSet<VarId> {
     rows.iter().flat_map(|handle| handle.direct_heads.iter().copied()).collect()
 }
 
-/// Add every model constraint, returning the per-constraint row handle.
-///
-/// Each row family is built into plain native buffers, in parallel chunks for
-/// large families, and uploaded with a few serial calls.
-#[expect(clippy::too_many_lines)]
-fn add_constraints(
+/// Algebraic constraints translated for Gurobi but not yet uploaded.
+#[derive(Default)]
+pub(crate) struct RowPlan<'a> {
+    singles: LinearRows,
+    single_rows: Vec<usize>,
+    ranges: RangeRows,
+    range_rows: Vec<usize>,
+    quadratic: QuadRows,
+    quadratic_rows: Vec<(usize, usize)>,
+    general: Vec<(usize, Lowered, RowSpec<'a>)>,
+    coefficients: Vec<(usize, Vec<(VarId, f64)>)>,
+}
+
+impl Batch for RowPlan<'_> {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        self.singles.append(other.singles)?;
+        self.single_rows.extend(other.single_rows);
+        self.ranges.append(other.ranges)?;
+        self.range_rows.extend(other.range_rows);
+        self.quadratic.append(other.quadratic)?;
+        self.quadratic_rows.extend(other.quadratic_rows);
+        self.general.extend(other.general);
+        self.coefficients.extend(other.coefficients);
+        Ok(())
+    }
+}
+
+/// Validate a body that extraction accepted.
+fn validate_extracted(
     prepared: &PreparedExpressions,
-    constraints: &[AlgebraicConstraint],
-    gurobi_model: &mut gurobi_rs::Model,
-    gurobi_vars: &[gurobi_rs::Var],
-    aux_counter: &mut u32,
+    root: ExprId,
+    validator: &mut OperatorValidator,
+) -> Result<(), SolverError> {
+    if prepared.has_only_polynomial_operators(root) {
+        Ok(())
+    } else {
+        validator.validate(prepared.arena(), root)
+    }
+}
+
+/// Plan every constraint in one walk, in chunks as `split` decides.
+///
+/// Errors are reported for the first failing row in model order.
+fn plan_rows<'a>(
+    prepared: &'a PreparedExpressions,
+    constraints: &'a [AlgebraicConstraint],
+    n_vars: usize,
     retain_coefficients: bool,
-    parallel: Option<bool>,
-) -> Result<Vec<ConstraintHandle>, SolverError> {
-    struct PendingSingle<'a> {
-        index: usize,
-        name: &'a str,
-        terms: AffineTerms<'a>,
-        sense: Sense,
-        rhs: f64,
-    }
-    struct PendingRange<'a> {
-        index: usize,
-        name: &'a str,
-        terms: AffineTerms<'a>,
-        lower: f64,
-        upper: f64,
-    }
-
-    /// Off-thread results for a run of consecutive non-affine rows.
-    #[derive(Default)]
-    struct NonlinearChunk<'a> {
-        quadratic: QuadRows,
-        quadratic_rows: Vec<(usize, usize)>,
-        general: Vec<(usize, Lowered, RowSpec<'a>)>,
-    }
-    impl Batch for NonlinearChunk<'_> {
-        fn append(&mut self, other: Self) -> Result<(), SolverError> {
-            self.quadratic.append(other.quadratic)?;
-            self.quadratic_rows.extend(other.quadratic_rows);
-            self.general.extend(other.general);
-            Ok(())
-        }
-    }
-
-    let arena = prepared.arena();
-    let empty = || ConstraintHandle {
-        rows: Vec::new(),
-        generated: Vec::new(),
-        variables: Vec::new(),
-        coefficients: None,
-    };
-    let mut slots: Vec<Option<ConstraintHandle>> = (0..constraints.len()).map(|_| None).collect();
-    let mut singles = Vec::new();
-    let mut ranges = Vec::new();
-    let mut nonlinear = Vec::new();
-    let mut coefficients =
-        if retain_coefficients { vec![None; constraints.len()] } else { Vec::new() };
-
-    for (index, c) in constraints.iter().enumerate() {
-        if !c.active {
-            slots[index] = Some(empty());
-            continue;
-        }
-        if let Some((sense, rhs)) = c.as_single() {
-            if let Some(t) = prepared.linear(c.lhs) {
-                if retain_coefficients {
-                    coefficients[index] = Some(t.coeffs.to_vec());
-                }
-                singles.push(PendingSingle { index, name: c.name.as_str(), terms: t, sense, rhs });
-            } else {
-                nonlinear.push(index);
-            }
-        } else if c.is_range() {
-            if let Some(t) = prepared.linear(c.lhs) {
-                if retain_coefficients {
-                    coefficients[index] = Some(t.coeffs.to_vec());
-                }
-                ranges.push(PendingRange {
-                    index,
-                    name: c.name.as_str(),
-                    terms: t,
-                    lower: c.lower,
-                    upper: c.upper,
-                });
-            } else {
-                nonlinear.push(index);
-            }
-        } else if c.lower.is_infinite() && c.upper.is_infinite() {
-            slots[index] = Some(empty());
-        } else {
-            nonlinear.push(index);
-        }
-    }
-
-    model_column(gurobi_vars.len())?;
+    linear_only: bool,
+    split: Split,
+) -> Result<RowPlan<'a>, SolverError> {
+    model_column(n_vars)?;
     fn columns<'t>(terms: &'t AffineTerms<'_>) -> impl Iterator<Item = (i32, f64)> + 't {
         let terms = terms.coeffs.iter();
         terms.map(|&(v, c)| (i32::try_from(v.index()).expect("checked column range"), c))
     }
 
-    let split = Split::new(Weight::Light, singles.len(), parallel);
-    let single_rows = build_batch(&singles, split, |rows: &mut LinearRows, _, p| {
-        rows.push(
-            cname(p.name)?,
-            columns(&p.terms),
-            native_sense(p.sense),
-            p.rhs - p.terms.constant,
-        )
+    let arena = prepared.arena();
+    let chunks = chunked(constraints, split, |start, chunk| {
+        let mut plan = RowPlan::default();
+        if linear_only {
+            reserve_linear_rows(&mut plan, arena, chunk);
+        }
+        let mut ctx = None;
+        let mut validator = OperatorValidator::default();
+        for (offset, c) in constraints[start..start + chunk.len()].iter().enumerate() {
+            let index = start + offset;
+            if !c.active {
+                continue;
+            }
+            let single = c.as_single();
+            if single.is_some() || c.is_range() {
+                if let Some(terms) = prepared.linear(c.lhs) {
+                    validate_extracted(prepared, c.lhs, &mut validator)?;
+                    if retain_coefficients {
+                        plan.coefficients.push((index, terms.coeffs.to_vec()));
+                    }
+                    let name = c.name.as_str();
+                    if let Some((sense, rhs)) = single {
+                        let rhs = rhs - terms.constant;
+                        plan.singles.push(name, columns(&terms), native_sense(sense), rhs)?;
+                        plan.single_rows.push(index);
+                    } else {
+                        let (lower, upper) = (c.lower - terms.constant, c.upper - terms.constant);
+                        plan.ranges.push(name, columns(&terms), lower, upper)?;
+                        plan.range_rows.push(index);
+                    }
+                    continue;
+                }
+            } else if c.lower.is_infinite() && c.upper.is_infinite() {
+                validate_extracted(prepared, c.lhs, &mut validator)?;
+                continue;
+            }
+            let spec = RowSpec { name: c.name.as_str(), single, lower: c.lower, upper: c.upper };
+            if let Some(terms) = prepared.quadratic_once(c.lhs) {
+                validate_extracted(prepared, c.lhs, &mut validator)?;
+                let before = plan.quadratic.len();
+                push_quadratic_rows(&mut plan.quadratic, &terms, spec)?;
+                plan.quadratic_rows.push((index, plan.quadratic.len() - before));
+            } else {
+                let ctx = ctx.get_or_insert_with(|| LoweringCtx::new(n_vars));
+                plan.general.push((index, ctx.lower_root(arena, c.lhs)?, spec));
+            }
+        }
+        Ok(plan)
     })?;
-    let single_handles = single_rows.upload(gurobi_model)?;
-    drop(single_rows);
-    for (pending, handle) in singles.iter().zip(single_handles) {
-        slots[pending.index] =
-            Some(ConstraintHandle { rows: vec![GurobiRow::Lin(handle)], ..empty() });
+
+    concat(chunks)
+}
+
+/// Size a chunk's linear row buffers when every active row is affine.
+fn reserve_linear_rows(plan: &mut RowPlan<'_>, arena: &ExprArena, chunk: &[AlgebraicConstraint]) {
+    let (mut singles, mut ranges) = ((0, 0, 0), (0, 0, 0));
+    for c in chunk.iter().filter(|c| c.active) {
+        let family = if c.as_single().is_some() {
+            &mut singles
+        } else if c.is_range() {
+            &mut ranges
+        } else {
+            continue;
+        };
+        family.0 += 1;
+        family.1 += match arena.get(c.lhs) {
+            oximo_expr::ExprNode::Linear { coeffs, .. } => coeffs.len(),
+            _ => 0,
+        };
+        family.2 += c.name.len() + 1;
+    }
+    plan.singles.reserve(singles.0, singles.1, singles.2);
+    plan.single_rows.reserve(singles.0);
+    plan.ranges.reserve(ranges.0, ranges.1, ranges.2);
+    plan.range_rows.reserve(ranges.0);
+}
+
+/// Upload planned rows family by family, returning one handle per planned row.
+fn upload_rows(
+    plan: RowPlan<'_>,
+    rows: usize,
+    gurobi_model: &mut gurobi_rs::Model,
+    aux_counter: &mut u32,
+    parallel: Option<bool>,
+) -> Result<Vec<ConstraintHandle>, SolverError> {
+    let RowPlan {
+        singles,
+        single_rows,
+        ranges,
+        range_rows,
+        quadratic,
+        quadratic_rows,
+        general,
+        coefficients,
+    } = plan;
+    let mut handles: Vec<ConstraintHandle> = (0..rows).map(|_| ConstraintHandle::empty()).collect();
+
+    let single_handles = singles.upload(gurobi_model)?;
+    drop(singles);
+    for (index, handle) in single_rows.into_iter().zip(single_handles) {
+        handles[index].rows.push(GurobiRow::Lin(handle));
     }
 
-    let split = Split::new(Weight::Light, ranges.len(), parallel);
-    let range_rows = build_batch(&ranges, split, |rows: &mut RangeRows, _, p| {
-        let (lower, upper) = (p.lower - p.terms.constant, p.upper - p.terms.constant);
-        rows.push(cname(p.name)?, columns(&p.terms), lower, upper)
-    })?;
-    let (range_variables, range_handles) = range_rows.upload(gurobi_model)?;
-    drop(range_rows);
+    let (range_variables, range_handles) = ranges.upload(gurobi_model)?;
+    drop(ranges);
     if !range_handles.is_empty() {
         // Gurobi creates range slacks during update. Materialize them before
         // adding auxiliaries whose native indices appear in nonlinear trees.
         gurobi_model.update().map_err(map_gurobi_err)?;
     }
-    for ((pending, handle), variable) in ranges.iter().zip(range_handles).zip(range_variables) {
-        slots[pending.index] = Some(ConstraintHandle {
-            rows: vec![GurobiRow::Lin(handle)],
-            variables: vec![variable],
-            ..empty()
-        });
+    for ((index, handle), variable) in
+        range_rows.into_iter().zip(range_handles).zip(range_variables)
+    {
+        handles[index].rows.push(GurobiRow::Lin(handle));
+        handles[index].variables.push(variable);
     }
 
-    let n_vars = gurobi_vars.len();
-    let split = Split::new(Weight::Heavy, nonlinear.len(), parallel);
-    let chunks = chunked(&nonlinear, split, |_, chunk| {
-        let mut out = NonlinearChunk::default();
-        let mut ctx = LoweringCtx::new(n_vars);
-        for &index in chunk {
-            let c = &constraints[index];
-            let spec = RowSpec {
-                name: c.name.as_str(),
-                single: c.as_single(),
-                lower: c.lower,
-                upper: c.upper,
-            };
-            if let Some(terms) = prepared.quadratic_once(c.lhs) {
-                let before = out.quadratic.len();
-                push_quadratic_rows(&mut out.quadratic, &terms, spec)?;
-                out.quadratic_rows.push((index, out.quadratic.len() - before));
-            } else {
-                out.general.push((index, ctx.lower_root(arena, c.lhs)?, spec));
-            }
-        }
-        Ok(out)
-    })?;
-
-    let NonlinearChunk { quadratic, quadratic_rows, general } = concat(chunks)?;
-    let (general_indices, mut general): (Vec<_>, Vec<_>) =
-        general.into_iter().map(|(index, lowered, spec)| (index, (lowered, Some(spec)))).unzip();
-    let mut handles = quadratic.upload(gurobi_model)?.into_iter();
+    let mut quadratic_handles = quadratic.upload(gurobi_model)?.into_iter();
     drop(quadratic);
     for (index, count) in quadratic_rows {
-        let rows = handles.by_ref().take(count).map(GurobiRow::Quad).collect();
-        slots[index] = Some(ConstraintHandle { rows, ..empty() });
+        handles[index].rows.extend(quadratic_handles.by_ref().take(count).map(GurobiRow::Quad));
     }
+
+    let (general_indices, mut general): (Vec<_>, Vec<_>) =
+        general.into_iter().map(|(index, lowered, spec)| (index, (lowered, Some(spec)))).unzip();
     let split = Split::new(Weight::Heavy, general.len(), parallel);
     let flushed = flush(gurobi_model, &mut general, aux_counter, split)?;
     for (index, Flushed { rows, generated, variables }) in general_indices.into_iter().zip(flushed)
     {
-        slots[index] = Some(ConstraintHandle { rows, generated, variables, coefficients: None });
+        handles[index] = ConstraintHandle { rows, generated, variables, coefficients: None };
     }
 
-    for (slot, coefficients) in slots.iter_mut().zip(coefficients) {
-        if let Some(handle) = slot {
-            handle.coefficients = coefficients;
-        }
+    for (index, coefficients) in coefficients {
+        handles[index].coefficients = Some(coefficients);
     }
 
-    slots
-        .into_iter()
-        .map(|slot| {
-            slot.ok_or_else(|| SolverError::Backend("internal constraint batching error".into()))
-        })
-        .collect()
+    Ok(handles)
 }
 
-/// Lower each explicit SOC constraint to one quadratic row in Gurobi's
-/// recognized cone shape, plus linking rows for generated components.
+/// Translate the active second-order cones for Gurobi without uploading them.
 ///
-/// Standard `||w||_2 <= t` becomes `sum(c_i^2 w_i^2) - c_t^2 t^2 <= 0` and
-/// rotated `||w||_2^2 <= 2 u v` becomes `sum(c_i^2 w_i^2) - 2 c_u c_v u v <= 0`,
-/// where every member is a single variable. A term that is not `c x`, or a
-/// head that is not `c x` with `c > 0` and `lb(x) >= 0`, is replaced by an
-/// auxiliary variable `h = affine` (`h >= 0` for heads).
+/// Returns one [`SocPlan`] per active cone, in model order, with every member
+/// mapped to a single column while inactive cones get none.
+/// [`upload_socs`] later adds each plan as one quadratic row in Gurobi's recognized
+/// cone shape.
 ///
-/// Returns each cone's native handles plus its affine members, in
-/// `SocConstraintId` order, so `collect_solution` can rescale the squared-form
-/// `QCPi` multiplier back to the cone form.
-fn add_soc_rows(
+/// Fails before any member is mapped if the model has more variables than
+/// Gurobi can index.
+fn plan_socs<'a>(
     prepared: &PreparedExpressions,
     vars: &[ResolvedVariable],
-    socs: &[SocConstraint],
-    gurobi_model: &mut gurobi_rs::Model,
-    gurobi_vars: &[gurobi_rs::Var],
+    socs: &'a [SocConstraint],
     parallel: Option<bool>,
-) -> Result<Vec<SocHandle>, SolverError> {
+) -> Result<Vec<SocPlan<'a>>, SolverError> {
     // Checked once so per-member column mapping cannot fail.
-    model_column(gurobi_vars.len())?;
+    model_column(vars.len())?;
     let active: Vec<usize> = (0..socs.len()).filter(|&i| socs[i].active).collect();
     if active.is_empty() {
         return Ok(Vec::new());
     }
     let split = Split::new(Weight::Heavy, active.len(), parallel);
-    let plans: Vec<SocPlan<'_>> = build_batch(&active, split, |plans: &mut Vec<_>, _, &i| {
+    build_batch(&active, split, |plans: &mut Vec<_>, _, &i| {
         plans.push(plan_soc(prepared, vars, i, &socs[i])?);
         Ok(())
-    })?;
+    })
+}
+
+/// Upload planned cones, that is auxiliary columns, link rows, then cone rows.
+fn upload_socs(
+    plans: Vec<SocPlan<'_>>,
+    gurobi_model: &mut gurobi_rs::Model,
+    gurobi_vars: &[gurobi_rs::Var],
+    parallel: Option<bool>,
+) -> Result<Vec<SocHandle>, SolverError> {
+    if plans.is_empty() {
+        return Ok(Vec::new());
+    }
+    debug_assert!(model_column(gurobi_vars.len()).is_ok());
+    let split = Split::new(Weight::Heavy, plans.len(), parallel);
 
     // Auxiliary cols.
     let mut offsets = Vec::with_capacity(plans.len());
@@ -1263,9 +1363,9 @@ fn add_soc_rows(
         offsets.push(aux_total);
         aux_total += plan.aux_lb.len();
     }
-    let names: Vec<CString> = build_batch(&plans, split, |names: &mut Vec<_>, _, plan| {
+    let names: Names = build_batch(&plans, split, |names: &mut Names, _, plan| {
         for k in 0..plan.aux_lb.len() {
-            names.push(cname(&format!("{}_aux{k}", plan.name))?);
+            names.push(format_args!("{}_aux{k}", plan.name))?;
         }
         Ok(())
     })?;
@@ -1403,7 +1503,7 @@ fn push_soc_rows(
             // Model columns precede auxiliaries, so the row stays ordered.
             let terms = member.coeffs.iter().map(|&(v, c)| (model(v), -c));
             links.push(
-                cname(&format!("{}_link{k}", plan.name))?,
+                format_args!("{}_link{k}", plan.name),
                 terms.chain(std::iter::once((column(col), 1.0))),
                 ConstrSense::Equal,
                 member.constant,
@@ -1419,13 +1519,12 @@ fn push_soc_rows(
     };
     let terms = plan.members[heads..].iter().map(|&(w, c)| (column(w), column(w), c * c));
     cones.push(
-        cname(plan.name)?,
+        plan.name,
         std::iter::empty(),
         std::iter::once(head).chain(terms),
         ConstrSense::Less,
         0.0,
-    );
-    Ok(())
+    )
 }
 
 /// Convert canonical polynomial coefficients to a native quadratic expression.
@@ -1478,8 +1577,7 @@ fn push_quadratic_rows(
             terms.quadratic().iter().map(|&(r, c, h)| (column(r), column(c), h)),
             native_sense(sense),
             rhs - terms.constant(),
-        );
-        Ok::<(), SolverError>(())
+        )
     })
 }
 
@@ -1487,44 +1585,80 @@ fn push_quadratic_rows(
 #[path = "../tests/unit/quadratic.rs"]
 mod quadratic;
 
-fn set_objective(
-    prepared: &PreparedExpressions,
+#[cfg(test)]
+#[path = "../tests/unit/planning.rs"]
+mod planning;
+
+/// An objective body classified, and lowered when it is not polynomial.
+pub(crate) struct ObjectivePlan<'a> {
+    sense: ModelSense,
+    body: ObjectiveBody<'a>,
+}
+
+enum ObjectiveBody<'a> {
+    Linear(AffineTerms<'a>),
+    Quadratic(Extracted<QuadraticTerms>),
+    Lowered(Lowered),
+}
+
+fn plan_objective<'a>(
+    prepared: &'a PreparedExpressions,
     obj_expr: ExprId,
     sense: ObjectiveSense,
+    n_vars: usize,
+) -> Result<ObjectivePlan<'a>, SolverError> {
+    let sense = match sense {
+        ObjectiveSense::Minimize => ModelSense::Minimize,
+        ObjectiveSense::Maximize => ModelSense::Maximize,
+    };
+    let mut validator = OperatorValidator::default();
+    let body = if let Some(terms) = prepared.linear(obj_expr) {
+        validate_extracted(prepared, obj_expr, &mut validator)?;
+        ObjectiveBody::Linear(terms)
+    } else if let Some(terms) = prepared.quadratic_once(obj_expr) {
+        validate_extracted(prepared, obj_expr, &mut validator)?;
+        ObjectiveBody::Quadratic(terms)
+    } else {
+        ObjectiveBody::Lowered(lower_root(prepared.arena(), obj_expr, n_vars)?)
+    };
+    Ok(ObjectivePlan { sense, body })
+}
+
+fn apply_objective(
+    plan: ObjectivePlan<'_>,
     gurobi_model: &mut gurobi_rs::Model,
     gurobi_vars: &[gurobi_rs::Var],
     aux_counter: &mut u32,
 ) -> Result<(f64, Vec<GeneratedConstraint>, Vec<gurobi_rs::Var>), SolverError> {
-    let arena = prepared.arena();
-    let gurobi_sense = match sense {
-        ObjectiveSense::Minimize => ModelSense::Minimize,
-        ObjectiveSense::Maximize => ModelSense::Maximize,
-    };
-    if let Some(t) = prepared.linear(obj_expr) {
-        gurobi_model
-            .set_objective_sparse(
-                t.coeffs.iter().map(|&(v, c)| (gurobi_vars[v.index()], c)),
-                std::iter::empty(),
-                t.constant,
-                gurobi_sense,
-            )
-            .map_err(map_gurobi_err)?;
-        return Ok((0.0, Vec::new(), Vec::new()));
-    }
-    if let Some(terms) = prepared.quadratic_once(obj_expr) {
-        gurobi_model
-            .set_objective_sparse(
-                sparse_linear_terms(&terms, gurobi_vars),
-                sparse_quadratic_terms(&terms, gurobi_vars),
-                terms.constant(),
-                gurobi_sense,
-            )
-            .map_err(map_gurobi_err)?;
+    let ObjectivePlan { sense, body } = plan;
+    let lowered = match body {
+        ObjectiveBody::Linear(t) => {
+            gurobi_model
+                .set_objective_sparse(
+                    t.coeffs.iter().map(|&(v, c)| (gurobi_vars[v.index()], c)),
+                    std::iter::empty(),
+                    t.constant,
+                    sense,
+                )
+                .map_err(map_gurobi_err)?;
+            return Ok((0.0, Vec::new(), Vec::new()));
+        }
+        ObjectiveBody::Quadratic(terms) => {
+            gurobi_model
+                .set_objective_sparse(
+                    sparse_linear_terms(&terms, gurobi_vars),
+                    sparse_quadratic_terms(&terms, gurobi_vars),
+                    terms.constant(),
+                    sense,
+                )
+                .map_err(map_gurobi_err)?;
 
-        // The sparse objective API absorbs the expression offset into ObjCon.
-        return Ok((0.0, Vec::new(), Vec::new()));
-    }
-    let mut items = [(lower_root(arena, obj_expr, gurobi_vars.len())?, None)];
+            // The sparse objective API absorbs the expression offset into ObjCon.
+            return Ok((0.0, Vec::new(), Vec::new()));
+        }
+        ObjectiveBody::Lowered(lowered) => lowered,
+    };
+    let mut items = [(lowered, None)];
     let Flushed { generated, variables, .. } =
         flush(gurobi_model, &mut items, aux_counter, Split::SERIAL)?
             .pop()
@@ -1544,7 +1678,7 @@ fn set_objective(
             linear.into_iter().map(|(col, c)| (var(col), c)),
             quadratic.into_iter().map(|(a, b, c)| (var(a), var(b), c)),
             constant,
-            gurobi_sense,
+            sense,
         )
         .map_err(map_gurobi_err)?;
     Ok((0.0, generated, variables))
@@ -2154,9 +2288,9 @@ mod parallel_tests {
 
     fn build_with(model: &Model, env: &Env, parallel: bool) -> Built {
         let prepared = prepare_model(model).unwrap();
-        let validated = validate_prepared(model, &prepared).unwrap();
         let options = GurobiOptions::default().parallel_build(parallel);
-        build_validated(model, &options, env, validated, true).unwrap()
+        let planned = plan_prepared(model, &prepared, &options, true).unwrap();
+        build_planned(model, &options, env, planned).unwrap()
     }
 
     #[test]

@@ -5,11 +5,13 @@
 //! NUL-terminated names, and owned quadratic or general-constraint payloads.
 
 use std::ffi::{CStr, CString};
+use std::fmt::Write as _;
 
 use gurobi_rs::{Constr, ConstrSense, GenConstr, QConstr, Var};
 use oximo_core::Sense;
 use oximo_solver::SolverError;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::translate::map_gurobi_err;
 
@@ -85,10 +87,14 @@ where
         return Ok(vec![f(0, items)?]);
     }
     let len = split.chunk_len(items.len());
-    let results: Vec<Result<R, SolverError>> =
-        items.par_chunks(len).enumerate().map(|(i, chunk)| f(i * len, chunk)).collect();
+    let failed = FirstFailure::default();
+    let results: Vec<_> = items
+        .par_chunks(len)
+        .enumerate()
+        .map(|(i, chunk)| failed.run(i, || f(i * len, chunk)))
+        .collect();
 
-    results.into_iter().collect()
+    collect_in_order(results)
 }
 
 /// [`chunked`] over mutable items, so chunks can move data out of them.
@@ -106,9 +112,50 @@ where
         return Ok(vec![f(0, items)?]);
     }
     let len = split.chunk_len(items.len());
-    let results: Vec<Result<R, SolverError>> =
-        items.par_chunks_mut(len).enumerate().map(|(i, chunk)| f(i * len, chunk)).collect();
-    results.into_iter().collect()
+    let failed = FirstFailure::default();
+    let results: Vec<_> = items
+        .par_chunks_mut(len)
+        .enumerate()
+        .map(|(i, chunk)| failed.run(i, || f(i * len, chunk)))
+        .collect();
+    collect_in_order(results)
+}
+
+/// The lowest failed chunk so far, so later chunks can skip their work.
+struct FirstFailure(AtomicUsize);
+
+impl Default for FirstFailure {
+    fn default() -> Self {
+        Self(AtomicUsize::new(usize::MAX))
+    }
+}
+
+impl FirstFailure {
+    /// Run chunk `i` unless an earlier chunk has already failed.
+    fn run<R>(
+        &self,
+        i: usize,
+        f: impl FnOnce() -> Result<R, SolverError>,
+    ) -> Option<Result<R, SolverError>> {
+        if i > self.0.load(Ordering::Relaxed) {
+            return None;
+        }
+        let result = f();
+        if result.is_err() {
+            self.0.fetch_min(i, Ordering::Relaxed);
+        }
+        Some(result)
+    }
+}
+
+/// Chunk results in order, or the first error in item order.
+fn collect_in_order<R>(
+    results: Vec<Option<Result<R, SolverError>>>,
+) -> Result<Vec<R>, SolverError> {
+    results
+        .into_iter()
+        .map(|result| result.expect("a skipped chunk follows a failed one"))
+        .collect()
 }
 
 /// A buffer built per chunk and concatenated in item order.
@@ -160,13 +207,95 @@ where
     })?)
 }
 
+#[cfg(test)]
 pub(crate) fn cname(name: &str) -> Result<CString, SolverError> {
-    CString::new(name)
-        .map_err(|_| SolverError::Backend(format!("Gurobi: name {name:?} contains a nul byte")))
+    CString::new(name).map_err(|_| nul_error(name))
 }
 
-pub(crate) fn name_refs(names: &[CString]) -> Vec<&CStr> {
-    names.iter().map(CString::as_c_str).collect()
+/// A native name, written straight into a name buffer.
+pub(crate) trait Name {
+    fn write_to(&self, out: &mut String);
+}
+
+impl Name for &str {
+    fn write_to(&self, out: &mut String) {
+        out.push_str(self);
+    }
+}
+
+impl Name for std::fmt::Arguments<'_> {
+    fn write_to(&self, out: &mut String) {
+        out.write_fmt(*self).expect("writing to a String cannot fail");
+    }
+}
+
+/// Rejection of a native name with an interior NUL.
+fn nul_error(name: &str) -> SolverError {
+    SolverError::Backend(format!("Gurobi: name {name:?} contains a nul byte"))
+}
+
+/// `name` as a C string.
+pub(crate) fn cname_of(name: impl Name) -> Result<CString, SolverError> {
+    let mut text = String::new();
+    name.write_to(&mut text);
+    CString::new(text).map_err(|error| nul_error(&String::from_utf8_lossy(&error.into_vec())))
+}
+
+/// NUL-terminated names stored back to back in one buffer.
+#[derive(Debug, Default)]
+pub(crate) struct Names {
+    bytes: String,
+    ends: Vec<usize>,
+}
+
+impl Names {
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Append `name`, rejecting an interior NUL.
+    pub(crate) fn push(&mut self, name: impl Name) -> Result<(), SolverError> {
+        let start = self.bytes.len();
+        name.write_to(&mut self.bytes);
+        if self.bytes[start..].contains('\0') {
+            let name = self.bytes.split_off(start);
+            return Err(nul_error(&name));
+        }
+        self.bytes.push('\0');
+        self.ends.push(self.bytes.len());
+
+        Ok(())
+    }
+
+    /// Name `i`.
+    pub(crate) fn get(&self, i: usize) -> &CStr {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        CStr::from_bytes_with_nul(&self.bytes.as_bytes()[start..self.ends[i]])
+            .expect("names hold no interior nul")
+    }
+
+    /// Every name, in order, for a batch upload.
+    pub(crate) fn refs(&self) -> Vec<&CStr> {
+        (0..self.len()).map(|i| self.get(i)).collect()
+    }
+
+    pub(crate) fn reserve(&mut self, names: usize, bytes: usize) {
+        self.ends.reserve(names);
+        self.bytes.reserve(bytes);
+    }
+}
+
+impl Batch for Names {
+    fn append(&mut self, other: Self) -> Result<(), SolverError> {
+        let base = self.bytes.len();
+        self.bytes.push_str(&other.bytes);
+        self.ends.extend(other.ends.iter().map(|&end| end + base));
+        Ok(())
+    }
 }
 
 pub(crate) fn native_sense(sense: Sense) -> ConstrSense {
@@ -223,24 +352,32 @@ struct Csr {
     beg: Vec<i32>,
     ind: Vec<i32>,
     val: Vec<f64>,
-    names: Vec<CString>,
+    names: Names,
     scratch: Vec<(i32, f64)>,
 }
 
 impl Csr {
     fn push(
         &mut self,
-        name: CString,
+        name: impl Name,
         terms: impl IntoIterator<Item = (i32, f64)>,
     ) -> Result<(), SolverError> {
-        self.beg.push(offset(self.ind.len())?);
+        let start = offset(self.ind.len())?;
+        self.names.push(name)?;
+        self.beg.push(start);
         for &(column, value) in merged(&mut self.scratch, terms) {
             self.ind.push(column);
             self.val.push(value);
         }
-        self.names.push(name);
 
         Ok(())
+    }
+
+    fn reserve(&mut self, rows: usize, nonzeros: usize, name_bytes: usize) {
+        self.beg.reserve(rows);
+        self.ind.reserve(nonzeros);
+        self.val.reserve(nonzeros);
+        self.names.reserve(rows, name_bytes);
     }
 
     fn append(&mut self, other: Self) -> Result<(), SolverError> {
@@ -249,7 +386,7 @@ impl Csr {
         self.beg.extend(other.beg.iter().map(|&start| start + base));
         self.ind.extend(other.ind);
         self.val.extend(other.val);
-        self.names.extend(other.names);
+        self.names.append(other.names)?;
 
         Ok(())
     }
@@ -271,7 +408,7 @@ impl LinearRows {
     /// Append `terms sense rhs`, summing repeated columns.
     pub(crate) fn push(
         &mut self,
-        name: CString,
+        name: impl Name,
         terms: impl IntoIterator<Item = (i32, f64)>,
         sense: ConstrSense,
         rhs: f64,
@@ -282,6 +419,14 @@ impl LinearRows {
         Ok(())
     }
 
+    /// Reserve room for `rows` more rows with `nonzeros` terms and
+    /// `name_bytes` bytes of names.
+    pub(crate) fn reserve(&mut self, rows: usize, nonzeros: usize, name_bytes: usize) {
+        self.csr.reserve(rows, nonzeros, name_bytes);
+        self.sense.reserve(rows);
+        self.rhs.reserve(rows);
+    }
+
     /// Upload every row with one native call.
     pub(crate) fn upload(&self, model: &mut gurobi_rs::Model) -> Result<Vec<Constr>, SolverError> {
         if self.len() == 0 {
@@ -290,7 +435,7 @@ impl LinearRows {
 
         let Csr { beg, ind, val, names, .. } = &self.csr;
         model
-            .add_constrs_csr(beg, ind, val, &self.sense, &self.rhs, &name_refs(names))
+            .add_constrs_csr(beg, ind, val, &self.sense, &self.rhs, &names.refs())
             .map_err(map_gurobi_err)
     }
 }
@@ -314,10 +459,17 @@ pub(crate) struct RangeRows {
 }
 
 impl RangeRows {
+    /// Reserve room like [`LinearRows::reserve`].
+    pub(crate) fn reserve(&mut self, rows: usize, nonzeros: usize, name_bytes: usize) {
+        self.csr.reserve(rows, nonzeros, name_bytes);
+        self.lower.reserve(rows);
+        self.upper.reserve(rows);
+    }
+
     /// Append `lower <= terms <= upper`, summing repeated cols.
     pub(crate) fn push(
         &mut self,
-        name: CString,
+        name: impl Name,
         terms: impl IntoIterator<Item = (i32, f64)>,
         lower: f64,
         upper: f64,
@@ -341,7 +493,7 @@ impl RangeRows {
         }
         let Csr { beg, ind, val, names, .. } = &self.csr;
         model
-            .add_ranges_csr(beg, ind, val, &self.lower, &self.upper, &name_refs(names))
+            .add_ranges_csr(beg, ind, val, &self.lower, &self.upper, &names.refs())
             .map_err(map_gurobi_err)
     }
 }
@@ -367,7 +519,7 @@ pub(crate) struct QuadRows {
     qval: Vec<f64>,
     sense: Vec<ConstrSense>,
     rhs: Vec<f64>,
-    names: Vec<CString>,
+    names: Names,
     lscratch: Vec<(i32, f64)>,
     qscratch: Vec<((i32, i32), f64)>,
 }
@@ -380,12 +532,13 @@ impl QuadRows {
     /// Append `linear + quadratic sense rhs`, summing repeated entries.
     pub(crate) fn push(
         &mut self,
-        name: CString,
+        name: impl Name,
         linear: impl IntoIterator<Item = (i32, f64)>,
         quadratic: impl IntoIterator<Item = (i32, i32, f64)>,
         sense: ConstrSense,
         rhs: f64,
-    ) {
+    ) -> Result<(), SolverError> {
+        self.names.push(name)?;
         self.lbeg.push(self.lind.len());
         for &(column, value) in merged(&mut self.lscratch, linear) {
             self.lind.push(column);
@@ -402,7 +555,7 @@ impl QuadRows {
 
         self.sense.push(sense);
         self.rhs.push(rhs);
-        self.names.push(name);
+        Ok(())
     }
 
     /// Upload every row in order.
@@ -413,7 +566,7 @@ impl QuadRows {
                 let q = self.qbeg[i]..self.qbeg.get(i + 1).copied().unwrap_or(self.qval.len());
                 model
                     .add_qconstr_raw(
-                        &self.names[i],
+                        self.names.get(i),
                         &self.lind[l.clone()],
                         &self.lval[l],
                         &self.qrow[q.clone()],
@@ -440,8 +593,7 @@ impl Batch for QuadRows {
         self.qval.extend(other.qval);
         self.sense.extend(other.sense);
         self.rhs.extend(other.rhs);
-        self.names.extend(other.names);
-        Ok(())
+        self.names.append(other.names)
     }
 }
 
@@ -450,14 +602,14 @@ pub(crate) fn add_columns(
     model: &mut gurobi_rs::Model,
     lb: &[f64],
     ub: &[f64],
-    names: &[CString],
+    names: &Names,
 ) -> Result<Vec<Var>, SolverError> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
 
     let vtype = vec![gurobi_rs::VarType::Continuous; names.len()];
-    model.add_vars_raw(&[], lb, ub, &vtype, &name_refs(names)).map_err(map_gurobi_err)
+    model.add_vars_raw(&[], lb, ub, &vtype, &names.refs()).map_err(map_gurobi_err)
 }
 
 /// One native general constraint with native column indices.
@@ -499,7 +651,7 @@ mod tests {
             build_batch(&items, split, |rows: &mut LinearRows, _, &i| {
                 let i32_i = i32::try_from(i).unwrap();
                 rows.push(
-                    cname(&format!("r{i}")).unwrap(),
+                    format_args!("r{i}"),
                     [(i32_i % 7 + 1, 1.0), (0, 2.0), (i32_i % 7 + 1, 3.0)],
                     ConstrSense::Less,
                     f64::from(i32_i),
@@ -513,7 +665,8 @@ mod tests {
         assert_eq!(serial.csr.ind, parallel.csr.ind);
         assert_eq!(serial.csr.val, parallel.csr.val);
         assert_eq!(serial.rhs, parallel.rhs);
-        assert_eq!(serial.csr.names, parallel.csr.names);
+        assert_eq!(serial.csr.names.refs(), parallel.csr.names.refs());
+        assert_eq!(serial.csr.names.get(999), c"r999");
         assert_eq!(&serial.csr.ind[..2], &[0, 1]);
         assert_eq!(&serial.csr.val[..2], &[2.0, 4.0]);
         assert_eq!(serial.csr.beg[999], 2 * 999);
@@ -522,21 +675,13 @@ mod tests {
     #[test]
     fn quadratic_batches_merge_rows_and_keep_offsets() {
         let mut first = QuadRows::default();
-        first.push(
-            cname("a").unwrap(),
-            [(2, 1.0), (0, 1.0), (2, 1.0)],
-            [(1, 1, 2.0)],
-            ConstrSense::Less,
-            1.0,
-        );
+        first
+            .push("a", [(2, 1.0), (0, 1.0), (2, 1.0)], [(1, 1, 2.0)], ConstrSense::Less, 1.0)
+            .unwrap();
         let mut second = QuadRows::default();
-        second.push(
-            cname("b").unwrap(),
-            [(1, 3.0)],
-            [(0, 1, 1.0), (0, 0, 1.0), (0, 1, 1.0)],
-            ConstrSense::Equal,
-            0.0,
-        );
+        second
+            .push("b", [(1, 3.0)], [(0, 1, 1.0), (0, 0, 1.0), (0, 1, 1.0)], ConstrSense::Equal, 0.0)
+            .unwrap();
         first.append(second).unwrap();
         assert_eq!(first.len(), 2);
         assert_eq!(
@@ -566,6 +711,38 @@ mod tests {
         let mut ordered = vec![(0, 1.0), (5, 0.0)];
         merge_terms(&mut ordered);
         assert_eq!(ordered, [(0, 1.0)]);
+    }
+
+    #[test]
+    fn names_reject_interior_nul_and_keep_earlier_names() {
+        let mut names = Names::default();
+        names.push("first").unwrap();
+        let error = names.push(format_args!("bad{}name", '\0')).unwrap_err();
+        assert_eq!(error.to_string(), cname("bad\0name").unwrap_err().to_string());
+        names.push(format_args!("x{}", 7)).unwrap();
+        assert_eq!(names.refs(), [c"first", c"x7"]);
+
+        let mut more = Names::default();
+        more.push("").unwrap();
+        names.append(more).unwrap();
+        assert_eq!(names.get(2), c"");
+    }
+
+    #[test]
+    fn parallel_chunks_report_the_first_error_in_item_order() {
+        let items: Vec<usize> = (0..4_096).collect();
+        for failing in [[3_000, 100], [17, 4_000], [4_095, 4_094]] {
+            let result = chunked(&items, Split::chunks_of(32), |_, chunk| {
+                match chunk.iter().find(|item| failing.contains(item)) {
+                    Some(item) => Err(SolverError::Backend(item.to_string())),
+                    None => Ok(chunk.len()),
+                }
+            });
+            let first = failing.iter().min().unwrap().to_string();
+            assert!(matches!(result, Err(SolverError::Backend(item)) if item == first));
+        }
+        let lens = chunked(&items, Split::chunks_of(32), |_, chunk| Ok(chunk.len())).unwrap();
+        assert_eq!(lens.iter().sum::<usize>(), items.len());
     }
 
     #[test]

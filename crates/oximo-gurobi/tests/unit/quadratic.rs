@@ -460,16 +460,10 @@ fn quadratic_rows_keep_bounds_names_constants_and_source_slots() {
     let prepared = LoweringContext::new(&model).unwrap();
     let mut native = gurobi_rs::Model::with_env("bound forms", &env).unwrap();
     let vars = add_variables(&mut native, prepared.variables()).unwrap();
-    let handles = add_constraints(
-        &prepared,
-        prepared.constraints().algebraic(),
-        &mut native,
-        &vars,
-        &mut 0,
-        true,
-        None,
-    )
-    .unwrap();
+    let algebraic = prepared.constraints().algebraic();
+    let split = Split::new(Weight::Heavy, algebraic.len(), None);
+    let plan = plan_rows(&prepared, algebraic, vars.len(), true, false, split).unwrap();
+    let handles = upload_rows(plan, algebraic.len(), &mut native, &mut 0, None).unwrap();
     native.update().unwrap();
     assert_eq!(handles.iter().map(|h| h.rows.len()).collect::<Vec<_>>(), [1, 1, 1, 2, 0, 0]);
     assert!(handles.iter().all(|h| h.variables.is_empty() && h.generated.is_empty()));
