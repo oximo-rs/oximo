@@ -1130,6 +1130,7 @@ fn nonlinear_local_rows_survive_exclusive_and_inclusive_ancestors_with_shifted_c
     disjunct_constraint!(model, sibling, x >= 2.0);
     let hull = Hull::default()
         .with_epsilon(0.1)
+        .with_quadratic(HullQuadratic::Perspective)
         .with_inclusive_policy(HullInclusivePolicy::Enumerate { max_patterns: 3 });
 
     let report = model
@@ -1301,7 +1302,9 @@ fn active_selector_substitution_preserves_small_constants_and_ancestor_offsets()
                     disjunct_constraint!(model, owner, x + 1e16 * selector + 1.0 <= 1e16);
                 }
                 disjunction!(model, [active, other]);
-                let mut options = GdpReformulationOptions::new(Hull::default());
+                let mut options = GdpReformulationOptions::new(
+                    Hull::default().with_quadratic(HullQuadratic::Perspective),
+                );
                 if nested {
                     let inner = disjunction!(model, [child, sibling], parent = active);
                     if mixed {
@@ -1492,10 +1495,11 @@ fn shared_nonlinear_source_preparation_keeps_each_bound_and_parameter_snapshot()
     let body = factor * x * x + 1e16 * active.binary() - 1.0;
     disjunct_constraint!(model, active, first, &body <= 1e16);
     disjunct_constraint!(model, active, second, body <= 1e16 + 2.0);
-    model.plan_gdp(Hull::default()).unwrap();
+    let hull = Hull::default().with_quadratic(HullQuadratic::Perspective);
+    model.plan_gdp(hull).unwrap();
     factor.set_param_value(2.0).unwrap();
 
-    let report = model.reformulate_gdp(Hull::default()).unwrap();
+    let report = model.reformulate_gdp(hull).unwrap();
 
     assert_eq!(report.rows.len(), 2);
     let values = lift(&model, &report, &[1.0, 1.0]);
@@ -2646,6 +2650,336 @@ fn quadratic_hull_fallbacks_report_their_reasons() {
         model.reformulate_gdp(Hull::default().with_quadratic(HullQuadratic::Homogeneous)).unwrap();
     let reasons: Vec<_> = report.hull_quadratic_fallbacks.iter().map(|f| f.reason).collect();
     assert_eq!(reasons, [Reason::NotQuadratic]);
+}
+
+#[test]
+fn auto_is_the_default_quadratic_hull() {
+    assert_eq!(Hull::default().quadratic(), HullQuadratic::Auto(HullConeForm::Explicit));
+    assert_eq!(HullQuadratic::default(), HullQuadratic::Auto(HullConeForm::Explicit));
+
+    for (output, socs) in [(GdpConeOutput::Native, 1), (GdpConeOutput::Algebraic, 0)] {
+        let model = Model::new("auto convex row");
+        variable!(model, -2.0 <= x <= 2.0);
+        variable!(model, -2.0 <= w <= 2.0);
+        boolean_variable!(model, a);
+        disjunct_constraint!(model, a, x * x + w * w <= 4.0);
+
+        let report = model
+            .reformulate_gdp(GdpReformulationOptions::new(Hull::default()).with_cone_output(output))
+            .unwrap();
+        assert_eq!(report.hull_quadratic_fallbacks, [], "{output:?}");
+        assert_eq!(report.hull_epigraphs.len(), 1, "{output:?}");
+        assert_eq!(report.generated_soc_constraints.len(), socs, "{output:?}");
+    }
+}
+
+#[test]
+fn auto_quadratic_hull_reports_the_form_of_each_fallback() {
+    use oximo_gdp::{GdpHullFallbackForm, GdpHullQuadraticFallbackReason as Reason};
+
+    let model = Model::new("auto fallbacks");
+    variable!(model, 0.5 <= x <= 3.0);
+    variable!(model, -1.0 <= w <= 4.0);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x.exp() <= 3.0);
+    disjunct_constraint!(model, a, x * x == 1.0);
+    disjunct_constraint!(model, a, x * w <= 2.0);
+    disjunct_constraint!(model, a, 1.0 <= x * x + w * w <= 4.0);
+    disjunct_constraint!(model, a, x * x <= w * w + 1.0);
+
+    let report = model.reformulate_gdp(Hull::default()).unwrap();
+    let fallbacks: Vec<_> = report
+        .hull_quadratic_fallbacks
+        .iter()
+        .map(|f| (f.source.index(), f.side, f.reason, f.used))
+        .collect();
+    assert_eq!(
+        fallbacks,
+        [
+            (0, None, Reason::NotQuadratic, GdpHullFallbackForm::Perspective),
+            (1, None, Reason::Equality, GdpHullFallbackForm::Homogeneous),
+            (2, Some(BoundSide::Upper), Reason::Nonconvex, GdpHullFallbackForm::Homogeneous),
+            (3, Some(BoundSide::Lower), Reason::Nonconvex, GdpHullFallbackForm::Homogeneous),
+            // A failed rotated shape is indefinite.
+            (
+                4,
+                Some(BoundSide::Upper),
+                Reason::NegativeConeConstant,
+                GdpHullFallbackForm::Homogeneous
+            ),
+        ]
+    );
+    assert_eq!(report.hull_epigraphs.len(), 1);
+    // All of these are expected choices under Auto.
+    assert!(
+        report.hull_quadratic_fallbacks.iter().all(|f| !f.is_loss() && f.preserves_convexity())
+    );
+}
+
+#[test]
+fn auto_quadratic_hull_uses_rotated_cones_for_nonconvex_sides() {
+    for output in [GdpConeOutput::Native, GdpConeOutput::Algebraic] {
+        let model = Model::new("auto rotated cones");
+        variable!(model, -2.0 <= x <= 2.0);
+        variable!(model, 0.0 <= y <= 4.0);
+        variable!(model, 0.0 <= z <= 4.0);
+        boolean_variable!(model, a);
+        disjunct_constraint!(model, a, x * x <= y * z);
+        disjunct_constraint!(model, a, y * z >= 2.0);
+
+        let report = model
+            .reformulate_gdp(GdpReformulationOptions::new(Hull::default()).with_cone_output(output))
+            .unwrap();
+        assert_eq!(report.hull_quadratic_fallbacks, [], "{output:?}");
+        assert!(report.hull_epigraphs.is_empty(), "{output:?}");
+        let native = output == GdpConeOutput::Native;
+        assert_eq!(report.generated_soc_constraints.len(), if native { 2 } else { 0 });
+
+        let arena = model.arena();
+        let quadratic = quadratic_rows(&model, &report)
+            .into_iter()
+            .filter_map(|root| oximo_expr::extract_quadratic(&arena, root))
+            .filter(|q| !q.quadratic().is_empty())
+            .count();
+        assert_eq!(quadratic, if native { 0 } else { 2 }, "{output:?}");
+        drop(arena);
+
+        for active in [0.0, 1.0] {
+            for x in [-2.0, -1.0, 0.0, 2.0] {
+                for (y, z) in [(0.0, 4.0), (1.0, 1.0), (1.0, 2.0), (2.0, 2.0), (4.0, 4.0)] {
+                    let feasible = x * x <= y * z && y * z >= 2.0;
+                    assert_eq!(
+                        satisfied(&model, &lift(&model, &report, &[x, y, z, active])),
+                        active == 0.0 || feasible,
+                        "{output:?} x={x} y={y} z={z} active={active}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn quadratic_rows_are_convex(model: &Model) -> bool {
+    let arena = model.arena();
+    model.constraints().algebraic().iter().all(|row| {
+        let Some(q) = oximo_expr::extract_quadratic(&arena, row.lhs) else { return true };
+        if q.quadratic().is_empty() {
+            return true;
+        }
+        (row.upper.is_infinite() || q.is_convex().unwrap())
+            && (row.lower.is_infinite() || q.is_concave().unwrap())
+    })
+}
+
+#[test]
+fn auto_quadratic_hull_keeps_generated_convex_rows_convex() {
+    for quadratic in [HullQuadratic::Auto(HullConeForm::Explicit), conic().quadratic()] {
+        let model = Model::new("Big-M child under an enumerated Hull parent");
+        variable!(model, -5.0 <= x <= 5.0);
+        variable!(model, -5.0 <= w <= 5.0);
+        let parent = disjunct!(model, parent, |d| {
+            constraint!(d, x <= 3.0);
+        });
+        let other = disjunct!(model, other, |d| {
+            constraint!(d, x <= -4.0);
+        });
+        let a = disjunct!(model, a, |d| {
+            constraint!(d, x * x + w * w <= 4.0);
+        });
+        let b = disjunct!(model, b, |d| {
+            constraint!(d, w >= 1.0);
+        });
+        disjunction!(model, [parent, other], AtLeastOne);
+        let inner = disjunction!(model, [a, b], parent = parent);
+
+        let hull = Hull::default()
+            .with_quadratic(quadratic)
+            .with_inclusive_policy(HullInclusivePolicy::Enumerate { max_patterns: 3 });
+        let options = GdpReformulationOptions::new(hull).with_method(inner, BigM::default());
+        let report = model.reformulate_gdp(options).unwrap();
+
+        assert_eq!(report.hull_quadratic_fallbacks, [], "{quadratic:?}");
+        let auto = matches!(quadratic, HullQuadratic::Auto(_));
+        assert_eq!(quadratic_rows_are_convex(&model), auto, "{quadratic:?}");
+
+        let arena = model.arena();
+        let rows = model.constraints();
+        let forms: Vec<_> = rows
+            .algebraic()
+            .iter()
+            .map(|row| oximo_expr::extract_quadratic(&arena, row.lhs))
+            .collect();
+        let quadratic_rows = forms.iter().flatten().filter(|q| !q.quadratic().is_empty()).count();
+        let perspectives = forms.iter().filter(|q| q.is_none()).count();
+        if auto {
+            assert_eq!((quadratic_rows, perspectives > 0), (0, true));
+        } else {
+            assert!(quadratic_rows > 0);
+        }
+        drop((arena, rows));
+
+        let selections = [
+            [1.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0, 1.0],
+        ];
+        for [p, o, ia, ib] in selections {
+            for x in [-5.0_f64, -4.0, -1.0, 0.0, 1.0, 3.0, 4.0] {
+                for w in [-2.0_f64, 0.0, 1.0, 2.0] {
+                    let feasible = (p == 0.0 || x <= 3.0)
+                        && (o == 0.0 || x <= -4.0)
+                        && (ia == 0.0 || x * x + w * w <= 4.0)
+                        && (ib == 0.0 || w >= 1.0);
+                    assert_eq!(
+                        satisfied(&model, &lift(&model, &report, &[x, w, p, o, ia, ib])),
+                        feasible,
+                        "{quadratic:?} selection={:?} x={x} w={w}",
+                        [p, o, ia, ib]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn auto_epsilon_affects_only_perspective_rows() {
+    for (transcendental, differs) in [(false, false), (true, true)] {
+        let formulation = |epsilon: f64| {
+            let model = Model::new("epsilon");
+            variable!(model, 0.5 <= x <= 2.0);
+            variable!(model, -2.0 <= w <= 2.0);
+            boolean_variable!(model, a);
+            disjunct_constraint!(model, a, x * x + w * w <= 4.0);
+            disjunct_constraint!(model, a, x * w <= 1.0);
+            if transcendental {
+                disjunct_constraint!(model, a, x.exp() <= 3.0);
+            }
+            model.reformulate_gdp(Hull::default().with_epsilon(epsilon)).unwrap();
+            model.to_string()
+        };
+        assert_eq!(formulation(1e-6) != formulation(0.1), differs, "{transcendental}");
+    }
+}
+
+#[test]
+fn auto_quadratic_hull_keeps_uncertified_large_sides_convex() {
+    use oximo_gdp::{GdpHullFallbackForm, GdpHullQuadraticFallbackReason as Reason};
+
+    let dimension = oximo_expr::QuadraticTerms::MAX_CURVATURE_DIMENSION + 8;
+    for quadratic in [HullQuadratic::default(), conic().quadratic()] {
+        let model = Model::new("uncertified convex chain");
+        let x: Vec<_> = (0..dimension)
+            .map(|i| model.__var(format!("x{i}")).bounds(-1.0, 1.0).build())
+            .collect();
+        let a = model.add_boolean("a");
+        let mut body = (x[0] * x[0]).into_dynamic();
+        for i in 1..dimension {
+            body = (body + x[i] * x[i] + 0.5 * x[i - 1] * x[i]).into_dynamic();
+        }
+        a.context().add_constraint("chain", body.le(4.0));
+
+        let report = model.reformulate_gdp(Hull::default().with_quadratic(quadratic)).unwrap();
+        let [fallback] = report.hull_quadratic_fallbacks[..] else { panic!("one fallback") };
+        assert_eq!(
+            (fallback.side, fallback.reason),
+            (Some(BoundSide::Upper), Reason::CurvatureDimension)
+        );
+        assert!(fallback.is_loss());
+
+        let auto = matches!(quadratic, HullQuadratic::Auto(_));
+        let used =
+            if auto { GdpHullFallbackForm::Perspective } else { GdpHullFallbackForm::Homogeneous };
+        assert_eq!(fallback.used, used, "{quadratic:?}");
+        assert_eq!(fallback.preserves_convexity(), auto, "{quadratic:?}");
+        assert_eq!(fallback.exact_at_fractional(), !auto, "{quadratic:?}");
+
+        let arena = model.arena();
+        let quadratic_rows = quadratic_rows(&model, &report)
+            .into_iter()
+            .filter_map(|root| oximo_expr::extract_quadratic(&arena, root))
+            .filter(|q| !q.quadratic().is_empty())
+            .count();
+        assert_eq!(quadratic_rows, usize::from(!auto), "{quadratic:?}");
+    }
+}
+
+#[test]
+fn auto_quadratic_hull_keeps_convex_sides_without_a_cone_convex() {
+    use oximo_gdp::{GdpHullFallbackForm, GdpHullQuadraticFallbackReason as Reason};
+
+    let cases = [(f64::NEG_INFINITY, 4.0), (-3.0, 4.0)]
+        .into_iter()
+        .flat_map(|bounds| [(bounds, HullQuadratic::default()), (bounds, conic().quadratic())]);
+    for ((lower, upper), quadratic) in cases {
+        let auto = matches!(quadratic, HullQuadratic::Auto(_));
+        let name = format!("lower={lower} {quadratic:?}");
+        let model = Model::new("convex side without an epigraph bound");
+        variable!(model, -2.0 <= x <= 2.0);
+        variable!(model, -1e308 <= w <= 1e308);
+        boolean_variable!(model, a);
+        disjunct_constraint!(model, a, lower <= x * x + 2.0 * w <= upper);
+
+        let report = model.reformulate_gdp(Hull::default().with_quadratic(quadratic)).unwrap();
+        let used =
+            if auto { GdpHullFallbackForm::Perspective } else { GdpHullFallbackForm::Homogeneous };
+        let mut expected =
+            vec![(Some(BoundSide::Upper), Reason::UnboundedEpigraph, used, Some(true))];
+        if lower.is_finite() {
+            expected.insert(
+                0,
+                (
+                    Some(BoundSide::Lower),
+                    Reason::Nonconvex,
+                    GdpHullFallbackForm::Homogeneous,
+                    Some(false),
+                ),
+            );
+        }
+        let fallbacks: Vec<_> = report
+            .hull_quadratic_fallbacks
+            .iter()
+            .map(|f| (f.side, f.reason, f.used, f.convex))
+            .collect();
+        assert_eq!(fallbacks, expected, "{name}");
+        assert!(report.hull_epigraphs.is_empty());
+
+        // Only the convex upper side is a loss: of exactness under Auto, and
+        // of convexity under the conic Hull.
+        let flags: Vec<_> = report
+            .hull_quadratic_fallbacks
+            .iter()
+            .map(|f| (f.side, f.is_loss(), f.preserves_convexity()))
+            .collect();
+        let mut expected_flags = vec![(Some(BoundSide::Upper), true, auto)];
+        if lower.is_finite() {
+            expected_flags.insert(0, (Some(BoundSide::Lower), false, true));
+        }
+        assert_eq!(flags, expected_flags, "{name}");
+
+        let arena = model.arena();
+        let quadratic = quadratic_rows(&model, &report).into_iter().filter_map(|root| {
+            oximo_expr::extract_quadratic(&arena, root).filter(|q| !q.quadratic().is_empty())
+        });
+        let expected_rows = usize::from(lower.is_finite()) + usize::from(!auto);
+        assert_eq!(quadratic.count(), expected_rows, "{name}");
+        drop(arena);
+
+        for active in [0.0, 1.0] {
+            for x in [-2.0, 0.0, 1.0, 2.0] {
+                for w in [-2.0, 0.0, 1.0, 2.0] {
+                    let value = x * x + 2.0 * w;
+                    assert_eq!(
+                        satisfied(&model, &lift(&model, &report, &[x, w, active])),
+                        active == 0.0 || (lower..=upper).contains(&value),
+                        "{name} x={x} w={w} active={active}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

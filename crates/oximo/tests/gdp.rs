@@ -1,6 +1,58 @@
 #![cfg(all(feature = "gdp", any(feature = "io", feature = "highs", feature = "scip")))]
 use oximo::prelude::*;
 
+#[cfg(feature = "io")]
+#[test]
+fn exports_point_to_the_cone_output_only_for_generated_cones() {
+    use oximo::gdp::GdpConeOutput;
+    use oximo::io::IoError;
+
+    let write_all = |model: &Model| {
+        let mut bytes = Vec::new();
+        [
+            oximo::io::write_nl(model, &mut bytes).err(),
+            oximo::io::write_lp(model, &mut bytes).err(),
+            oximo::io::write_mps(model, &mut bytes).err(),
+        ]
+    };
+
+    let model = Model::new("source cone");
+    variable!(model, flow);
+    variable!(model, 0.0 <= bound <= 2.0);
+    model.add_soc_constraint("cone", [flow], bound);
+    objective!(model, Min, bound);
+    for error in write_all(&model) {
+        let error = error.expect("cones are rejected");
+        assert!(matches!(error, IoError::Conic), "{error:?}");
+        assert!(!error.to_string().contains("GdpConeOutput"));
+    }
+
+    for output in [GdpConeOutput::Native, GdpConeOutput::Algebraic] {
+        let model = Model::new("generated cone");
+        variable!(model, -2.0 <= flow <= 2.0);
+        variable!(model, -2.0 <= height <= 2.0);
+        boolean_variable!(model, inside);
+        boolean_variable!(model, outside);
+        disjunct_constraint!(model, inside, flow * flow + height * height <= 1.0);
+        disjunct_constraint!(model, outside, flow >= 1.5);
+        disjunction!(model, [inside, outside]);
+        objective!(model, Min, flow + height);
+        model
+            .reformulate_gdp(GdpReformulationOptions::new(Hull::default()).with_cone_output(output))
+            .unwrap();
+
+        for error in write_all(&model) {
+            if output == GdpConeOutput::Algebraic {
+                assert!(error.is_none(), "{error:?}");
+                continue;
+            }
+            let error = error.expect("generated cones are rejected");
+            assert!(matches!(error, IoError::GeneratedConic), "{error:?}");
+            assert!(error.to_string().contains("GdpConeOutput::Algebraic"));
+        }
+    }
+}
+
 #[test]
 fn exports_reject_unresolved_gdp_before_writing() {
     #[cfg(feature = "io")]

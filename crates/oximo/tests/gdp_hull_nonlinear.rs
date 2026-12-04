@@ -78,8 +78,9 @@ fn scip_solves_mixed_nested_methods_with_active_and_inactive_parents() {
                 (GdpMethod::from(BigM::default()), GdpMethod::from(Hull::default()))
             };
 
-            let options =
-                GdpReformulationOptions::new(parent_method).with_method(inner, child_method);
+            let options = GdpReformulationOptions::new(parent_method)
+                .with_method(inner, child_method)
+                .with_cone_output(oximo::gdp::GdpConeOutput::Algebraic);
 
             let result =
                 Scip::default().with_gdp(options).solve(&model, &ScipOptions::default()).unwrap();

@@ -1462,7 +1462,7 @@ pub fn write_mps_with<W: Write>(
     }
 
     if model.has_active_soc_constraints() {
-        return Err(IoError::Conic);
+        return Err(IoError::soc(model));
     }
     if model.has_active_indicator_constraints() {
         return write_mps_with_indicators(model, out, *options);

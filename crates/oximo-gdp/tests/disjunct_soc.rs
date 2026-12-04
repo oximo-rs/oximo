@@ -615,11 +615,12 @@ fn cones_follow_the_backend_cone_support_exactly() {
             let other = disjunction!(model, [c, e]);
             let disks = model.disjunction_handle("_gdp0").unwrap();
 
+            let hull = Hull::default().with_quadratic(HullQuadratic::Perspective);
             let options = match method {
-                "hull" => GdpReformulationOptions::new(Hull::default()),
+                "hull" => GdpReformulationOptions::new(hull),
                 "big-m" => GdpReformulationOptions::new(BigM::default()),
                 _ => GdpReformulationOptions::new(BigM::default())
-                    .with_method(other, Hull::default())
+                    .with_method(other, hull)
                     .with_method(disks, BigM::default()),
             };
             let mut solver = ConeProfile { soc, rotated, heads: Vec::new() }.with_gdp(options);
