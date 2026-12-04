@@ -3056,3 +3056,43 @@ fn conic_epigraph_bound_uses_merged_affine_coefficients() {
         }
     }
 }
+
+#[test]
+fn quadratic_hull_fallbacks_display_names_and_losses() {
+    let model = Model::new("fallback display");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, -1e308 <= w <= 1e308);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, -3.0 <= x * x + 2.0 * w <= 4.0);
+
+    let report = model.reformulate_gdp(Hull::default()).unwrap();
+    let [lower, upper] = report.hull_quadratic_fallbacks[..] else { panic!("two fallbacks") };
+    assert_eq!(report.hull_quadratic_losses().copied().collect::<Vec<_>>(), [upper]);
+
+    assert_eq!(lower.to_string(), "row[0] (lower): nonconvex, used homogenization");
+    assert_eq!(upper.to_string(), "row[0] (upper): unbounded epigraph, used perspective [loss]");
+    let name = model.gdp_snapshot().rows[0].name.clone();
+    assert_eq!(
+        upper.display(&model).to_string(),
+        format!("{name} (upper): unbounded epigraph, used perspective [loss]")
+    );
+
+    let whole = oximo_gdp::GdpHullQuadraticFallback::new(
+        upper.source,
+        None,
+        upper.reason,
+        upper.used,
+        upper.convex,
+    );
+    assert_eq!(whole.to_string(), "row[0]: unbounded epigraph, used perspective [loss]");
+
+    assert!(report.to_string().ends_with(", 2 quadratic Hull fallbacks (1 loss)"), "{report}");
+    let details = report.display(&model).to_string();
+    assert!(
+        details.ends_with(&format!(
+            "hull fallbacks\n  {name} (lower): nonconvex, used homogenization\n  \
+             {name} (upper): unbounded epigraph, used perspective [loss]\n"
+        )),
+        "{details}"
+    );
+}

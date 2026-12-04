@@ -38,7 +38,7 @@ pub use constraint::{
 #[cfg(feature = "gdp")]
 pub use display::{
     BooleanDisplay, DisjunctConstraintDisplay, DisjunctSocConstraintDisplay, DisjunctionDisplay,
-    GdpDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
+    GdpDisplay, GdpHullQuadraticFallbackDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
 };
 pub use display::{
     ConstraintDisplay, ExprDisplay, IndicatorDisplay, ObjectiveDisplay, SemanticConstraintDisplay,

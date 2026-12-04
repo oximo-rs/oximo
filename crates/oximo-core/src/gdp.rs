@@ -823,6 +823,59 @@ impl GdpHullQuadraticFallback {
             || (!self.exact_at_fractional()
                 && !matches!(self.reason, NotQuadratic | UncopiedCoordinate))
     }
+
+    /// Display the fallback using the source row's name.
+    #[must_use]
+    pub const fn display<'a>(
+        &'a self,
+        model: &'a crate::Model,
+    ) -> crate::display::GdpHullQuadraticFallbackDisplay<'a> {
+        crate::display::GdpHullQuadraticFallbackDisplay::new(model, self)
+    }
+
+    pub(crate) fn write_details(self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(side) = self.side {
+            write!(f, " ({side})")?;
+        }
+        write!(f, ": {}, used {}", self.reason, self.used)?;
+        if self.is_loss() {
+            f.write_str(" [loss]")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for GdpHullQuadraticFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "row[{}]", self.source.index())?;
+        self.write_details(f)
+    }
+}
+
+impl std::fmt::Display for GdpHullQuadraticFallbackReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotQuadratic => "not quadratic",
+            Self::UncopiedCoordinate => "uncopied coordinate",
+            Self::Nonconvex => "nonconvex",
+            Self::CurvatureDimension => "too many coupled variables to certify",
+            Self::UnboundedEpigraph => "unbounded epigraph",
+            Self::NegativeConeHead => "cone head may change sign",
+            Self::InexactConeShape => "inexact cone shape",
+            Self::ConeMemberLinearTerm => "linear term on cone member",
+            Self::NegativeConeConstant => "negative cone constant",
+            Self::Equality => "equality",
+        })
+    }
+}
+
+impl std::fmt::Display for GdpHullFallbackForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Perspective => "perspective",
+            Self::Homogeneous => "homogenization",
+        })
+    }
 }
 
 /// Activation shared by unused branches of a flat exactly-one group.
@@ -1085,6 +1138,12 @@ pub struct GdpReformulationReportData {
     pub hull_epigraphs: Vec<GdpHullEpigraphMapping>,
     pub hull_unshifted: Vec<GdpHullUnshiftedMapping>,
     pub hull_quadratic_fallbacks: Vec<GdpHullQuadraticFallback>,
+}
+
+impl GdpReformulationReportData {
+    pub fn hull_quadratic_losses(&self) -> impl Iterator<Item = &GdpHullQuadraticFallback> {
+        self.hull_quadratic_fallbacks.iter().filter(|fallback| fallback.is_loss())
+    }
 }
 
 /// Owned copy of GDP source records. Later model changes do not affect it.

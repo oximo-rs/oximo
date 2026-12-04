@@ -21,7 +21,7 @@ mod gdp;
 #[cfg(feature = "gdp")]
 pub use gdp::{
     BooleanDisplay, DisjunctConstraintDisplay, DisjunctSocConstraintDisplay, DisjunctionDisplay,
-    GdpDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
+    GdpDisplay, GdpHullQuadraticFallbackDisplay, LogicalConstraintDisplay, LogicalExprDisplay,
 };
 
 /// Compact `f64` rendering (shortest round-trip).

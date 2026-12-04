@@ -103,6 +103,10 @@ impl fmt::Display for crate::gdp::GdpReformulationReport {
                 self.hull_quadratic_fallbacks.len(),
                 plural(self.hull_quadratic_fallbacks.len())
             )?;
+            let losses = self.hull_quadratic_losses().count();
+            if losses > 0 {
+                write!(f, " ({losses} loss{})", if losses == 1 { "" } else { "es" })?;
+            }
         }
         Ok(())
     }
@@ -138,15 +142,20 @@ impl fmt::Display for ReformulationDisplay<'_> {
                         ConstraintId(u32::try_from(index).expect("constraint ID fits u32"))
                     }),
                 )?;
-                if report.generated_soc_constraints.is_empty() {
-                    return Ok(());
+                if !report.generated_soc_constraints.is_empty() {
+                    writeln!(f, "cones")?;
+                    for index in report.generated_soc_constraints.clone() {
+                        let id = crate::SocConstraintId(
+                            u32::try_from(index).expect("SOC constraint ID fits u32"),
+                        );
+                        writeln!(f, "  {}", model.display_soc(id))?;
+                    }
                 }
-                writeln!(f, "cones")?;
-                for index in report.generated_soc_constraints.clone() {
-                    let id = crate::SocConstraintId(
-                        u32::try_from(index).expect("SOC constraint ID fits u32"),
-                    );
-                    writeln!(f, "  {}", model.display_soc(id))?;
+                if !report.hull_quadratic_fallbacks.is_empty() {
+                    writeln!(f, "hull fallbacks")?;
+                    for fallback in &report.hull_quadratic_fallbacks {
+                        writeln!(f, "  {}", fallback.display(model))?;
+                    }
                 }
                 Ok(())
             }

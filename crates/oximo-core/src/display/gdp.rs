@@ -9,7 +9,8 @@ use super::fmt_num;
 use crate::Model;
 use crate::gdp::{
     BooleanId, Cardinality, DisjunctConstraintId, DisjunctSocConstraintId, DisjunctState,
-    DisjunctionId, DisjunctionKind, LogicalConstraintId, LogicalExpr, ReformulationState,
+    DisjunctionId, DisjunctionKind, GdpHullQuadraticFallback, LogicalConstraintId, LogicalExpr,
+    ReformulationState,
 };
 use crate::var::var_name;
 
@@ -25,6 +26,19 @@ pub struct BooleanDisplay<'a> {
 pub struct DisjunctConstraintDisplay<'a> {
     model: &'a Model,
     id: DisjunctConstraintId,
+}
+
+/// Displays a quadratic Hull fallback using its source row's name.
+#[derive(Debug)]
+pub struct GdpHullQuadraticFallbackDisplay<'a> {
+    model: &'a Model,
+    fallback: &'a GdpHullQuadraticFallback,
+}
+
+impl<'a> GdpHullQuadraticFallbackDisplay<'a> {
+    pub(crate) const fn new(model: &'a Model, fallback: &'a GdpHullQuadraticFallback) -> Self {
+        Self { model, fallback }
+    }
 }
 
 /// Displays a named conditional cone with its indicator and state.
@@ -164,6 +178,15 @@ impl fmt::Display for DisjunctConstraintDisplay<'_> {
             (false, false) => write!(f, "{expression} free")?,
         }
         f.write_str(state_suffix(row.state()))
+    }
+}
+
+impl fmt::Display for GdpHullQuadraticFallbackDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let data = self.model.gdp.borrow();
+        f.write_str(&data.rows[self.fallback.source.index()].name)?;
+        drop(data);
+        self.fallback.write_details(f)
     }
 }
 
