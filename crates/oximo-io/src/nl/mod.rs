@@ -93,7 +93,7 @@ pub fn write_nl_with<W: Write>(
         return Err(IoError::Conic);
     }
     if model.has_active_soc_constraints() {
-        return Err(IoError::Conic);
+        return Err(IoError::soc(model));
     }
     if model.has_active_sos_constraints() {
         return Err(IoError::UnsupportedNl {

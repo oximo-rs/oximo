@@ -1170,7 +1170,7 @@ pub fn write_lp<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
     }
 
     if model.has_active_soc_constraints() {
-        return Err(IoError::Conic);
+        return Err(IoError::soc(model));
     }
     let arena = model.arena();
     let vars = model.resolved_variables();
