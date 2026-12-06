@@ -564,8 +564,41 @@ fn sum_chain(body: &Expr) -> Option<Vec<(bool, &Expr)>> {
     parts.reverse();
     (parts.len() >= 2
         && parts.len() <= MAX_SUM_PARTS
-        && parts.iter().any(|(_, part)| product_parts(part).is_some()))
+        && parts.iter().any(|(_, part)| product_parts(part).is_some())
+        && parts.iter().skip(2).all(|(_, part)| is_inert(part)))
     .then_some(parts)
+}
+
+/// Whether `expr` has no calls, blocks, macros, assignments or `&mut`, so it
+/// cannot mutate or move what an earlier part borrows.
+fn is_inert(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Path(_) => true,
+        Expr::Paren(e) => is_inert(&e.expr),
+        Expr::Group(e) => is_inert(&e.expr),
+        Expr::Field(e) => is_inert(&e.base),
+        Expr::Index(e) => is_inert(&e.expr) && is_inert(&e.index),
+        Expr::Reference(e) => e.mutability.is_none() && is_inert(&e.expr),
+        Expr::Unary(e) => is_inert(&e.expr),
+        Expr::Cast(e) => is_inert(&e.expr),
+        Expr::Binary(e) => {
+            !matches!(
+                e.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) && is_inert(&e.left)
+                && is_inert(&e.right)
+        }
+        _ => false,
+    }
 }
 
 /// Evaluate each part in source order, then fuse them when every part allows
