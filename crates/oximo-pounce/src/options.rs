@@ -348,6 +348,13 @@ impl PounceOptions {
         (num, feral_inertia_pivot_floor, "feral_inertia_pivot_floor"),
         (bool, infeasibility_mu_strategy_retry, "infeasibility_mu_strategy_retry"),
         (bool, infeasibility_saddle_escape_retry, "infeasibility_saddle_escape_retry"),
+        (bool, infeasibility_presolve_retry, "infeasibility_presolve_retry"),
+        // Second-opinion ladder master switch (`"auto"` or `"off"`).
+        (str, second_opinion, "second_opinion"),
+        (num, second_opinion_budget_factor, "second_opinion_budget_factor"),
+        (num, relative_gap_tol, "relative_gap_tol"),
+        (bool, tail_soc, "tail_soc"),
+        (num, sqp_proximal, "sqp_proximal"),
         (num, primal_noise_floor_kappa, "primal_noise_floor_kappa"),
         (num, qp_tau_max, "qp_tau_max"),
         (int, resto_decline_deferrals, "resto_decline_deferrals"),
@@ -368,6 +375,7 @@ impl PounceOptions {
         (bool, qp_equilibrate, "qp_equilibrate"),
         (bool, qp_crossover, "qp_crossover"),
         (int, qp_gondzio_corr, "qp_gondzio_corr"),
+        (str, qp_certificate, "qp_certificate"),
         (bool, feral_infeasibility_scaling_retry, "feral_infeasibility_scaling_retry"),
         // Active-set QP tuning shared by direct QP and NLP-SQP routes.
         (int, sqp_qp_max_iter, "sqp_qp_max_iter"),
@@ -638,8 +646,22 @@ mod tests {
             .infeasibility_mu_strategy_retry(false)
             .qp_tau(0.9)
             .qp_presolve(true)
-            .sqp_qp_anti_cycling("bland");
+            .sqp_qp_anti_cycling("bland")
+            .infeasibility_presolve_retry(false)
+            .second_opinion("off")
+            .second_opinion_budget_factor(2.0)
+            .relative_gap_tol(1e-8)
+            .tail_soc(true)
+            .sqp_proximal(1e-4)
+            .qp_certificate("check");
         assert_eq!(o.solver_selection, Some(PounceSolverSelection::Socp));
+        assert!(o.bool_opts.contains(&("infeasibility_presolve_retry", false)));
+        assert!(o.str_opts.contains(&("second_opinion", "off".to_owned())));
+        assert!(o.num_opts.contains(&("second_opinion_budget_factor", 2.0)));
+        assert!(o.num_opts.contains(&("relative_gap_tol", 1e-8)));
+        assert!(o.bool_opts.contains(&("tail_soc", true)));
+        assert!(o.num_opts.contains(&("sqp_proximal", 1e-4)));
+        assert!(o.str_opts.contains(&("qp_certificate", "check".to_owned())));
         assert!(o.num_opts.contains(&("acceptable_progress_kappa", 0.2)));
         assert!(o.num_opts.contains(&("qp_tau", 0.9)));
         assert!(o.int_opts.contains(&("resto_decline_deferrals", 2)));

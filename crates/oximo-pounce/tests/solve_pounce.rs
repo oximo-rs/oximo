@@ -576,6 +576,42 @@ fn direct_tnlp_reports_pounce_second_opinion() {
 }
 
 #[test]
+fn second_opinion_off_disables_every_retry_route() {
+    let m = Model::new("second_opinion_off");
+    variable!(m, -2.0 <= x <= 2.0, initial = 0.0);
+    constraint!(m, impossible, x.powi(2) <= -1.0);
+    objective!(m, Min, x);
+
+    for presolve in [false, true] {
+        let options = PounceOptions::default()
+            .solver_selection(PounceSolverSelection::Nlp)
+            .presolve(presolve)
+            .second_opinion("off")
+            .print_level(0)
+            .verbose(true);
+        let mut persistent = Pounce.persistent();
+        for (route, result) in [
+            ("cold", Pounce.solve(&m, &options).unwrap()),
+            ("persistent", persistent.solve(&m, &options).unwrap()),
+        ] {
+            let log = result.raw_log.as_deref().unwrap_or("no log");
+            assert!(
+                !log.contains("second opinion") && !log.contains("second-opinion"),
+                "{route} presolve={presolve} ran a retry under second_opinion=off:\n{log}"
+            );
+            assert!(
+                matches!(
+                    result.termination,
+                    TerminationStatus::LocallyInfeasible | TerminationStatus::NumericError
+                ),
+                "{route} presolve={presolve}: {:?}",
+                result.termination
+            );
+        }
+    }
+}
+
+#[test]
 fn convex_algorithm_selectors_are_available() {
     let m = Model::new("convex_selector");
     variable!(m, x >= 0.0);

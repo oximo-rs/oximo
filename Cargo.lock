@@ -1035,9 +1035,9 @@ checksum = "9f1f227452a390804cdb637b74a86990f2a7d7ba4b7d5693aac9b4dd6defd8d6"
 
 [[package]]
 name = "feral"
-version = "0.22.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23dd33f6336c12ec1db6668cf1c3e7f49203dc7eba421336af2b896c3ec05546"
+checksum = "82f4db981d1d42b12ace2243d3af4ed137602ea31e54e761d54def14fe38e28e"
 dependencies = [
  "feral-amd",
  "feral-amf",
@@ -1053,27 +1053,27 @@ dependencies = [
 
 [[package]]
 name = "feral-amd"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ead2f064dbcef0e0d3110202e9d6d7c293c1dffe6da5964513a20c5967e4d560"
+checksum = "59a1c1b8545f530f87934ce125e71087346903e17231ea5e66374619bfc89cd4"
 dependencies = [
  "feral-ordering-core",
 ]
 
 [[package]]
 name = "feral-amf"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3ea6dacabfa085e7f40080c894da245d9db60e9211f1f8ab08d715d6d0f5a29"
+checksum = "76eba1ce0581491568d3856cf1502c1eff0179a1ff26c2570876f9e9548285bf"
 dependencies = [
  "feral-ordering-core",
 ]
 
 [[package]]
 name = "feral-kahip"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "939961cfa583694ae29df821061a9c04ac49c9ca4fdb2560d32ebe33750799de"
+checksum = "85573427763b86b10898ac8af503908021d1d3b1686615136c36a8888c70cae1"
 dependencies = [
  "feral-amd",
  "feral-metis",
@@ -1082,9 +1082,9 @@ dependencies = [
 
 [[package]]
 name = "feral-metis"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9c64089a23803acb3c5bbdab2aca5d46c90e7fd40e3df9fbc26001824dac8f1"
+checksum = "ff01f05bc879abcad9c24b95261446b3ebf01ecf0115abe44e522be27bbce172"
 dependencies = [
  "feral-amd",
  "feral-ordering-core",
@@ -1092,15 +1092,15 @@ dependencies = [
 
 [[package]]
 name = "feral-ordering-core"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca94ad929e23c0adaa6edda42474aa71b5b2bfb3930b1f6b202e4b37c8e9b763"
+checksum = "b9a85567f502089f42391c1745438892b4441a30ca79404a7cabc648a58155e6"
 
 [[package]]
 name = "feral-scotch"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b1710ddb1a4f248db6ccfc5c38890b4f402424b8352f3eff0f9c435e4bf09f3"
+checksum = "8ef70f23b3a4526a54ec432f7192c5cd22f9930033d449ff2ae558e544d87f82"
 dependencies = [
  "feral-amd",
  "feral-metis",
@@ -2728,13 +2728,14 @@ dependencies = [
 
 [[package]]
 name = "pounce-algorithm"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04fd4ebc87ddbf5141fa02fbe5a7cc43c4130cee0b48ed23c8266d00d5269ba5"
+checksum = "bb8c2e8d60d9c277990e9a6d35fe36eb8e26b7829c9b57baacef1407a63c579a"
 dependencies = [
  "anstream",
  "anstyle",
  "faer 0.24.4",
+ "libloading",
  "pounce-common",
  "pounce-convex",
  "pounce-feral",
@@ -2752,9 +2753,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-common"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b66c81f8667589cbe1eeffaf6845eba546aa25e7e01f5156640a03a96ffb681"
+checksum = "258d4f1d5d83d8f18de3c08371b2072c22838466f47347542a8d7290fb7861a1"
 dependencies = [
  "anstyle",
  "anstyle-query",
@@ -2763,14 +2764,16 @@ dependencies = [
 
 [[package]]
 name = "pounce-convex"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0636e85a061e4aaeb0d54722612972227690f1a02480b6655b454143d1648b7f"
+checksum = "a41ed806677abc4b5f91c5a2a86fb91e883afc86c139721741d4a934c74a92d0"
 dependencies = [
  "feral",
  "pounce-common",
+ "pounce-feral",
  "pounce-linalg",
  "pounce-linsol",
+ "pounce-nlp",
  "pounce-presolve",
  "pounce-qp",
  "pounce-sens-core",
@@ -2780,9 +2783,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-feral"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7c34ed640c69f47c79bd8136bb8387307c5aca3b6ee89ff6ed17f288e3186a"
+checksum = "dc784e8bf47c2e5c0ada48d34655256570a1edc2932476f4d5cb6894d83ee01a"
 dependencies = [
  "feral",
  "pounce-common",
@@ -2793,9 +2796,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-l1penalty"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aff78f71d79babbeba295a614535ce61ac46a6ad85f2b0441188d9143f27d57"
+checksum = "824fc6b671dd2da31846c16ee260ae4852c4d1ddf8c16893c9fe4e30dd39e141"
 dependencies = [
  "pounce-common",
  "pounce-nlp",
@@ -2803,18 +2806,18 @@ dependencies = [
 
 [[package]]
 name = "pounce-linalg"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4799a08a8de5c47b3763eadc5847b47e499f7111f902f2fb634979eeb878dfc8"
+checksum = "13c70a9c812739700e49d7cf83111be774eec95bf191629848bd3daca133a5b9"
 dependencies = [
  "pounce-common",
 ]
 
 [[package]]
 name = "pounce-linsol"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96c9210ba7d78d4ec91325ff7159896f3c5a27d9f3f55a3b4f3adce3cc5ccd57"
+checksum = "f6a5c136cf3e1b6adf4b49833d4a6f0c6a736bc8f5938140da0c4903724b5865"
 dependencies = [
  "pounce-common",
  "pounce-linalg",
@@ -2823,9 +2826,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-minima"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e27c85e263d9eef1be2e6e1d40cbfef9f3b06b1cef6fc5c423722b7d28d58db7"
+checksum = "8193faeb207774c0a76c930dcc189e31564d79cd0f13d1109c2dc76fb7fb9ac1"
 dependencies = [
  "pounce-algorithm",
  "pounce-common",
@@ -2838,9 +2841,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-nlp"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcc3d80f383fe59afdd7981849bd0cd584dea83d27259be63edca5f6fd445baf"
+checksum = "d88e83cbcd3a64a69fb197711dcc9af50973e8d312f19348e21802aa7d707720"
 dependencies = [
  "pounce-common",
  "pounce-linalg",
@@ -2849,9 +2852,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-observability"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeaff5bd333fe616a5c9c6fb545cd19023f27bd7c9cd076b9f8f0e556d8d6d7f"
+checksum = "308e5d89e20207da0df4d0563e55661b4b2c1b44f2776d5e743241f5b0ba4cf8"
 dependencies = [
  "anstyle",
  "anstyle-query",
@@ -2864,20 +2867,22 @@ dependencies = [
 
 [[package]]
 name = "pounce-presolve"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1e9b9ea66cacf789fb3099ca2173ac856337ecb3d4199c7d3069e0e83b7b24a"
+checksum = "4bf2b0b5f8d89f10796aef3bb25cf635badc14ebc846c5dcd7d11d8690f11e20"
 dependencies = [
  "pounce-common",
+ "pounce-feral",
+ "pounce-linsol",
  "pounce-nlp",
  "tracing",
 ]
 
 [[package]]
 name = "pounce-qp"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d45e6c9305c45fc5478a44b75b23164d550a09bee2ec9ffcb031ec0598300567"
+checksum = "30c5f9889c176751fc213be971d84a4125a114f19f631d4c1fd5935ccf1223a5"
 dependencies = [
  "pounce-common",
  "pounce-feral",
@@ -2887,24 +2892,25 @@ dependencies = [
 
 [[package]]
 name = "pounce-restoration"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ecd4bada8ad000dc80e511aa077493940a5ea2ed30b077d57da5931f72e9573"
+checksum = "4ed92e964ad10ecfaad82d8e5556b4c42439e2f37d36e2bb3713258f699c071d"
 dependencies = [
  "pounce-algorithm",
  "pounce-common",
  "pounce-linalg",
  "pounce-linsol",
  "pounce-nlp",
+ "pounce-presolve",
  "pounce-solve-report",
  "tracing",
 ]
 
 [[package]]
 name = "pounce-rs"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4575bf897f1de24a06ef26991f7b85d5cc1dc411449ae4c0090d9fc31928357"
+checksum = "5028ca40b4a07d592742990cd79f2b1ead7c4f58aef3a65f07d60c6b20b82e98"
 dependencies = [
  "pounce-algorithm",
  "pounce-common",
@@ -2922,9 +2928,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-sens-core"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5745a03922204a8fc1c73383701f21628b71e5c95fa21503e04dda39595edf9a"
+checksum = "f7261814c67e535e1a87540f1385d82c2d4d3b303a1e3ae71585a5d4edf320e9"
 dependencies = [
  "faer 0.24.4",
  "pounce-common",
@@ -2935,9 +2941,9 @@ dependencies = [
 
 [[package]]
 name = "pounce-solve-report"
-version = "0.16.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13b60f101c6d2c4740338778bd4675287d38a0cc68a919a38a446cb2a7d8b7c4"
+checksum = "3543313c0263f1b6e210bb6c869128d82504d41a85d5c76ab4e077951f5e1dd6"
 dependencies = [
  "anstream",
  "anstyle",

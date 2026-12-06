@@ -167,7 +167,7 @@ pub(crate) fn run_nlp_retries_after(
     }
 
     let scaling = effective_string(opts, "feral_scaling");
-    if effective_bool(opts, "feral_infeasibility_scaling_retry").unwrap_or(true)
+    if retry_enabled(opts, "feral_infeasibility_scaling_retry")
         && scaling.as_deref() != Some("mc64")
     {
         if let Some(retry_opts) = retry_options(opts, started, "feral_scaling", "mc64") {
@@ -185,7 +185,7 @@ pub(crate) fn run_nlp_retries_after(
     }
 
     let adaptive = effective_mu_is_adaptive(opts);
-    if effective_bool(opts, "infeasibility_mu_strategy_retry").unwrap_or(true) && !adaptive {
+    if retry_enabled(opts, "infeasibility_mu_strategy_retry") && !adaptive {
         if let Some(retry_opts) = retry_options(opts, started, "mu_strategy", "adaptive") {
             match backend::run(model, oracle, prep, &retry_opts, None) {
                 Ok(mut retry) if retry.termination == TerminationStatus::LocallyOptimal => {
@@ -200,6 +200,14 @@ pub(crate) fn run_nlp_retries_after(
         }
     }
     Ok(original)
+}
+
+/// Whether a second-opinion retry runs, mirroring POUNCE's ladder.
+fn retry_enabled(opts: &PounceOptions, retry: &str) -> bool {
+    effective_bool(opts, retry).unwrap_or_else(|| {
+        !effective_string(opts, "second_opinion")
+            .is_some_and(|value| value.eq_ignore_ascii_case("off"))
+    })
 }
 
 fn effective_mu_is_adaptive(opts: &PounceOptions) -> bool {
@@ -618,6 +626,23 @@ pub(crate) fn apply_options(
 mod retry_tests {
     use super::*;
     use crate::options::MuStrategy;
+
+    #[test]
+    fn second_opinion_off_disables_only_unset_retries() {
+        let rung = "infeasibility_mu_strategy_retry";
+        assert!(retry_enabled(&PounceOptions::default(), rung));
+        assert!(retry_enabled(&PounceOptions::default().second_opinion("auto"), rung));
+        assert!(!retry_enabled(&PounceOptions::default().second_opinion("off"), rung));
+        assert!(!retry_enabled(&PounceOptions::default().set("second_opinion", "OFF"), rung));
+        assert!(retry_enabled(
+            &PounceOptions::default().second_opinion("off").infeasibility_mu_strategy_retry(true),
+            rung
+        ));
+        assert!(!retry_enabled(
+            &PounceOptions::default().infeasibility_mu_strategy_retry(false),
+            rung
+        ));
+    }
 
     #[test]
     fn local_infeasibility_and_missing_limit_statistics_remain_uncertified() {
