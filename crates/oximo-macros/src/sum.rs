@@ -646,14 +646,15 @@ fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
 
     let total = Ident::new("__oximo_parts_total", Span::mixed_site());
     let materialize = quote!(#root::__macro_support::ProductOperand::materialize);
-    let mut unfused = quote!();
-    for (index, &(negated, part)) in parts.iter().enumerate() {
+    let mut unfused = quote!(#total);
+    for (index, &(negated, part)) in parts.iter().enumerate().rev() {
         let part = lowered(part);
-        unfused.extend(match (index, negated) {
-            (0, _) => quote!(let #total = #materialize(#part);),
-            (_, true) => quote!(let #total = #total - #materialize(#part);),
-            (_, false) => quote!(let #total = #total + #materialize(#part);),
-        });
+        let value = match (index, negated) {
+            (0, _) => quote!(#materialize(#part)),
+            (_, true) => quote!(#total - #materialize(#part)),
+            (_, false) => quote!(#total + #materialize(#part)),
+        };
+        unfused = quote!(match #value { #total => #unfused });
     }
 
     quote! {{
@@ -667,7 +668,7 @@ fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
                 ::core::option::Option::Some(true) => break #fused,
                 ::core::option::Option::Some(false) => {
                     let #tag = #root::__macro_support::parts_tag_of(#witness);
-                    break (&&#tag).unfused({ #unfused #total });
+                    break (&&#tag).unfused(#unfused);
                 }
                 ::core::option::Option::None => {
                     let #tag = #root::__macro_support::parts_tag_of(#witness);
