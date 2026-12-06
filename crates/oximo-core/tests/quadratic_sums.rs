@@ -951,7 +951,11 @@ fn leading_integer_parts_add_as_integers() {
 
     let offset = i32::MAX;
     let overflow = catch_unwind(AssertUnwindSafe(|| sum!(m, k + offset + x * x for _i in 0..1)));
-    assert_eq!(overflow.is_err(), cfg!(debug_assertions));
+    let native = catch_unwind(|| std::hint::black_box(k) + std::hint::black_box(offset));
+    assert_eq!(overflow.is_err(), native.is_err());
+    if let (Ok(overflow), Ok(native)) = (overflow, native) {
+        assert_eq!(value(&overflow, &[2.0]), f64::from(native) + 4.0);
+    }
 }
 
 #[test]
