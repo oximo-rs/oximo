@@ -78,19 +78,30 @@ impl<'a, D: Degree> Part<'a> for WeightedTerm<'a, D> {
     }
 }
 
-impl<'a, T: ExprInput<'a>> Part<'a> for ProductValue<T> {
-    fn arena(&self) -> Option<&'a ExprArenaCell> {
-        Some(self.0.as_expression().arena())
-    }
+// Only oximo's own expression handles fuse.
+macro_rules! expression_parts {
+    ($($input:ty),*) => {$(
+        impl<'a, 'b, D: Degree> Part<'a> for ProductValue<$input> {
+            fn arena(&self) -> Option<&'a ExprArenaCell> {
+                Some(self.0.arena())
+            }
 
-    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
-        std::ptr::eq(arena, self.0.as_expression().arena())
-    }
+            fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+                std::ptr::eq(arena, self.0.arena())
+            }
 
-    fn accumulate(&self, negate: bool, builder: &mut QuadraticBuilder<'a>, _: &mut Counts) -> bool {
-        matches!(builder.add_numeric_leaf(negated(negate, 1.0), self.0.as_expression()), Ok(true))
-    }
+            fn accumulate(
+                &self,
+                negate: bool,
+                builder: &mut QuadraticBuilder<'a>,
+                _: &mut Counts,
+            ) -> bool {
+                matches!(builder.add_numeric_leaf(negated(negate, 1.0), &self.0), Ok(true))
+            }
+        }
+    )*};
 }
+expression_parts!(Expr<'a, D>, &'b Expr<'a, D>);
 
 macro_rules! scalar_parts {
     ($($scalar:ty),*) => {$(
