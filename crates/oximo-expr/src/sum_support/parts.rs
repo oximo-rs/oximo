@@ -25,6 +25,9 @@ fn negated(negate: bool, value: f64) -> f64 {
 
 /// One part of a fused sum-of-products body.
 pub trait Part<'a>: ProductOperand {
+    /// Whether the part is an integer, which the source operators add as one.
+    const INTEGER: bool = false;
+
     /// The arena of an expression part; `None` for numeric scalars.
     fn arena(&self) -> Option<&'a ExprArenaCell>;
 
@@ -104,8 +107,10 @@ macro_rules! expression_parts {
 expression_parts!(Expr<'a, D>, &'b Expr<'a, D>);
 
 macro_rules! scalar_parts {
-    ($($scalar:ty),*) => {$(
+    ($($scalar:ty => $integer:literal),*) => {$(
         impl<'a> Part<'a> for ProductValue<$scalar> {
+            const INTEGER: bool = $integer;
+
             fn arena(&self) -> Option<&'a ExprArenaCell> {
                 None
             }
@@ -125,7 +130,7 @@ macro_rules! scalar_parts {
         }
     )*};
 }
-scalar_parts!(f64, i32);
+scalar_parts!(f64 => false, i32 => true);
 
 /// The parts of one body, in source order.
 pub trait PartList: Sized {
@@ -138,6 +143,9 @@ pub trait PartList: Sized {
 
 /// Parts that can all be accumulated numerically.
 pub trait FusedParts<'a>: PartList {
+    /// Two leading integers add with integer overflow in the source
+    /// operators, so the body stays unfused.
+    const FUSIBLE: bool;
     fn arena(&self) -> Option<&'a ExprArenaCell>;
     fn in_arena(&self, arena: &'a ExprArenaCell) -> bool;
     fn accumulate(
@@ -159,6 +167,11 @@ macro_rules! part_tuples {
         }
 
         impl<'a, $($part: Part<'a>),+> FusedParts<'a> for ($($part,)+) {
+            const FUSIBLE: bool = {
+                let integers = [$($part::INTEGER),+];
+                !(integers[0] && integers[1])
+            };
+
             fn arena(&self) -> Option<&'a ExprArenaCell> {
                 None $(.or_else(|| self.$index.arena()))+
             }
@@ -216,8 +229,12 @@ pub fn parts_type<T>(_: PhantomData<T>, _: &T) {}
 pub trait SumPartsDispatch<T: PartList> {
     type Output<O>;
     fn fusible(self) -> bool;
-    fn sum_parts<O>(self, parts: T, signs: T::Signs, combine: fn(T::Originals) -> O)
-    -> Self::Output<O>;
+    fn sum_parts<O>(
+        self,
+        parts: T,
+        signs: T::Signs,
+        combine: fn(T::Originals) -> O,
+    ) -> Self::Output<O>;
     /// Wrap the value of the source operators applied one by one.
     fn unfused<O>(self, value: O) -> Self::Output<O>;
 }
@@ -225,7 +242,7 @@ pub trait SumPartsDispatch<T: PartList> {
 impl<'a, T: FusedParts<'a>> SumPartsDispatch<T> for &&PartsTag<T> {
     type Output<O> = FusedSum<T, O>;
     fn fusible(self) -> bool {
-        true
+        T::FUSIBLE
     }
     fn sum_parts<O>(
         self,
@@ -233,10 +250,10 @@ impl<'a, T: FusedParts<'a>> SumPartsDispatch<T> for &&PartsTag<T> {
         signs: T::Signs,
         combine: fn(T::Originals) -> O,
     ) -> FusedSum<T, O> {
-        FusedSum { parts, signs, combine }
+        FusedSum(Fused::Parts { parts, signs, combine })
     }
-    fn unfused<O>(self, _: O) -> FusedSum<T, O> {
-        unreachable!("fusible parts are always fused")
+    fn unfused<O>(self, value: O) -> FusedSum<T, O> {
+        FusedSum(Fused::Value(value))
     }
 }
 
@@ -259,15 +276,51 @@ impl<T: PartList> SumPartsDispatch<T> for &PartsTag<T> {
 }
 
 /// One iteration of a fused sum-of-products body.
-pub struct FusedSum<T: PartList, O> {
-    parts: T,
-    signs: T::Signs,
-    combine: fn(T::Originals) -> O,
+pub struct FusedSum<T: PartList, O>(Fused<T, O>);
+
+enum Fused<T: PartList, O> {
+    Parts {
+        parts: T,
+        signs: T::Signs,
+        combine: fn(T::Originals) -> O,
+    },
+    /// The source operators' value, for parts that do not fuse.
+    Value(O),
 }
 
-impl<T: PartList + std::fmt::Debug, O> std::fmt::Debug for FusedSum<T, O> {
+impl<T: PartList, O> FusedSum<T, O> {
+    fn into_value(self) -> O {
+        match self.0 {
+            Fused::Parts { parts, combine, .. } => combine(parts.materialize()),
+            Fused::Value(value) => value,
+        }
+    }
+}
+
+impl<'a, T: FusedParts<'a>, O: ExprInput<'a>> FusedSum<T, O> {
+    fn arena(&self) -> Option<&'a ExprArenaCell> {
+        match &self.0 {
+            Fused::Parts { parts, .. } => parts.arena(),
+            Fused::Value(value) => Some(value.as_expression().arena()),
+        }
+    }
+
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+        match &self.0 {
+            Fused::Parts { parts, .. } => parts.in_arena(arena),
+            Fused::Value(value) => std::ptr::eq(arena, value.as_expression().arena()),
+        }
+    }
+}
+
+impl<T: PartList + std::fmt::Debug, O: std::fmt::Debug> std::fmt::Debug for FusedSum<T, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FusedSum").field("parts", &self.parts).field("signs", &self.signs).finish()
+        match &self.0 {
+            Fused::Parts { parts, signs, .. } => {
+                f.debug_struct("FusedSum").field("parts", parts).field("signs", signs).finish()
+            }
+            Fused::Value(value) => f.debug_tuple("FusedSum").field(value).finish(),
+        }
     }
 }
 
@@ -337,7 +390,7 @@ where
     }
 
     fn push(buffer: &mut Self::Buffer, term: Self) {
-        let Some(arena) = buffer.arena.or_else(|| term.parts.arena()) else {
+        let Some(arena) = buffer.arena.or_else(|| term.arena()) else {
             debug_assert!(
                 false,
                 "a sum-of-products body yielding an expression has an expression part"
@@ -346,18 +399,21 @@ where
             return;
         };
         buffer.arena = Some(arena);
-        if !term.parts.in_arena(arena) {
+        if !term.in_arena(arena) {
             buffer.same_arena = false;
             return;
         }
 
-        let builder =
-            buffer.builder.get_or_insert_with(|| QuadraticBuilder::for_sum(arena, buffer.terms));
-        builder.begin_term();
-        let accepted = term.parts.accumulate(term.signs, builder, &mut buffer.coefficient_counts);
-        if builder.end_term(accepted) {
-            buffer.pending = true;
-            return;
+        if let Fused::Parts { parts, signs, .. } = &term.0 {
+            let builder = buffer
+                .builder
+                .get_or_insert_with(|| QuadraticBuilder::for_sum(arena, buffer.terms));
+            builder.begin_term();
+            let accepted = parts.accumulate(*signs, builder, &mut buffer.coefficient_counts);
+            if builder.end_term(accepted) {
+                buffer.pending = true;
+                return;
+            }
         }
 
         buffer.flush();
@@ -376,9 +432,7 @@ where
         );
         let Some(arena) = buffer.arena else {
             return Expr::__sum_terms(buffer.segments.into_iter().map(|segment| match segment {
-                Segment::Symbolic(term) => {
-                    (term.combine)(term.parts.materialize()).into_expression()
-                }
+                Segment::Symbolic(term) => term.into_value().into_expression(),
                 Segment::Numeric(_) => unreachable!("numeric segments need an arena"),
             }))
             .map(Expr::into_degree);
@@ -401,9 +455,7 @@ where
                     Segment::Numeric(terms) => {
                         Expr::<Dynamic>::build(arena, |arena| push_quadratic(arena, terms))
                     }
-                    Segment::Symbolic(term) => {
-                        (term.combine)(term.parts.materialize()).into_expression().into_dynamic()
-                    }
+                    Segment::Symbolic(term) => term.into_value().into_expression().into_dynamic(),
                 }),
             )
             .into_degree(),

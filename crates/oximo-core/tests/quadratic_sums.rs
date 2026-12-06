@@ -942,6 +942,19 @@ fn custom_part_operators_run_before_later_parts() {
 }
 
 #[test]
+fn leading_integer_parts_add_as_integers() {
+    let m = Model::new("integer parts");
+    variable!(m, x);
+    let (k, offset) = (1_i32, 2_i32);
+    let small = sum!(m, k + offset + x * x for _i in 0..2);
+    assert_eq!(value(&small, &[2.0]), 14.0);
+
+    let offset = i32::MAX;
+    let overflow = catch_unwind(AssertUnwindSafe(|| sum!(m, k + offset + x * x for _i in 0..1)));
+    assert_eq!(overflow.is_err(), cfg!(debug_assertions));
+}
+
+#[test]
 fn the_eager_limit_applies_per_addition_as_in_the_operators() {
     let m = Model::new("per addition");
     variable!(m, x[j in 0..24]);

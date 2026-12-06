@@ -22,8 +22,8 @@ mod product;
 #[doc(hidden)]
 pub use parts::{FusedSum, PartsTag, SumPartsDispatch, parts_tag, parts_tag_of, parts_type};
 pub use product::{
-    ProductOperand, ProductResult, ProductTag, ProductValue, SumProduct, finish_product, product_left_tag,
-    product_right_type, product_tag,
+    ProductOperand, ProductResult, ProductTag, ProductValue, SumProduct, finish_product,
+    product_left_tag, product_right_type, product_tag,
 };
 
 /// A term in an indexed sum, defining how it is evaluated and accumulated.
