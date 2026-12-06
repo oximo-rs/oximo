@@ -204,42 +204,68 @@ pub fn parts_tag<T>(_: &T) -> PartsTag<T> {
     PartsTag(PhantomData)
 }
 
+/// The tag of the parts type that `parts_type` records.
+pub fn parts_tag_of<T>(_: PhantomData<T>) -> PartsTag<T> {
+    PartsTag(PhantomData)
+}
+
+/// Record the parts type before the code that chooses how to evaluate them.
+pub fn parts_type<T>(_: PhantomData<T>, _: &T) {}
+
 /// Fuse the parts when all of them support it, else apply the source operators.
 pub trait SumPartsDispatch<T: PartList> {
-    type Output<F, O>;
-    fn sum_parts<F, O>(self, parts: T, signs: T::Signs, combine: F) -> Self::Output<F, O>
-    where
-        F: FnOnce(T::Originals) -> O;
+    type Output<O>;
+    fn fusible(self) -> bool;
+    fn sum_parts<O>(self, parts: T, signs: T::Signs, combine: fn(T::Originals) -> O)
+    -> Self::Output<O>;
+    /// Wrap the value of the source operators applied one by one.
+    fn unfused<O>(self, value: O) -> Self::Output<O>;
 }
 
 impl<'a, T: FusedParts<'a>> SumPartsDispatch<T> for &&PartsTag<T> {
-    type Output<F, O> = FusedSum<T, F>;
-    fn sum_parts<F, O>(self, parts: T, signs: T::Signs, combine: F) -> FusedSum<T, F>
-    where
-        F: FnOnce(T::Originals) -> O,
-    {
+    type Output<O> = FusedSum<T, O>;
+    fn fusible(self) -> bool {
+        true
+    }
+    fn sum_parts<O>(
+        self,
+        parts: T,
+        signs: T::Signs,
+        combine: fn(T::Originals) -> O,
+    ) -> FusedSum<T, O> {
         FusedSum { parts, signs, combine }
+    }
+    fn unfused<O>(self, _: O) -> FusedSum<T, O> {
+        unreachable!("fusible parts are always fused")
     }
 }
 
 impl<T: PartList> SumPartsDispatch<T> for &PartsTag<T> {
-    type Output<F, O> = ProductValue<O>;
-    fn sum_parts<F, O>(self, parts: T, _: T::Signs, combine: F) -> ProductValue<O>
-    where
-        F: FnOnce(T::Originals) -> O,
-    {
+    type Output<O> = ProductValue<O>;
+    fn fusible(self) -> bool {
+        false
+    }
+    fn sum_parts<O>(
+        self,
+        parts: T,
+        _: T::Signs,
+        combine: fn(T::Originals) -> O,
+    ) -> ProductValue<O> {
         ProductValue(combine(parts.materialize()))
+    }
+    fn unfused<O>(self, value: O) -> ProductValue<O> {
+        ProductValue(value)
     }
 }
 
 /// One iteration of a fused sum-of-products body.
-pub struct FusedSum<T: PartList, F> {
+pub struct FusedSum<T: PartList, O> {
     parts: T,
     signs: T::Signs,
-    combine: F,
+    combine: fn(T::Originals) -> O,
 }
 
-impl<T: PartList + std::fmt::Debug, F> std::fmt::Debug for FusedSum<T, F> {
+impl<T: PartList + std::fmt::Debug, O> std::fmt::Debug for FusedSum<T, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FusedSum").field("parts", &self.parts).field("signs", &self.signs).finish()
     }
@@ -273,18 +299,16 @@ impl<S> PartsBuffer<'_, S> {
     }
 }
 
-impl<'a, T, F, O> sealed::Term<'a> for FusedSum<T, F>
+impl<'a, T, O> sealed::Term<'a> for FusedSum<T, O>
 where
     T: FusedParts<'a>,
-    F: FnOnce(T::Originals) -> O,
     O: ExprInput<'a>,
 {
 }
 
-impl<'a, T, F, O> SumTerm<'a> for FusedSum<T, F>
+impl<'a, T, O> SumTerm<'a> for FusedSum<T, O>
 where
     T: FusedParts<'a>,
-    F: FnOnce(T::Originals) -> O,
     O: ExprInput<'a>,
 {
     type Degree = <O::Degree as Degree>::Computed;

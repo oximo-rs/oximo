@@ -908,6 +908,40 @@ fn custom_part_types_fall_back_to_their_own_operators() {
 }
 
 #[test]
+fn custom_part_operators_run_before_later_parts() {
+    use std::cell::Cell;
+
+    // `+ Mark` sets the flag that later parts read.
+    struct Mark<'f>(&'f Cell<f64>);
+    impl<'a> std::ops::Add<Mark<'_>> for Expr<'a, Quadratic> {
+        type Output = Expr<'a, Quadratic>;
+        fn add(self, mark: Mark<'_>) -> Expr<'a, Quadratic> {
+            mark.0.set(1.0);
+            self
+        }
+    }
+    struct Flags<'f>(&'f Cell<f64>);
+    impl std::ops::Index<usize> for Flags<'_> {
+        type Output = f64;
+        fn index(&self, _: usize) -> &f64 {
+            static VALUES: [f64; 2] = [0.0, 1.0];
+            &VALUES[usize::from(self.0.get() > 0.0)]
+        }
+    }
+
+    let m = Model::new("operator order");
+    variable!(m, x);
+    let flag = Cell::new(0.0);
+    let called = sum!(m, x * x + Mark(&flag) + flag.get() for _i in 0..1);
+    assert_eq!(value(&called, &[2.0]), 5.0);
+
+    flag.set(0.0);
+    let flags = Flags(&flag);
+    let indexed = sum!(m, x * x + Mark(&flag) + flags[0] for _i in 0..1);
+    assert_eq!(value(&indexed, &[2.0]), 5.0);
+}
+
+#[test]
 fn the_eager_limit_applies_per_addition_as_in_the_operators() {
     let m = Model::new("per addition");
     variable!(m, x[j in 0..24]);

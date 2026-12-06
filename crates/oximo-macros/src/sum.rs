@@ -601,10 +601,18 @@ fn is_inert(expr: &Expr) -> bool {
     }
 }
 
-/// Evaluate each part in source order, then fuse them when every part allows
-/// it, otherwise combine them with the source operators.
+/// Fuse the parts when their types all allow it. Otherwise apply the source
+/// operators, each before the next part is evaluated.
 fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
     let counter = std::cell::Cell::new(0);
+    let lowered = |part: &Expr| {
+        if product_parts(part).is_some() {
+            lower_product(part, root, product_count(part) <= 2, &counter, &|term| term)
+        } else {
+            let part = unparenthesized(part);
+            quote!(#root::__macro_support::ProductValue(#part))
+        }
+    };
     let names: Vec<_> = (0..parts.len())
         .map(|index| Ident::new(&format!("__oximo_part_{index}"), Span::mixed_site()))
         .collect();
@@ -620,30 +628,53 @@ fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
 
     let all = Ident::new("__oximo_parts", Span::mixed_site());
     let tag = Ident::new("__oximo_parts_tag", Span::mixed_site());
-    let mut expanded = quote! {
+    let witness = Ident::new("__oximo_parts_type", Span::mixed_site());
+    let fuse = Ident::new("__oximo_parts_fuse", Span::mixed_site());
+    let mut fused = quote! {
         match (#(#names,)*) {
             #all => {
+                #root::__macro_support::parts_type(#witness, &#all);
                 let #tag = #root::__macro_support::parts_tag(&#all);
                 (&&#tag).sum_parts(#all, [#(#signs),*], |(#(#names,)*)| #combine)
             }
         }
     };
-
     for (&(_, part), name) in parts.iter().zip(&names).rev() {
-        let lowered = if product_parts(part).is_some() {
-            lower_product(part, root, product_count(part) <= 2, &counter, &|term| term)
-        } else {
-            let part = unparenthesized(part);
-            quote!(#root::__macro_support::ProductValue(#part))
-        };
-        expanded = quote!(match #lowered { #name => #expanded });
+        let part = lowered(part);
+        fused = quote!(match #part { #name => #fused });
+    }
+
+    let total = Ident::new("__oximo_parts_total", Span::mixed_site());
+    let materialize = quote!(#root::__macro_support::ProductOperand::materialize);
+    let mut unfused = quote!();
+    for (index, &(negated, part)) in parts.iter().enumerate() {
+        let part = lowered(part);
+        unfused.extend(match (index, negated) {
+            (0, _) => quote!(let #total = #materialize(#part);),
+            (_, true) => quote!(let #total = #total - #materialize(#part);),
+            (_, false) => quote!(let #total = #total + #materialize(#part);),
+        });
     }
 
     quote! {{
         use #root::__macro_support::SumProduct as _;
         use #root::__macro_support::ProductResult as _;
         use #root::__macro_support::SumPartsDispatch as _;
-        #expanded
+        let #witness = ::core::marker::PhantomData;
+        let mut #fuse = ::core::option::Option::None;
+        loop {
+            match #fuse {
+                ::core::option::Option::Some(true) => break #fused,
+                ::core::option::Option::Some(false) => {
+                    let #tag = #root::__macro_support::parts_tag_of(#witness);
+                    break (&&#tag).unfused({ #unfused #total });
+                }
+                ::core::option::Option::None => {
+                    let #tag = #root::__macro_support::parts_tag_of(#witness);
+                    #fuse = ::core::option::Option::Some((&&#tag).fusible());
+                }
+            }
+        }
     }}
 }
 
