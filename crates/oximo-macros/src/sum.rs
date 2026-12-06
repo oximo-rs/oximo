@@ -516,7 +516,13 @@ fn fuse_product(body: &Expr, root: &TokenStream2) -> TokenStream2 {
         Expr::Group(expr) if expr.attrs.is_empty() => return fuse_product(&expr.expr, root),
         _ => {}
     }
-    if has_control_flow(body, true) || product_parts(body).is_none() {
+    if has_control_flow(body, true) {
+        return quote!(#body);
+    }
+    if let Some(parts) = sum_chain(body) {
+        return fuse_parts(&parts, root);
+    }
+    if product_parts(body).is_none() {
         return quote!(#body);
     }
 
@@ -527,6 +533,159 @@ fn fuse_product(body: &Expr, root: &TokenStream2) -> TokenStream2 {
         use #root::__macro_support::ProductResult as _;
         #expanded
     }}
+}
+
+/// Most parts a fused `+`/`-` body may have, while longer bodies stay unfused.
+const MAX_SUM_PARTS: usize = 8;
+
+/// Split a left-associative `p1 +- p2 +- ...` body with at least one product
+/// part into its parts.
+fn sum_chain(body: &Expr) -> Option<Vec<(bool, &Expr)>> {
+    let mut parts = Vec::new();
+    let mut current = body;
+    loop {
+        match current {
+            Expr::Paren(expr) if expr.attrs.is_empty() => current = &expr.expr,
+            Expr::Group(expr) if expr.attrs.is_empty() => current = &expr.expr,
+            Expr::Binary(expr)
+                if expr.attrs.is_empty()
+                    && matches!(expr.op, syn::BinOp::Add(_) | syn::BinOp::Sub(_)) =>
+            {
+                parts.push((matches!(expr.op, syn::BinOp::Sub(_)), &*expr.right));
+                current = &expr.left;
+            }
+            _ => {
+                parts.push((false, current));
+                break;
+            }
+        }
+    }
+
+    parts.reverse();
+    (parts.len() >= 2
+        && parts.len() <= MAX_SUM_PARTS
+        && parts.iter().any(|(_, part)| product_parts(part).is_some())
+        && parts.iter().skip(2).all(|(_, part)| is_inert(part)))
+    .then_some(parts)
+}
+
+/// Whether `expr` has no calls, blocks, macros, assignments or `&mut`, so it
+/// cannot mutate or move what an earlier part borrows.
+fn is_inert(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(_) | Expr::Path(_) => true,
+        Expr::Paren(e) => is_inert(&e.expr),
+        Expr::Group(e) => is_inert(&e.expr),
+        Expr::Field(e) => is_inert(&e.base),
+        Expr::Index(e) => is_inert(&e.expr) && is_inert(&e.index),
+        Expr::Reference(e) => e.mutability.is_none() && is_inert(&e.expr),
+        Expr::Unary(e) => is_inert(&e.expr),
+        Expr::Cast(e) => is_inert(&e.expr),
+        Expr::Binary(e) => {
+            !matches!(
+                e.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) && is_inert(&e.left)
+                && is_inert(&e.right)
+        }
+        _ => false,
+    }
+}
+
+/// Fuse the parts when their types all allow it. Otherwise apply the source
+/// operators, each before the next part is evaluated.
+fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
+    let counter = std::cell::Cell::new(0);
+    let lowered = |part: &Expr| {
+        if product_parts(part).is_some() {
+            lower_product(part, root, product_count(part) <= 2, &counter, &|term| term)
+        } else {
+            let part = unparenthesized(part);
+            quote!(#root::__macro_support::ProductValue(#part))
+        }
+    };
+    let names: Vec<_> = (0..parts.len())
+        .map(|index| Ident::new(&format!("__oximo_part_{index}"), Span::mixed_site()))
+        .collect();
+    let signs = parts.iter().map(|&(negated, _)| negated);
+    let mut combine = quote!();
+    for (index, (&(negated, _), name)) in parts.iter().zip(&names).enumerate() {
+        combine = match (index, negated) {
+            (0, _) => quote!(#name),
+            (_, true) => quote!(#combine - #name),
+            (_, false) => quote!(#combine + #name),
+        };
+    }
+
+    let all = Ident::new("__oximo_parts", Span::mixed_site());
+    let tag = Ident::new("__oximo_parts_tag", Span::mixed_site());
+    let witness = Ident::new("__oximo_parts_type", Span::mixed_site());
+    let fuse = Ident::new("__oximo_parts_fuse", Span::mixed_site());
+    let mut fused = quote! {
+        match (#(#names,)*) {
+            #all => {
+                #root::__macro_support::parts_type(#witness, &#all);
+                let #tag = #root::__macro_support::parts_tag(&#all);
+                (&&#tag).sum_parts(#all, [#(#signs),*], |(#(#names,)*)| #combine)
+            }
+        }
+    };
+    for (&(_, part), name) in parts.iter().zip(&names).rev() {
+        let part = lowered(part);
+        fused = quote!(match #part { #name => #fused });
+    }
+
+    let total = Ident::new("__oximo_parts_total", Span::mixed_site());
+    let materialize = quote!(#root::__macro_support::ProductOperand::materialize);
+    let mut unfused = quote!(#total);
+    for (index, &(negated, part)) in parts.iter().enumerate().rev() {
+        let part = lowered(part);
+        let value = match (index, negated) {
+            (0, _) => quote!(#materialize(#part)),
+            (_, true) => quote!(#total - #materialize(#part)),
+            (_, false) => quote!(#total + #materialize(#part)),
+        };
+        unfused = quote!(match #value { #total => #unfused });
+    }
+
+    quote! {{
+        use #root::__macro_support::SumProduct as _;
+        use #root::__macro_support::ProductResult as _;
+        use #root::__macro_support::SumPartsDispatch as _;
+        let #witness = ::core::marker::PhantomData;
+        let mut #fuse = ::core::option::Option::None;
+        loop {
+            match #fuse {
+                ::core::option::Option::Some(true) => break #fused,
+                ::core::option::Option::Some(false) => {
+                    let #tag = #root::__macro_support::parts_tag_of(#witness);
+                    break (&&#tag).unfused(#unfused);
+                }
+                ::core::option::Option::None => {
+                    let #tag = #root::__macro_support::parts_tag_of(#witness);
+                    #fuse = ::core::option::Option::Some((&&#tag).fusible());
+                }
+            }
+        }
+    }}
+}
+
+/// Drop grouping that would become redundant inside a call argument.
+fn unparenthesized(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(inner) if inner.attrs.is_empty() => unparenthesized(&inner.expr),
+        Expr::Group(inner) if inner.attrs.is_empty() => unparenthesized(&inner.expr),
+        _ => expr,
+    }
 }
 
 fn product_parts(body: &Expr) -> Option<(&Expr, &Expr)> {

@@ -62,7 +62,7 @@ impl QuadraticTerms {
         for (a, b, c) in quadratic {
             acc.add_quadratic(a, b, c)?;
         }
-        Ok(acc.finish())
+        Ok(acc.into_terms())
     }
 
     /// Import full lower-triangle Hessian entries explicitly.

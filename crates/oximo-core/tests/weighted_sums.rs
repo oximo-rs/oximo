@@ -1,7 +1,7 @@
 #![expect(clippy::float_cmp, reason = "exact coefficients and preserved IEEE arithmetic")]
 
 use std::cell::{Cell, RefCell};
-use std::ops::Mul;
+use std::ops::{Add, Mul};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oximo_core::prelude::*;
@@ -135,6 +135,34 @@ fn custom_multiplication_runs_before_scrutinee_guards_drop() {
     assert_eq!(*events.borrow(), expected);
     assert!(!alive.get());
     assert_eq!(value(&left, &[3.0]), value(&right, &[3.0]));
+}
+
+#[test]
+fn custom_inputs_keep_their_own_addition_in_fused_bodies() {
+    #[derive(Clone, Copy)]
+    struct Doubled<'e, 'a>(&'e Expr<'a, Affine>);
+
+    impl<'a> ExprInput<'a> for Doubled<'_, 'a> {
+        type Degree = Affine;
+        fn as_expression(&self) -> &Expr<'a, Affine> {
+            self.0
+        }
+    }
+
+    // A custom `+` that doubles its own operand.
+    impl<'a, R: Into<Expr<'a, Affine>>> Add<R> for Doubled<'_, 'a> {
+        type Output = Expr<'a, Affine>;
+        fn add(self, other: R) -> Self::Output {
+            2.0 * self.0 + other.into()
+        }
+    }
+
+    let m = Model::new("custom input addition");
+
+    variable!(m, x);
+    let base = 1.0 * x;
+    let total = sum!(m, Doubled(&base) + 3.0 * x for _i in 0..2);
+    assert_eq!(value(&total, &[1.0]), 10.0);
 }
 
 #[test]
