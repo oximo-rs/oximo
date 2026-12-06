@@ -1,0 +1,377 @@
+//! Sum-of-products bodies (`p1 +- p2 +- ...`) accumulated term by term.
+//!
+//! Parts are accumulated in a per-term buffer and merged once.
+//! Terms that cannot be folded numerically remain symbolic and are built
+//! using the source operators. This includes parameters, nonlinear or
+//! compound parts, and additions exceeding `MAX_EAGER_COEFFICIENTS`.
+
+use std::marker::PhantomData;
+
+use rustc_hash::FxHashMap;
+
+use super::product::{Expansion, ProductOperand, ProductValue, QuadraticProduct};
+use super::{SumTerm, WeightedTerm, sealed};
+use crate::quadratic_builder::push_quadratic;
+use crate::{
+    Degree, Dynamic, Expr, ExprArenaCell, ExprId, ExprInput, ExpressionDegree, QuadraticBuilder,
+    QuadraticTerms,
+};
+
+type Counts = FxHashMap<ExprId, Option<usize>>;
+
+fn negated(negate: bool, value: f64) -> f64 {
+    if negate { -value } else { value }
+}
+
+/// One part of a fused sum-of-products body.
+pub trait Part<'a>: ProductOperand {
+    /// The arena of an expression part; `None` for numeric scalars.
+    fn arena(&self) -> Option<&'a ExprArenaCell>;
+
+    /// Whether every expression this part holds belongs to `arena`.
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool;
+
+    /// Add `self`, or `-self` when `negate`, to the builder's current term,
+    /// or report that the part must stay symbolic.
+    fn accumulate(
+        &self,
+        negate: bool,
+        builder: &mut QuadraticBuilder<'a>,
+        counts: &mut Counts,
+    ) -> bool;
+}
+
+impl<'a, D: ExpressionDegree> Part<'a> for QuadraticProduct<'a, D> {
+    fn arena(&self) -> Option<&'a ExprArenaCell> {
+        Some(self.left.arena())
+    }
+
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+        std::ptr::eq(arena, self.left.arena()) && std::ptr::eq(arena, self.right.arena())
+    }
+
+    fn accumulate(
+        &self,
+        negate: bool,
+        builder: &mut QuadraticBuilder<'a>,
+        counts: &mut Counts,
+    ) -> bool {
+        matches!(self.expansion(counts), Expansion::Numeric)
+            && builder.add_product(negated(negate, self.weight), &self.left, &self.right).is_ok()
+    }
+}
+
+impl<'a, D: Degree> Part<'a> for WeightedTerm<'a, D> {
+    fn arena(&self) -> Option<&'a ExprArenaCell> {
+        Some(self.expression.arena())
+    }
+
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+        std::ptr::eq(arena, self.expression.arena())
+    }
+
+    fn accumulate(&self, negate: bool, builder: &mut QuadraticBuilder<'a>, _: &mut Counts) -> bool {
+        matches!(
+            builder.add_numeric_leaf(negated(negate, self.coefficient), &self.expression),
+            Ok(true)
+        )
+    }
+}
+
+impl<'a, T: ExprInput<'a>> Part<'a> for ProductValue<T> {
+    fn arena(&self) -> Option<&'a ExprArenaCell> {
+        Some(self.0.as_expression().arena())
+    }
+
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+        std::ptr::eq(arena, self.0.as_expression().arena())
+    }
+
+    fn accumulate(&self, negate: bool, builder: &mut QuadraticBuilder<'a>, _: &mut Counts) -> bool {
+        matches!(builder.add_numeric_leaf(negated(negate, 1.0), self.0.as_expression()), Ok(true))
+    }
+}
+
+macro_rules! scalar_parts {
+    ($($scalar:ty),*) => {$(
+        impl<'a> Part<'a> for ProductValue<$scalar> {
+            fn arena(&self) -> Option<&'a ExprArenaCell> {
+                None
+            }
+
+            fn in_arena(&self, _: &'a ExprArenaCell) -> bool {
+                true
+            }
+
+            fn accumulate(
+                &self,
+                negate: bool,
+                builder: &mut QuadraticBuilder<'a>,
+                _: &mut Counts,
+            ) -> bool {
+                builder.add_constant(negated(negate, f64::from(self.0))).is_ok()
+            }
+        }
+    )*};
+}
+scalar_parts!(f64, i32);
+
+/// The parts of one body, in source order.
+pub trait PartList: Sized {
+    /// The parts as their source operator operands.
+    type Originals;
+    /// Whether each part is subtracted.
+    type Signs: Copy + std::fmt::Debug;
+    fn materialize(self) -> Self::Originals;
+}
+
+/// Parts that can all be accumulated numerically.
+pub trait FusedParts<'a>: PartList {
+    fn arena(&self) -> Option<&'a ExprArenaCell>;
+    fn in_arena(&self, arena: &'a ExprArenaCell) -> bool;
+    fn accumulate(
+        &self,
+        signs: Self::Signs,
+        builder: &mut QuadraticBuilder<'a>,
+        counts: &mut Counts,
+    ) -> bool;
+}
+
+macro_rules! part_tuples {
+    ($len:literal; $($part:ident $index:tt),+) => {
+        impl<$($part: ProductOperand),+> PartList for ($($part,)+) {
+            type Originals = ($($part::Original,)+);
+            type Signs = [bool; $len];
+            fn materialize(self) -> Self::Originals {
+                ($(self.$index.materialize(),)+)
+            }
+        }
+
+        impl<'a, $($part: Part<'a>),+> FusedParts<'a> for ($($part,)+) {
+            fn arena(&self) -> Option<&'a ExprArenaCell> {
+                None $(.or_else(|| self.$index.arena()))+
+            }
+
+            fn in_arena(&self, arena: &'a ExprArenaCell) -> bool {
+                true $(&& self.$index.in_arena(arena))+
+            }
+
+            fn accumulate(
+                &self,
+                signs: [bool; $len],
+                builder: &mut QuadraticBuilder<'a>,
+                counts: &mut Counts,
+            ) -> bool {
+                $(
+                    // Every `+` after the first part must fit the eager limit.
+                    let mark = if $index == 0 { None } else { builder.begin_part() };
+                    if ($index != 0 && mark.is_none())
+                        || !self.$index.accumulate(signs[$index], builder, counts)
+                        || mark.is_some_and(|mark| !builder.part_fits(mark))
+                    {
+                        return false;
+                    }
+                )+
+                true
+            }
+        }
+    };
+}
+part_tuples!(2; A 0, B 1);
+part_tuples!(3; A 0, B 1, C 2);
+part_tuples!(4; A 0, B 1, C 2, D 3);
+part_tuples!(5; A 0, B 1, C 2, D 3, E 4);
+part_tuples!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+part_tuples!(7; A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+part_tuples!(8; A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+/// A type-only receiver for autoref dispatch at the macro call site.
+#[derive(Debug)]
+pub struct PartsTag<T>(PhantomData<fn(T)>);
+
+pub fn parts_tag<T>(_: &T) -> PartsTag<T> {
+    PartsTag(PhantomData)
+}
+
+/// Fuse the parts when all of them support it, else apply the source operators.
+pub trait SumPartsDispatch<T: PartList> {
+    type Output<F, O>;
+    fn sum_parts<F, O>(self, parts: T, signs: T::Signs, combine: F) -> Self::Output<F, O>
+    where
+        F: FnOnce(T::Originals) -> O;
+}
+
+impl<'a, T: FusedParts<'a>> SumPartsDispatch<T> for &&PartsTag<T> {
+    type Output<F, O> = FusedSum<T, F>;
+    fn sum_parts<F, O>(self, parts: T, signs: T::Signs, combine: F) -> FusedSum<T, F>
+    where
+        F: FnOnce(T::Originals) -> O,
+    {
+        FusedSum { parts, signs, combine }
+    }
+}
+
+impl<T: PartList> SumPartsDispatch<T> for &PartsTag<T> {
+    type Output<F, O> = ProductValue<O>;
+    fn sum_parts<F, O>(self, parts: T, _: T::Signs, combine: F) -> ProductValue<O>
+    where
+        F: FnOnce(T::Originals) -> O,
+    {
+        ProductValue(combine(parts.materialize()))
+    }
+}
+
+/// One iteration of a fused sum-of-products body.
+pub struct FusedSum<T: PartList, F> {
+    parts: T,
+    signs: T::Signs,
+    combine: F,
+}
+
+impl<T: PartList + std::fmt::Debug, F> std::fmt::Debug for FusedSum<T, F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FusedSum").field("parts", &self.parts).field("signs", &self.signs).finish()
+    }
+}
+
+#[derive(Debug)]
+enum Segment<S> {
+    Numeric(QuadraticTerms),
+    Symbolic(S),
+}
+
+/// Numeric terms stream into one builder while others become ordered segments.
+#[derive(Debug)]
+pub struct PartsBuffer<'a, S> {
+    arena: Option<&'a ExprArenaCell>,
+    anchored: bool,
+    same_arena: bool,
+    builder: Option<QuadraticBuilder<'a>>,
+    pending: bool,
+    segments: Vec<Segment<S>>,
+    coefficient_counts: Counts,
+    terms: usize,
+}
+
+impl<S> PartsBuffer<'_, S> {
+    fn flush(&mut self) {
+        if self.pending {
+            self.segments.push(Segment::Numeric(self.builder.as_mut().unwrap().build_terms()));
+            self.pending = false;
+        }
+    }
+}
+
+impl<'a, T, F, O> sealed::Term<'a> for FusedSum<T, F>
+where
+    T: FusedParts<'a>,
+    F: FnOnce(T::Originals) -> O,
+    O: ExprInput<'a>,
+{
+}
+
+impl<'a, T, F, O> SumTerm<'a> for FusedSum<T, F>
+where
+    T: FusedParts<'a>,
+    F: FnOnce(T::Originals) -> O,
+    O: ExprInput<'a>,
+{
+    type Degree = <O::Degree as Degree>::Computed;
+    type Buffer = PartsBuffer<'a, Self>;
+    type Evaluated = Self;
+
+    fn evaluate(self) -> Self {
+        self
+    }
+
+    fn buffer(arena: Option<&'a ExprArenaCell>, terms: usize) -> Self::Buffer {
+        PartsBuffer {
+            arena,
+            anchored: arena.is_some(),
+            same_arena: true,
+            builder: None,
+            pending: false,
+            segments: Vec::new(),
+            coefficient_counts: FxHashMap::default(),
+            terms,
+        }
+    }
+
+    fn reserve(buffer: &mut Self::Buffer, additional: usize) {
+        buffer.terms = buffer.terms.max(additional);
+    }
+
+    fn push(buffer: &mut Self::Buffer, term: Self) {
+        let Some(arena) = buffer.arena.or_else(|| term.parts.arena()) else {
+            debug_assert!(
+                false,
+                "a sum-of-products body yielding an expression has an expression part"
+            );
+            buffer.segments.push(Segment::Symbolic(term));
+            return;
+        };
+        buffer.arena = Some(arena);
+        if !term.parts.in_arena(arena) {
+            buffer.same_arena = false;
+            return;
+        }
+
+        let builder =
+            buffer.builder.get_or_insert_with(|| QuadraticBuilder::for_sum(arena, buffer.terms));
+        builder.begin_term();
+        let accepted = term.parts.accumulate(term.signs, builder, &mut buffer.coefficient_counts);
+        if builder.end_term(accepted) {
+            buffer.pending = true;
+            return;
+        }
+
+        buffer.flush();
+        buffer.segments.push(Segment::Symbolic(term));
+    }
+
+    fn finish(mut buffer: Self::Buffer) -> Option<Expr<'a, Self::Degree>> {
+        assert!(
+            buffer.same_arena,
+            "{}",
+            if buffer.anchored {
+                "sum! terms belong to a different model"
+            } else {
+                "expressions belong to different arenas"
+            }
+        );
+        let Some(arena) = buffer.arena else {
+            return Expr::__sum_terms(buffer.segments.into_iter().map(|segment| match segment {
+                Segment::Symbolic(term) => {
+                    (term.combine)(term.parts.materialize()).into_expression()
+                }
+                Segment::Numeric(_) => unreachable!("numeric segments need an arena"),
+            }))
+            .map(Expr::into_degree);
+        };
+        if buffer.segments.is_empty() {
+            return Some(
+                buffer
+                    .builder
+                    .unwrap_or_else(|| QuadraticBuilder::new(arena))
+                    .build()
+                    .into_degree(),
+            );
+        }
+        buffer.flush();
+
+        Some(
+            Expr::__sum_terms_in(
+                arena,
+                buffer.segments.into_iter().map(|segment| match segment {
+                    Segment::Numeric(terms) => {
+                        Expr::<Dynamic>::build(arena, |arena| push_quadratic(arena, terms))
+                    }
+                    Segment::Symbolic(term) => {
+                        (term.combine)(term.parts.materialize()).into_expression().into_dynamic()
+                    }
+                }),
+            )
+            .into_degree(),
+        )
+    }
+}

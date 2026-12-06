@@ -17,7 +17,10 @@ mod sealed {
     pub trait Product<L, R> {}
 }
 
+mod parts;
 mod product;
+#[doc(hidden)]
+pub use parts::{FusedSum, PartsTag, SumPartsDispatch, parts_tag};
 pub use product::{
     ProductResult, ProductTag, ProductValue, SumProduct, finish_product, product_left_tag,
     product_right_type, product_tag,

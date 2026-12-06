@@ -516,7 +516,13 @@ fn fuse_product(body: &Expr, root: &TokenStream2) -> TokenStream2 {
         Expr::Group(expr) if expr.attrs.is_empty() => return fuse_product(&expr.expr, root),
         _ => {}
     }
-    if has_control_flow(body, true) || product_parts(body).is_none() {
+    if has_control_flow(body, true) {
+        return quote!(#body);
+    }
+    if let Some(parts) = sum_chain(body) {
+        return fuse_parts(&parts, root);
+    }
+    if product_parts(body).is_none() {
         return quote!(#body);
     }
 
@@ -527,6 +533,94 @@ fn fuse_product(body: &Expr, root: &TokenStream2) -> TokenStream2 {
         use #root::__macro_support::ProductResult as _;
         #expanded
     }}
+}
+
+/// Most parts a fused `+`/`-` body may have, while longer bodies stay unfused.
+const MAX_SUM_PARTS: usize = 8;
+
+/// Split a left-associative `p1 +- p2 +- ...` body with at least one product
+/// part into its parts.
+fn sum_chain(body: &Expr) -> Option<Vec<(bool, &Expr)>> {
+    let mut parts = Vec::new();
+    let mut current = body;
+    loop {
+        match current {
+            Expr::Paren(expr) if expr.attrs.is_empty() => current = &expr.expr,
+            Expr::Group(expr) if expr.attrs.is_empty() => current = &expr.expr,
+            Expr::Binary(expr)
+                if expr.attrs.is_empty()
+                    && matches!(expr.op, syn::BinOp::Add(_) | syn::BinOp::Sub(_)) =>
+            {
+                parts.push((matches!(expr.op, syn::BinOp::Sub(_)), &*expr.right));
+                current = &expr.left;
+            }
+            _ => {
+                parts.push((false, current));
+                break;
+            }
+        }
+    }
+
+    parts.reverse();
+    (parts.len() >= 2
+        && parts.len() <= MAX_SUM_PARTS
+        && parts.iter().any(|(_, part)| product_parts(part).is_some()))
+    .then_some(parts)
+}
+
+/// Evaluate each part in source order, then fuse them when every part allows
+/// it, otherwise combine them with the source operators.
+fn fuse_parts(parts: &[(bool, &Expr)], root: &TokenStream2) -> TokenStream2 {
+    let counter = std::cell::Cell::new(0);
+    let names: Vec<_> = (0..parts.len())
+        .map(|index| Ident::new(&format!("__oximo_part_{index}"), Span::mixed_site()))
+        .collect();
+    let signs = parts.iter().map(|&(negated, _)| negated);
+    let mut combine = quote!();
+    for (index, (&(negated, _), name)) in parts.iter().zip(&names).enumerate() {
+        combine = match (index, negated) {
+            (0, _) => quote!(#name),
+            (_, true) => quote!(#combine - #name),
+            (_, false) => quote!(#combine + #name),
+        };
+    }
+
+    let all = Ident::new("__oximo_parts", Span::mixed_site());
+    let tag = Ident::new("__oximo_parts_tag", Span::mixed_site());
+    let mut expanded = quote! {
+        match (#(#names,)*) {
+            #all => {
+                let #tag = #root::__macro_support::parts_tag(&#all);
+                (&&#tag).sum_parts(#all, [#(#signs),*], |(#(#names,)*)| #combine)
+            }
+        }
+    };
+
+    for (&(_, part), name) in parts.iter().zip(&names).rev() {
+        let lowered = if product_parts(part).is_some() {
+            lower_product(part, root, product_count(part) <= 2, &counter, &|term| term)
+        } else {
+            let part = unparenthesized(part);
+            quote!(#root::__macro_support::ProductValue(#part))
+        };
+        expanded = quote!(match #lowered { #name => #expanded });
+    }
+
+    quote! {{
+        use #root::__macro_support::SumProduct as _;
+        use #root::__macro_support::ProductResult as _;
+        use #root::__macro_support::SumPartsDispatch as _;
+        #expanded
+    }}
+}
+
+/// Drop grouping that would become redundant inside a call argument.
+fn unparenthesized(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Paren(inner) if inner.attrs.is_empty() => unparenthesized(&inner.expr),
+        Expr::Group(inner) if inner.attrs.is_empty() => unparenthesized(&inner.expr),
+        _ => expr,
+    }
 }
 
 fn product_parts(body: &Expr) -> Option<(&Expr, &Expr)> {

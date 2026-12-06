@@ -246,7 +246,7 @@ enum Order {
 }
 
 #[derive(Debug)]
-enum Expansion {
+pub(super) enum Expansion {
     Numeric,
     Factored,
     Oversized,
@@ -255,9 +255,9 @@ enum Expansion {
 /// Two affine factors, with the source grouping retained for symbolic fallback.
 #[derive(Debug)]
 pub struct QuadraticProduct<'a, D: ExpressionDegree> {
-    left: Expr<'a, Affine>,
-    right: Expr<'a, Affine>,
-    weight: f64,
+    pub(super) left: Expr<'a, Affine>,
+    pub(super) right: Expr<'a, Affine>,
+    pub(super) weight: f64,
     order: Order,
     degree: PhantomData<D>,
 }
@@ -326,7 +326,7 @@ impl<D: ExpressionDegree> QuadraticProduct<'_, D> {
         })
     }
 
-    fn expansion(&self, counts: &mut FxHashMap<ExprId, Option<usize>>) -> Expansion {
+    pub(super) fn expansion(&self, counts: &mut FxHashMap<ExprId, Option<usize>>) -> Expansion {
         if self.left.cached_var_id().is_some() && self.right.cached_var_id().is_some() {
             return Expansion::Numeric;
         }
@@ -702,7 +702,7 @@ pub struct QuadraticBuffer<'a, D: ExpressionDegree> {
     pending: bool,
     segments: Vec<Segment<'a, D>>,
     coefficient_counts: FxHashMap<ExprId, Option<usize>>,
-    remaining_hint: usize,
+    terms: usize,
 }
 
 impl<'a, D: ExpressionDegree> QuadraticBuffer<'a, D> {
@@ -725,7 +725,7 @@ impl<'a, D: ExpressionDegree> SumTerm<'a> for QuadraticProduct<'a, D> {
         self
     }
 
-    fn buffer(arena: Option<&'a ExprArenaCell>, capacity: usize) -> Self::Buffer {
+    fn buffer(arena: Option<&'a ExprArenaCell>, terms: usize) -> Self::Buffer {
         QuadraticBuffer {
             arena,
             anchored: arena.is_some(),
@@ -734,16 +734,15 @@ impl<'a, D: ExpressionDegree> SumTerm<'a> for QuadraticProduct<'a, D> {
             pending: false,
             segments: Vec::new(),
             coefficient_counts: FxHashMap::default(),
-            remaining_hint: capacity,
+            terms,
         }
     }
 
     fn reserve(buffer: &mut Self::Buffer, additional: usize) {
-        buffer.remaining_hint = buffer.remaining_hint.max(additional);
+        buffer.terms = buffer.terms.max(additional);
     }
 
     fn push(buffer: &mut Self::Buffer, term: Self) {
-        buffer.remaining_hint = buffer.remaining_hint.saturating_sub(1);
         let arena = *buffer.arena.get_or_insert(term.left.arena());
         if !std::ptr::eq(arena, term.left.arena()) || !std::ptr::eq(arena, term.right.arena()) {
             buffer.same_arena = false;
@@ -756,8 +755,8 @@ impl<'a, D: ExpressionDegree> SumTerm<'a> for QuadraticProduct<'a, D> {
         if matches!(expansion, Expansion::Numeric)
             && buffer
                 .builder
-                .get_or_insert_with(|| QuadraticBuilder::new(arena))
-                .add_product_for_sum(term.weight, &term.left, &term.right, buffer.remaining_hint)
+                .get_or_insert_with(|| QuadraticBuilder::for_sum(arena, buffer.terms))
+                .add_product(term.weight, &term.left, &term.right)
                 .is_ok()
         {
             buffer.pending = true;
@@ -831,11 +830,9 @@ mod tests {
     }
 
     #[test]
-    fn hints_are_lazy_max_combined_and_consumed_by_every_input() {
+    fn buffers_are_lazy_and_reject_foreign_terms_after_every_input() {
         let arena = ExprArenaCell::new(ExprArena::new());
-        let mut buffer = QuadraticProduct::<Quadratic>::buffer(Some(&arena), usize::MAX);
-        QuadraticProduct::reserve(&mut buffer, 10);
-        assert_eq!(buffer.remaining_hint, usize::MAX);
+        let buffer = QuadraticProduct::<Quadratic>::buffer(Some(&arena), usize::MAX);
         assert!(buffer.builder.is_none());
         assert_eq!(buffer.segments.capacity(), 0);
         assert_eq!(buffer.coefficient_counts.capacity(), 0);
@@ -845,32 +842,16 @@ mod tests {
 
         let x = factor(&arena, 0, 1);
         let mut buffer = QuadraticProduct::buffer(Some(&arena), 2);
-        QuadraticProduct::reserve(&mut buffer, 3);
-        QuadraticProduct::reserve(&mut buffer, 2);
-        assert_eq!(buffer.remaining_hint, 3);
-
         QuadraticProduct::push(&mut buffer, product(x.clone(), x.clone()));
-        assert_eq!(buffer.remaining_hint, 2);
-
-        QuadraticProduct::reserve(&mut buffer, 3);
-        QuadraticProduct::reserve(&mut buffer, 2);
-        assert_eq!(buffer.remaining_hint, 3, "later reservations also combine by max");
         assert!(buffer.pending);
 
         let oversized = factor(&arena, 1, 33);
         QuadraticProduct::push(&mut buffer, product(x.clone(), oversized));
-        assert_eq!(buffer.remaining_hint, 2);
 
         let other = ExprArenaCell::new(ExprArena::new());
         let foreign = factor(&other, 0, 1);
         QuadraticProduct::push(&mut buffer, product(x.clone(), foreign));
-        assert_eq!(buffer.remaining_hint, 1);
-
-        QuadraticProduct::push(&mut buffer, product(x.clone(), x.clone()));
-        assert_eq!(buffer.remaining_hint, 0);
-
         QuadraticProduct::push(&mut buffer, product(x.clone(), x));
-        assert_eq!(buffer.remaining_hint, 0);
         assert!(!buffer.same_arena);
     }
 

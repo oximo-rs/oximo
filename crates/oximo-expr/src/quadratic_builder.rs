@@ -59,16 +59,63 @@ pub struct QuadraticBuilder<'a> {
     arena: &'a ExprArenaCell,
     coefficients: Accumulator,
     scratch: Accumulator,
+    term: Accumulator,
+    in_term: bool,
     square_scratch: Vec<f64>,
 }
 
 /// Coefficients are accumulated in polynomial units, including subnormal diagonals.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Accumulator {
-    pub(crate) linear: FxHashMap<VarId, f64>,
-    pub(crate) quadratic: FxHashMap<(VarId, VarId), f64>,
+    pub(crate) linear: Buffer<(VarId, f64)>,
+    pub(crate) quadratic: Buffer<(VarId, VarId, f64)>,
     pub(crate) constant: f64,
 }
+
+/// A coefficient buffer.
+///
+/// Entries are appended and merged by stable sorting, preserving insertion
+/// order for equal keys. Keys in `slots` are updated in place. Other keys are
+/// appended and merged at the next compaction.
+#[derive(Clone, Debug)]
+pub(crate) struct Buffer<T: Entry> {
+    entries: Vec<T>,
+    compacted: usize,
+    /// `sum(|c|)` bound.
+    magnitude: f64,
+    slots: FxHashMap<T::Key, f64>,
+    exact: bool,
+    initial: usize,
+    index_pending: bool,
+    /// Compactions since the buffer was cleared.
+    compactions: u32,
+}
+
+impl<T: Entry> Default for Buffer<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            compacted: 0,
+            magnitude: 0.0,
+            slots: FxHashMap::default(),
+            exact: false,
+            initial: 0,
+            index_pending: false,
+            compactions: 0,
+        }
+    }
+}
+
+/// Read access to lengths and capacity.
+impl<T: Entry> std::ops::Deref for Buffer<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        &self.entries
+    }
+}
+
+/// Compact once a buffer has at least this many raw entries and has doubled.
+const COMPACT_THRESHOLD: usize = 64;
 
 fn checked(value: f64, error: QuadraticBuildError) -> Result<f64, QuadraticBuildError> {
     if value.is_finite() { Ok(value) } else { Err(error) }
@@ -93,142 +140,413 @@ fn triangular_len(n: usize) -> Option<usize> {
     if n.is_multiple_of(2) { (n / 2).checked_mul(next) } else { n.checked_mul(next / 2) }
 }
 
-/// Look ahead only after stored support grows to fill a map.
-#[inline]
-fn reserve_sum_coefficients<K: Eq + std::hash::Hash>(
-    coefficients: &mut FxHashMap<K, f64>,
-    previous_len: usize,
-    remaining_hint: usize,
-) {
-    let len = coefficients.len();
-    if len > previous_len && len >= 16 && len == coefficients.capacity() {
-        let additional = remaining_hint.min(len.saturating_mul(3)).min(256);
+/// The open term's state before a part, for [`QuadraticBuilder::part_fits`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PartMark {
+    lengths: (usize, usize),
+    compactions: (u32, u32),
+}
 
-        // Ordinary geometric growth covers smaller req.
-        if additional > len {
-            coefficients.reserve(additional);
-        }
+/// One coefficient entry with its key order and value access.
+pub(crate) trait Entry: Copy {
+    type Key: Ord + Copy + std::hash::Hash + std::fmt::Debug;
+    fn key(&self) -> Self::Key;
+    fn coefficient(&self) -> f64;
+    fn value(&mut self) -> &mut f64;
+}
+
+impl Entry for (VarId, f64) {
+    type Key = u32;
+    #[inline]
+    fn key(&self) -> u32 {
+        self.0.0
+    }
+
+    #[inline]
+    fn coefficient(&self) -> f64 {
+        self.1
+    }
+
+    #[inline]
+    fn value(&mut self) -> &mut f64 {
+        &mut self.1
     }
 }
 
-fn finish_coefficients<K, T>(
-    coefficients: &mut FxHashMap<K, f64>,
-    map_entry: impl FnMut((K, f64)) -> T,
-) -> Vec<T> {
-    if coefficients.len() < coefficients.capacity() / 4 || coefficients.values().any(|&c| c == 0.0)
-    {
-        coefficients.drain().filter(|(_, c)| *c != 0.0).map(map_entry).collect()
-    } else {
-        coefficients.drain().map(map_entry).collect()
+impl Entry for (VarId, VarId, f64) {
+    type Key = (u32, u32);
+    #[inline]
+    fn key(&self) -> (u32, u32) {
+        (self.1.0, self.0.0)
+    }
+
+    #[inline]
+    fn coefficient(&self) -> f64 {
+        self.2
+    }
+
+    #[inline]
+    fn value(&mut self) -> &mut f64 {
+        &mut self.2
+    }
+}
+
+impl<T: Entry> Buffer<T> {
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+    }
+
+    /// Allocate the expected capacity at once.
+    fn reserve_initial(&mut self) {
+        if self.entries.capacity() == 0 {
+            self.entries.reserve(self.initial);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.compacted = 0;
+        self.magnitude = 0.0;
+        self.slots.clear();
+        self.exact = false;
+        self.index_pending = false;
+        self.compactions = 0;
+    }
+
+    /// Add a nonzero, finite entry.
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
+    fn add(&mut self, entry: T, periodic: bool) -> Result<(), QuadraticBuildError> {
+        let magnitude = self.magnitude + entry.coefficient().abs();
+        if !magnitude.is_finite() {
+            return self.add_exact(entry, periodic);
+        }
+
+        self.magnitude = magnitude;
+        if !self.add_indexed(entry) {
+            self.push(entry, periodic);
+        }
+
+        Ok(())
+    }
+
+    /// Add `entry` in place if its key is indexed.
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
+    fn add_indexed(&mut self, entry: T) -> bool {
+        if self.slots.is_empty() {
+            if !self.index_pending {
+                return false;
+            }
+            self.index();
+        }
+
+        match self.slots.get_mut(&entry.key()) {
+            Some(value) => {
+                *value += entry.coefficient();
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[inline(never)]
+    fn push(&mut self, entry: T, periodic: bool) {
+        self.reserve_initial();
+        self.entries.push(entry);
+        if periodic {
+            self.maybe_compact();
+        }
+    }
+
+    /// Compact a buffer that has doubled since the last compaction, and index
+    /// it if keys are repeating.
+    fn maybe_compact(&mut self) {
+        let len = self.entries.len();
+        if len >= COMPACT_THRESHOLD && len >= 2 * self.compacted {
+            let first = self.compactions == 0;
+            self.compact();
+            if !self.exact && (first || (len - self.entries.len()) * 4 >= len) {
+                self.index();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn index(&mut self) {
+        self.index_pending = false;
+        self.slots.clear();
+        self.slots.extend(self.entries.iter().map(|entry| (entry.key(), entry.coefficient())));
+    }
+
+    /// Sort by key, merge equal keys in insertion order, remove exact zeros, and
+    /// recompute the bound. Drop the index unless the bound remains infinite,
+    /// in which case exact mode is preserved.
+    fn compact(&mut self) {
+        self.fold();
+        if self.exact {
+            self.index();
+        } else {
+            self.slots.clear();
+        }
+    }
+
+    /// Compact entries for a read-only merge without building an index.
+    fn compact_unindexed(&mut self) {
+        self.fold();
+        self.exact = false;
+        self.slots.clear();
+    }
+
+    /// Write indexed running values back into their entries.
+    fn sync(&mut self) {
+        if !self.slots.is_empty() {
+            for entry in &mut self.entries {
+                if let Some(&value) = self.slots.get(&entry.key()) {
+                    *entry.value() = value;
+                }
+            }
+        }
+    }
+
+    /// The coefficient of the entry at `index`.
+    fn coefficient_at(&self, index: usize) -> f64 {
+        let entry = &self.entries[index];
+        self.slots.get(&entry.key()).copied().unwrap_or_else(|| entry.coefficient())
+    }
+
+    /// Number of distinct keys with a nonzero insertion-order sum among the first
+    /// `len` entries.
+    fn unique_nonzero(&self, len: usize) -> usize {
+        let mut sorted: Vec<_> =
+            (0..len).map(|i| (self.entries[i].key(), self.coefficient_at(i))).collect();
+        sorted.sort_by_key(|&(key, _)| key);
+
+        sorted
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter(|group| group.iter().map(|&(_, c)| c).sum::<f64>() != 0.0)
+            .count()
+    }
+
+    /// Sort, fold and recompute the bound; see [`Self::compact`].
+    fn fold(&mut self) {
+        self.sync();
+        self.compactions = self.compactions.wrapping_add(1);
+        let entries = &mut self.entries;
+        entries.sort_by_key(Entry::key);
+        let mut write = 0;
+        for read in 0..entries.len() {
+            let mut entry = entries[read];
+            if write > 0 && entries[write - 1].key() == entry.key() {
+                *entries[write - 1].value() += *entry.value();
+                if entries[write - 1].coefficient() == 0.0 {
+                    write -= 1;
+                }
+            } else if entry.coefficient() != 0.0 {
+                entries[write] = entry;
+                write += 1;
+            }
+        }
+
+        entries.truncate(write);
+        self.compacted = write;
+        self.magnitude = entries.iter().map(|entry| entry.coefficient().abs()).sum();
+        self.exact = !self.magnitude.is_finite();
+        self.index_pending = false;
+    }
+
+    /// Make every entry unique and indexed.
+    fn enter_exact(&mut self) {
+        if !self.exact {
+            self.compact();
+        }
+        if !self.exact {
+            self.exact = true;
+            self.magnitude = f64::INFINITY;
+            self.index();
+        }
+    }
+
+    /// Insertion once `sum(|c|)` is unbounded.
+    #[cold]
+    #[inline(never)]
+    fn add_exact(&mut self, entry: T, periodic: bool) -> Result<(), QuadraticBuildError> {
+        self.enter_exact();
+        let key = entry.key();
+        if let Some(value) = self.slots.get_mut(&key) {
+            // Cancellation leaves a zero in place; compaction drops it.
+            *value = sum(*value, entry.coefficient())?;
+        } else {
+            self.slots.insert(key, entry.coefficient());
+            self.push(entry, periodic);
+        }
+
+        Ok(())
+    }
+
+    /// Check that merging `other` cannot overflow.
+    /// May enter exact mode without changing any coefficients.
+    fn check_merge(&mut self, other: &Self) -> Result<(), QuadraticBuildError> {
+        if (self.magnitude + other.magnitude).is_finite() {
+            return Ok(());
+        }
+        self.enter_exact();
+        for entry in &other.entries {
+            if let Some(&value) = self.slots.get(&entry.key()) {
+                sum(value, entry.coefficient())?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Absorb the compacted `other` after `check_merge`.
+    fn absorb(&mut self, other: &mut Self) {
+        if !other.entries.is_empty() {
+            self.reserve_initial();
+        }
+
+        if self.exact {
+            for &entry in &other.entries {
+                let key = entry.key();
+                if let Some(value) = self.slots.get_mut(&key) {
+                    *value += entry.coefficient();
+                } else {
+                    self.slots.insert(key, entry.coefficient());
+                    self.entries.push(entry);
+                }
+            }
+        } else if self.entries.is_empty() && other.entries.capacity() > self.entries.capacity() {
+            // Adopt a larger scratch buffer outright.
+            std::mem::swap(&mut self.entries, &mut other.entries);
+            self.compacted = self.entries.len();
+            self.magnitude = other.magnitude;
+            self.slots.clear();
+            self.index_pending = self.compacted >= COMPACT_THRESHOLD;
+        } else {
+            self.magnitude += other.magnitude;
+            for &entry in &other.entries {
+                if !self.add_indexed(entry) {
+                    self.entries.push(entry);
+                }
+            }
+
+            self.maybe_compact();
+        }
+
+        other.clear();
     }
 }
 
 impl Accumulator {
+    /// Preallocate each buffer for `terms` additions, capped
+    /// at the compaction threshold.
+    fn expect_terms(&mut self, terms: usize) {
+        let initial = terms.min(COMPACT_THRESHOLD);
+        self.linear.initial = initial;
+        self.quadratic.initial = initial;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.linear.clear();
         self.quadratic.clear();
         self.constant = 0.0;
     }
 
-    #[inline]
+    fn compact(&mut self) {
+        self.linear.compact();
+        self.quadratic.compact();
+    }
+
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
     pub(crate) fn add_linear(&mut self, v: VarId, c: f64) -> Result<(), QuadraticBuildError> {
+        self.add_linear_with(v, c, true)
+    }
+
+    /// Adds the linear term `c * v`, rejecting non-finite `c` and dropping zeros.
+    /// `periodic` controls whether the accumulator may compact along the way.
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
+    fn add_linear_with(
+        &mut self,
+        v: VarId,
+        c: f64,
+        periodic: bool,
+    ) -> Result<(), QuadraticBuildError> {
         finite(c)?;
         if c == 0.0 {
             return Ok(());
         }
-        if let Some(current) = self.linear.get_mut(&v) {
-            *current = sum(*current, c)?;
-        } else {
-            self.linear.insert(v, c);
-        }
-
-        Ok(())
+        self.linear.add((v, c), periodic)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
     pub(crate) fn add_quadratic(
         &mut self,
         a: VarId,
         b: VarId,
         c: f64,
     ) -> Result<(), QuadraticBuildError> {
-        self.add_quadratic_with_hint::<false>(a, b, c, 0)
+        self.add_quadratic_with(a, b, c, true)
     }
 
-    #[inline]
-    fn add_quadratic_with_hint<const LOOKAHEAD: bool>(
+    /// See [`Self::add_linear_with`].
+    #[expect(clippy::inline_always, reason = "per-term sum path; LLVM stops inlining it otherwise")]
+    #[inline(always)]
+    fn add_quadratic_with(
         &mut self,
         a: VarId,
         b: VarId,
         c: f64,
-        remaining_hint: usize,
+        periodic: bool,
     ) -> Result<(), QuadraticBuildError> {
         finite(c)?;
         if c == 0.0 {
             return Ok(());
         }
-        let key = if a.0 >= b.0 { (a, b) } else { (b, a) };
-        if let Some(current) = self.quadratic.get_mut(&key) {
-            *current = sum(*current, c)?;
-        } else {
-            let previous_len = self.quadratic.len();
-            self.quadratic.insert(key, c);
-            if LOOKAHEAD {
-                reserve_sum_coefficients(&mut self.quadratic, previous_len, remaining_hint);
-            }
-        }
-
-        Ok(())
+        let entry = if a.0 >= b.0 { (a, b, c) } else { (b, a, c) };
+        self.quadratic.add(entry, periodic)
     }
 
-    /// Check every destination before changing any entry.
+    /// Check every destination before changing any entry, then move `other`'s
+    /// summed entries into `self`, leaving `other` empty.
     fn merge(&mut self, other: &mut Self) -> Result<(), QuadraticBuildError> {
+        other.linear.compact_unindexed();
+        other.quadratic.compact_unindexed();
         let constant = sum(self.constant, other.constant)?;
-        let mut new_linear = 0;
-        if !self.linear.is_empty() {
-            for (&v, &c) in &other.linear {
-                let current = self.linear.get(&v);
-                sum(current.copied().unwrap_or(0.0), c)?;
-                new_linear += usize::from(current.is_none());
-            }
-        }
-        let mut new_quadratic = 0;
-        if !self.quadratic.is_empty() {
-            for (&pair, &c) in &other.quadratic {
-                let current = self.quadratic.get(&pair);
-                sum(current.copied().unwrap_or(0.0), c)?;
-                new_quadratic += usize::from(current.is_none());
-            }
-        }
+        self.linear.check_merge(&other.linear)?;
+        self.quadratic.check_merge(&other.quadratic)?;
 
-        self.linear.reserve(new_linear);
-        self.quadratic.reserve(new_quadratic);
         self.constant = constant;
-        if self.linear.is_empty() && !other.linear.is_empty() {
-            std::mem::swap(&mut self.linear, &mut other.linear);
-        } else {
-            for (&v, &c) in &other.linear {
-                *self.linear.entry(v).or_default() += c;
-            }
-        }
-        if self.quadratic.is_empty() && !other.quadratic.is_empty() {
-            std::mem::swap(&mut self.quadratic, &mut other.quadratic);
-        } else {
-            for (&pair, &c) in &other.quadratic {
-                *self.quadratic.entry(pair).or_default() += c;
-            }
-        }
-
+        self.linear.absorb(&mut other.linear);
+        self.quadratic.absorb(&mut other.quadratic);
+        other.clear();
         Ok(())
     }
 
+    /// Merge all entries and reset, retaining buffer capacity.
     pub(crate) fn finish(&mut self) -> QuadraticTerms {
-        let mut linear = finish_coefficients(&mut self.linear, std::convert::identity);
-        let mut quadratic = finish_coefficients(&mut self.quadratic, |((a, b), h)| (a, b, h));
-        linear.sort_unstable_by_key(|(v, _)| v.0);
-        quadratic.sort_unstable_by_key(|(a, b, _)| (b.0, a.0));
+        self.compact();
+        let terms = QuadraticTerms::from_canonical_parts(
+            self.quadratic.entries.clone(),
+            self.linear.entries.clone(),
+            self.constant,
+        );
+        self.clear();
+        terms
+    }
 
-        QuadraticTerms::from_canonical_parts(quadratic, linear, std::mem::take(&mut self.constant))
+    /// Consume a one-shot accumulator without copying its buffers.
+    pub(crate) fn into_terms(mut self) -> QuadraticTerms {
+        self.compact();
+        QuadraticTerms::from_canonical_parts(
+            self.quadratic.entries,
+            self.linear.entries,
+            self.constant,
+        )
     }
 
     fn add_leaf(&mut self, leaf: NumericLeaf<'_>, scale: f64) -> Result<(), QuadraticBuildError> {
@@ -260,12 +578,28 @@ impl<'a> QuadraticBuilder<'a> {
         Self::with_capacity(arena, 0, 0)
     }
 
+    /// Builds a sum of `terms` terms. Pending coefficient buffers are preallocated
+    /// on first use for up to `terms` additions, capped at the compaction threshold.
+    /// Per-term buffers remain unsized and are bounded by the eager limit.
+    pub(crate) fn for_sum(arena: &'a ExprArenaCell, terms: usize) -> Self {
+        let mut builder = Self::new(arena);
+        builder.coefficients.expect_terms(terms);
+        builder
+    }
+
     /// Reserve distinct linear variables and distinct unordered quadratic pairs.
     pub fn with_capacity(arena: &'a ExprArenaCell, linear: usize, quadratic: usize) -> Self {
         let mut coefficients = Accumulator::default();
         coefficients.linear.reserve(linear);
         coefficients.quadratic.reserve(quadratic);
-        Self { arena, coefficients, scratch: Accumulator::default(), square_scratch: Vec::new() }
+        Self {
+            arena,
+            coefficients,
+            scratch: Accumulator::default(),
+            term: Accumulator::default(),
+            in_term: false,
+            square_scratch: Vec::new(),
+        }
     }
 
     /// Add a finite constant.
@@ -401,6 +735,31 @@ impl<'a> QuadraticBuilder<'a> {
         Ok(self)
     }
 
+    /// Add `scale * expression` to the open term if it is a numeric leaf.
+    pub(crate) fn add_numeric_leaf<D: crate::Degree>(
+        &mut self,
+        scale: f64,
+        expression: &Expr<'a, D>,
+    ) -> Result<bool, QuadraticBuildError> {
+        debug_assert!(self.in_term, "a partial leaf must be discarded with its term");
+        finite(scale)?;
+        if !std::ptr::eq(self.arena, expression.arena()) {
+            return Err(QuadraticBuildError::ForeignArena);
+        }
+        if let Some(variable) = expression.cached_var_id() {
+            self.coefficients.add_linear(variable, scale)?;
+            return Ok(true);
+        }
+        // The raw id: publishing would re-enter the arena lock.
+        self.arena.with_ref(|arena| {
+            let Some(leaf) = numeric_leaf(arena.get(expression.id)) else {
+                return Ok(false);
+            };
+            self.coefficients.add_leaf(leaf, scale)?;
+            Ok(true)
+        })
+    }
+
     /// Add a weighted numeric polynomial of degree at most two from a checked handle.
     /// Accepts owned or borrowed handles, including dynamic expressions.
     /// Parameters are rejected rather than frozen at their current values.
@@ -512,26 +871,28 @@ impl<'a> QuadraticBuilder<'a> {
             let left_unique = monotonic_variables(&left.coeffs);
             let right_unique =
                 if lhs.id == rhs.id { left_unique } else { monotonic_variables(&right.coeffs) };
+            let periodic = !(left_unique && right_unique);
+            let (scratch, square) = (&mut self.scratch, &mut self.square_scratch);
             if c != 0.0
                 && (left.constant != 0.0 || right.constant != 0.0)
                 && left_unique
                 && right_unique
                 && let Some(n) = left.coeffs.len().checked_add(right.coeffs.len())
             {
-                self.scratch.linear.reserve(n);
+                scratch.linear.reserve(n);
             }
             let offset = product(c, finite(left.constant)?)?;
-            self.scratch.constant = product(offset, finite(right.constant)?)?;
+            scratch.constant = product(offset, finite(right.constant)?)?;
             let mut min_scaled = f64::INFINITY;
             let mut min_right = f64::INFINITY;
             for &(v, a) in left.coeffs.iter() {
                 let scaled = product(c, finite(a)?)?;
-                self.scratch.add_linear(v, product(scaled, finite(right.constant)?)?)?;
+                scratch.add_linear_with(v, product(scaled, finite(right.constant)?)?, periodic)?;
                 min_scaled = min_scaled.min(scaled.abs());
             }
             for &(v, b) in right.coeffs.iter() {
                 let value = finite(b)?;
-                self.scratch.add_linear(v, product(offset, value)?)?;
+                scratch.add_linear_with(v, product(offset, value)?, periodic)?;
                 min_right = min_right.min(value.abs());
             }
 
@@ -547,7 +908,7 @@ impl<'a> QuadraticBuilder<'a> {
                 };
 
                 if let Some(n) = pairs {
-                    self.scratch.quadratic.reserve(n);
+                    scratch.quadratic.reserve(n);
                 }
             }
 
@@ -556,8 +917,8 @@ impl<'a> QuadraticBuilder<'a> {
                 && left.coeffs.len() >= 32
                 && let Some(n) = triangular_len(left.coeffs.len())
             {
-                self.square_scratch.clear();
-                self.square_scratch.resize(n, 0.0);
+                square.clear();
+                square.resize(n, 0.0);
 
                 // Keep every ordered multiplication and addition
                 // Only replace hash lookups by positional indices.
@@ -569,7 +930,7 @@ impl<'a> QuadraticBuilder<'a> {
                         let value = product(scaled, finite(y)?)?;
                         if value != 0.0 {
                             let slot = if j <= i { row + j } else { column + i };
-                            self.square_scratch[slot] = sum(self.square_scratch[slot], value)?;
+                            square[slot] = sum(square[slot], value)?;
                         }
                         column += j + 1;
                     }
@@ -579,7 +940,7 @@ impl<'a> QuadraticBuilder<'a> {
                 let mut slot = 0;
                 for (i, &(a, _)) in left.coeffs.iter().enumerate() {
                     for &(b, _) in &left.coeffs[..=i] {
-                        self.scratch.add_quadratic(a, b, self.square_scratch[slot])?;
+                        scratch.add_quadratic_with(a, b, square[slot], periodic)?;
                         slot += 1;
                     }
                 }
@@ -589,51 +950,76 @@ impl<'a> QuadraticBuilder<'a> {
                     for &(b, y) in right.coeffs.iter() {
                         let value = product(scaled, finite(y)?)?;
                         if value != 0.0 {
-                            self.scratch.add_quadratic(a, b, value)?;
+                            scratch.add_quadratic_with(a, b, value, periodic)?;
                         }
                     }
                 }
             }
-            self.coefficients.merge(&mut self.scratch)
+            self.coefficients.merge(scratch)
         })?;
 
         Ok(self)
     }
 
-    /// Collector-only lookahead after a validated numeric insertion.
-    #[inline]
-    pub(crate) fn add_product_for_sum(
-        &mut self,
-        c: f64,
-        lhs: &Expr<'a, Affine>,
-        rhs: &Expr<'a, Affine>,
-        remaining_hint: usize,
-    ) -> Result<&mut Self, QuadraticBuildError> {
-        if remaining_hint <= 16 {
-            return self.add_product(c, lhs, rhs);
+    /// Starts a term, later additions go to a separate accumulator until
+    /// [`Self::end_term`].
+    pub(crate) fn begin_term(&mut self) {
+        self.in_term = true;
+        std::mem::swap(&mut self.coefficients, &mut self.term);
+    }
+
+    /// Merge the term started by [Self::begin_term] if it has at most `limit`
+    /// raw entries and the result remains finite. Otherwise, discard it without
+    /// changing pending coefficients.
+    pub(crate) fn end_term(&mut self, accepted: bool) -> bool {
+        self.in_term = false;
+        std::mem::swap(&mut self.coefficients, &mut self.term);
+        let merged = accepted && self.coefficients.merge(&mut self.term).is_ok();
+        self.term.clear();
+
+        merged
+    }
+
+    /// Mark the open term before a later part is added. `None` in exact mode,
+    /// which updates entries in place, so a part's own entries cannot be told
+    /// apart.
+    pub(crate) fn begin_part(&self) -> Option<PartMark> {
+        let term = &self.coefficients;
+        if term.linear.exact || term.quadratic.exact {
+            return None;
         }
 
-        // Monomials cannot add linear keys, we check lookahead only on insertion.
-        if let (Some(first), Some(second)) = (lhs.cached_var_id(), rhs.cached_var_id()) {
-            finite(c)?;
-            if !std::ptr::eq(self.arena, lhs.arena()) || !std::ptr::eq(self.arena, rhs.arena()) {
-                return Err(QuadraticBuildError::ForeignArena);
-            }
-            self.coefficients.add_quadratic_with_hint::<true>(first, second, c, remaining_hint)?;
-            return Ok(self);
+        Some(PartMark {
+            lengths: (term.linear.len(), term.quadratic.len()),
+            compactions: (term.linear.compactions, term.quadratic.compactions),
+        })
+    }
+
+    /// Whether the operators would fold the part added since `begin_part`
+    /// eagerly, as `add_small` and the affine sum check do.
+    pub(crate) fn part_fits(&self, mark: PartMark) -> bool {
+        let term = &self.coefficients;
+
+        // A compaction while adding means the entries reached the threshold,
+        // past the limit, or the bound overflowed into exact mode.
+        if (term.linear.compactions, term.quadratic.compactions) != mark.compactions {
+            return false;
         }
-        let linear_len = self.coefficients.linear.len();
-        let quadratic_len = self.coefficients.quadratic.len();
-        self.add_product(c, lhs, rhs)?;
-        reserve_sum_coefficients(&mut self.coefficients.linear, linear_len, remaining_hint);
-        reserve_sum_coefficients(&mut self.coefficients.quadratic, quadratic_len, remaining_hint);
-        Ok(self)
+
+        let (linear, quadratic) = mark.lengths;
+        let total = term.linear.len() + term.quadratic.len();
+        total <= MAX_EAGER_COEFFICIENTS
+            || term.linear.unique_nonzero(linear)
+                + term.quadratic.unique_nonzero(quadratic)
+                + (total - linear - quadratic)
+                <= MAX_EAGER_COEFFICIENTS
     }
 
     /// Discard pending coefficients, retaining allocated capacity.
     pub fn clear(&mut self) -> &mut Self {
         self.coefficients.clear();
         self.scratch.clear();
+        self.term.clear();
         self
     }
 
@@ -704,6 +1090,16 @@ pub(crate) fn numeric_leaf(node: &ExprNode) -> Option<NumericLeaf<'_>> {
     }
 }
 
+/// Sum an unsorted leaf's duplicate keys.
+#[cold]
+#[inline(never)]
+fn normalize(leaf: NumericLeaf<'_>) -> Option<QuadraticTerms> {
+    let mut normalized = Accumulator::default();
+    normalized.add_leaf(leaf, 1.0).ok()?;
+
+    Some(normalized.into_terms())
+}
+
 /// Add `scale * right` to `left` in place, merging matching coefficients and
 /// removing exact cancellations.
 pub(crate) fn merge_unique(
@@ -716,12 +1112,10 @@ pub(crate) fn merge_unique(
     let (linear, quadratic, offset) = match right {
         NumericLeaf::Affine(coeffs, c) => {
             if !coeffs.windows(2).all(|w| w[0].0.0 < w[1].0.0) {
-                let mut normalized = Accumulator::default();
-                normalized.add_leaf(right, 1.0).ok()?;
                 return merge_unique(
                     left,
                     slots,
-                    NumericLeaf::Quadratic(&normalized.finish()),
+                    NumericLeaf::Quadratic(&normalize(right)?),
                     scale,
                 );
             }
@@ -901,11 +1295,25 @@ pub(crate) fn add_small(
         return None;
     }
 
-    let mut acc = Accumulator::default();
-    acc.add_leaf(numeric_leaf(left)?, 1.0).ok()?;
-    acc.add_leaf(numeric_leaf(right)?, scale).ok()?;
+    let terms = sum_leaves([
+        numeric_leaf(left).map(|l| (l, 1.0)),
+        numeric_leaf(right).map(|r| (r, scale)),
+    ])?;
+    Some(push_quadratic(arena, terms))
+}
 
-    Some(push_quadratic(arena, acc.finish()))
+/// Sum scaled leaves.
+#[inline(never)]
+fn sum_leaves<'n>(
+    leaves: impl IntoIterator<Item = Option<(NumericLeaf<'n>, f64)>>,
+) -> Option<QuadraticTerms> {
+    let mut acc = Accumulator::default();
+    for leaf in leaves {
+        let (leaf, scale) = leaf?;
+        acc.add_leaf(leaf, scale).ok()?;
+    }
+
+    Some(acc.into_terms())
 }
 
 pub(crate) fn product_small(
@@ -967,28 +1375,35 @@ pub(crate) fn product_small(
     }
     let left = as_linear(arena, lhs, false)?;
     let right = as_linear(arena, rhs, false)?;
-    let mut delta = Accumulator {
-        constant: product(left.constant, right.constant).ok()?,
-        ..Accumulator::default()
-    };
+    let result = expand_product((&left.coeffs, left.constant), (&right.coeffs, right.constant));
+    drop(left);
+    drop(right);
 
-    for &(v, a) in left.coeffs.iter() {
-        delta.add_linear(v, product(a, right.constant).ok()?).ok()?;
+    Some(push_quadratic(arena, result?))
+}
+
+/// Expand `(sum a*x + p)(sum b*y + q)` into one coefficient set.
+#[inline(never)]
+fn expand_product(
+    (left, p): (&[(VarId, f64)], f64),
+    (right, q): (&[(VarId, f64)], f64),
+) -> Option<QuadraticTerms> {
+    let mut delta = Accumulator { constant: product(p, q).ok()?, ..Accumulator::default() };
+    for &(v, a) in left {
+        delta.add_linear(v, product(a, q).ok()?).ok()?;
     }
-    for &(v, b) in right.coeffs.iter() {
-        delta.add_linear(v, product(b, left.constant).ok()?).ok()?;
+
+    for &(v, b) in right {
+        delta.add_linear(v, product(b, p).ok()?).ok()?;
     }
-    for &(a, x) in left.coeffs.iter() {
-        for &(b, y) in right.coeffs.iter() {
+
+    for &(a, x) in left {
+        for &(b, y) in right {
             delta.add_quadratic(a, b, product(x, y).ok()?).ok()?;
         }
     }
 
-    let result = delta.finish();
-    drop(left);
-    drop(right);
-
-    Some(push_quadratic(arena, result))
+    Some(delta.into_terms())
 }
 
 fn scale_product(
@@ -1034,12 +1449,9 @@ pub(crate) fn sum_numeric(
     if !quadratic {
         return None;
     }
-    let mut acc = Accumulator::default();
-    for &id in ids {
-        acc.add_leaf(numeric_leaf(arena.get(id))?, 1.0).ok()?;
-    }
-
-    Some(push_quadratic(arena, acc.finish()))
+    let leaves = ids.iter().map(|&id| numeric_leaf(arena.get(id)).map(|leaf| (leaf, 1.0)));
+    let terms = sum_leaves(leaves)?;
+    Some(push_quadratic(arena, terms))
 }
 
 #[cfg(test)]
@@ -1048,7 +1460,7 @@ mod tests {
     use crate::{ExprArena, evaluate};
 
     #[test]
-    fn sum_hints_follow_stored_support_and_leave_small_outputs_unreserved() {
+    fn repeated_products_allocate_by_output_support() {
         for (weight, left_coefficient, right_coefficient, expected) in [
             (0.0, 1.0, 1.0, 0),
             (-0.0, 1.0, 1.0, 0),
@@ -1064,27 +1476,30 @@ mod tests {
             let arena = ExprArenaCell::new(raw);
             let left = Expr::new(left, &arena).into_affine().unwrap();
             let right = Expr::new(right, &arena).into_affine().unwrap();
-            let mut baseline = QuadraticBuilder::new(&arena);
-            let mut hinted = QuadraticBuilder::new(&arena);
+            let mut builder = QuadraticBuilder::new(&arena);
+            let mut reference = Reference::default();
+            let coefficients = |v, c| [(VarId(v), c)];
+            let (left_terms, right_terms) =
+                (coefficients(0, left_coefficient), coefficients(1, right_coefficient));
+            let left_terms = crate::LinearTerms::borrowed(&left_terms, 0.0);
+            let right_terms = crate::LinearTerms::borrowed(&right_terms, 0.0);
             for _ in 0..1024 {
-                baseline.add_product(weight, &left, &right).unwrap();
-                hinted.add_product_for_sum(weight, &left, &right, usize::MAX).unwrap();
+                builder.add_product(weight, &left, &right).unwrap();
+                ordered_product_reference(&mut reference, weight, &left_terms, &right_terms)
+                    .unwrap();
             }
-            assert_accumulator_bits(&hinted.coefficients, &baseline.coefficients);
-            assert_eq!(hinted.coefficients.quadratic.len(), expected);
-            assert_eq!(hinted.coefficients.linear.capacity(), 0);
-            assert_eq!(
-                hinted.coefficients.quadratic.capacity(),
-                baseline.coefficients.quadratic.capacity()
-            );
-            assert_eq!(hinted.scratch.linear.capacity(), baseline.scratch.linear.capacity());
-            assert_eq!(hinted.scratch.quadratic.capacity(), baseline.scratch.quadratic.capacity());
-            assert_eq!(hinted.square_scratch.capacity(), baseline.square_scratch.capacity());
+            assert_accumulator_bits(&builder.coefficients, &reference);
+            assert_eq!(builder.coefficients.merged().1.len(), expected);
+            assert_eq!(builder.coefficients.linear.capacity(), 0);
+            if expected == 0 {
+                assert_eq!(builder.coefficients.quadratic.capacity(), 0);
+            }
+            assert!(builder.coefficients.quadratic.capacity() <= 2 * COMPACT_THRESHOLD);
         }
     }
 
     #[test]
-    fn sum_hint_lookahead_is_bounded_for_duplicates_cancellation_and_segment_reuse() {
+    fn repeated_sums_stay_bounded_for_duplicates_cancellation_and_segment_reuse() {
         for distinct in [1, 16, 28, 29, 56, 112, 113, 224, 448, 1024] {
             for offsets in [false, true] {
                 let arena = ExprArenaCell::new(crate::ExprArena::new());
@@ -1094,88 +1509,44 @@ mod tests {
                         if offsets { x + 1.0 } else { x.into_affine().unwrap() }
                     })
                     .collect();
-
+                let constant = if offsets { 1.0 } else { 0.0 };
                 let y = Expr::from_var(&arena, VarId(distinct));
                 let right = if offsets { y + 1.0 } else { y.into_affine().unwrap() };
-                let mut baseline = QuadraticBuilder::new(&arena);
-                let mut hinted = QuadraticBuilder::new(&arena);
+                let right_coefficients = [(VarId(distinct), 1.0)];
+                let right_terms = crate::LinearTerms::borrowed(&right_coefficients, constant);
+                let mut builder = QuadraticBuilder::new(&arena);
 
                 for adjacent in [false, true] {
+                    let mut reference = Reference::default();
                     for i in 0..4096 {
                         let index =
                             usize::try_from(if adjacent { i / 2 } else { i } % distinct).unwrap();
                         let negative = if adjacent { i % 2 == 1 } else { i >= 2048 };
                         let weight = if negative { -1.0 } else { 1.0 };
-                        let before = (
-                            hinted.coefficients.linear.len(),
-                            hinted.coefficients.quadratic.len(),
-                            hinted.coefficients.linear.capacity(),
-                            hinted.coefficients.quadratic.capacity(),
-                        );
-                        baseline.add_product(weight, &factors[index], &right).unwrap();
-                        hinted
-                            .add_product_for_sum(weight, &factors[index], &right, usize::MAX)
+                        builder.add_product(weight, &factors[index], &right).unwrap();
+                        let left = [(VarId(u32::try_from(index).unwrap()), 1.0)];
+                        let left = crate::LinearTerms::borrowed(&left, constant);
+                        ordered_product_reference(&mut reference, weight, &left, &right_terms)
                             .unwrap();
-                        let actual = &hinted.coefficients.linear;
-                        let reference = &baseline.coefficients.linear;
-                        assert!(actual.capacity() <= reference.capacity().saturating_mul(4));
-                        assert!(actual.capacity().saturating_sub(reference.capacity()) <= 1024);
-
-                        if actual.len() == before.0 {
-                            assert_eq!(actual.capacity(), before.2);
-                        }
-                        let actual = &hinted.coefficients.quadratic;
-                        let reference = &baseline.coefficients.quadratic;
-                        assert!(actual.capacity() <= reference.capacity().saturating_mul(4));
-                        assert!(actual.capacity().saturating_sub(reference.capacity()) <= 1024);
-
-                        if actual.len() == before.1 {
-                            assert_eq!(actual.capacity(), before.3);
-                        }
+                        // Compaction bounds the buffers.
+                        let bound =
+                            4 * (usize::try_from(distinct).unwrap() + 1).max(COMPACT_THRESHOLD);
+                        assert!(builder.coefficients.linear.capacity() <= bound);
+                        assert!(builder.coefficients.quadratic.capacity() <= bound);
                     }
-                    assert_accumulator_bits(&hinted.coefficients, &baseline.coefficients);
-
-                    let expected = baseline.build_terms();
-                    let actual = hinted.build_terms();
-                    assert_eq!(actual.linear(), expected.linear());
-                    assert_eq!(actual.quadratic(), expected.quadratic());
-                    assert_eq!(actual.constant().to_bits(), expected.constant().to_bits());
-                    if distinct <= 16 {
-                        assert_eq!(
-                            hinted.coefficients.quadratic.capacity(),
-                            baseline.coefficients.quadratic.capacity()
-                        );
-                    }
+                    assert_accumulator_bits(&builder.coefficients, &reference);
+                    let (linear, quadratic, constant) = reference.merged();
+                    let actual = builder.build_terms();
+                    assert_eq!(actual.linear(), linear);
+                    assert_eq!(actual.quadratic(), quadratic);
+                    assert_eq!(actual.constant().to_bits(), constant.to_bits());
                 }
             }
         }
     }
 
     #[test]
-    fn sum_hint_reservation_requires_growth_fullness_and_useful_lookahead() {
-        let mut coefficients = FxHashMap::default();
-        coefficients.reserve(16);
-        let capacity = coefficients.capacity();
-        for i in 0..capacity {
-            coefficients.insert(i, 1.0);
-        }
-        for (previous_len, hint) in
-            [(capacity, usize::MAX), (capacity - 1, 0), (capacity - 1, capacity)]
-        {
-            reserve_sum_coefficients(&mut coefficients, previous_len, hint);
-            assert_eq!(coefficients.capacity(), capacity);
-        }
-
-        reserve_sum_coefficients(&mut coefficients, capacity - 1, usize::MAX);
-        assert!(coefficients.capacity() > capacity);
-
-        let enlarged = coefficients.capacity();
-        reserve_sum_coefficients(&mut coefficients, capacity - 1, usize::MAX);
-        assert_eq!(coefficients.capacity(), enlarged);
-    }
-
-    #[test]
-    fn rejected_sum_products_do_not_reserve_or_change_pending_coefficients() {
+    fn rejected_products_do_not_reserve_or_change_pending_coefficients() {
         let arena = ExprArenaCell::new(crate::ExprArena::new());
         let x = Expr::from_var(&arena, VarId(0)).into_affine().unwrap();
         let mut builder = QuadraticBuilder::new(&arena);
@@ -1186,7 +1557,7 @@ mod tests {
         let capacity = builder.coefficients.quadratic.capacity();
         for weight in [f64::NAN, f64::INFINITY] {
             assert_eq!(
-                builder.add_product_for_sum(weight, &x, &x, usize::MAX).unwrap_err(),
+                builder.add_product(weight, &x, &x).unwrap_err(),
                 QuadraticBuildError::NonFiniteInput
             );
             assert_eq!(builder.coefficients.quadratic.len(), 28);
@@ -1196,7 +1567,7 @@ mod tests {
         let other = ExprArenaCell::new(crate::ExprArena::new());
         let foreign = Expr::from_var(&other, VarId(0)).into_affine().unwrap();
         assert_eq!(
-            builder.add_product_for_sum(0.0, &x, &foreign, usize::MAX).unwrap_err(),
+            builder.add_product(0.0, &x, &foreign).unwrap_err(),
             QuadraticBuildError::ForeignArena
         );
         assert_eq!(builder.coefficients.quadratic.capacity(), capacity);
@@ -1230,7 +1601,8 @@ mod tests {
                     expected.iter().map(|&(v, c)| (v, v, c)).collect::<Vec<_>>()
                 );
                 assert_eq!(terms.constant(), 3.0);
-                assert_eq!((acc.linear.capacity(), acc.quadratic.capacity()), capacities);
+                assert!(acc.linear.capacity() >= capacities.0);
+                assert!(acc.quadratic.capacity() >= capacities.1);
                 assert!(acc.linear.is_empty() && acc.quadratic.is_empty());
 
                 let empty = acc.finish();
@@ -1342,15 +1714,87 @@ mod tests {
         }
     }
 
+    impl Accumulator {
+        #[expect(clippy::type_complexity, reason = "test-only view")]
+        fn merged(&self) -> (Vec<(VarId, f64)>, Vec<(VarId, VarId, f64)>, f64) {
+            let mut copy = self.clone();
+            copy.compact();
+            (copy.linear.entries, copy.quadratic.entries, copy.constant)
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Reference {
+        linear: std::collections::BTreeMap<u32, f64>,
+        quadratic: std::collections::BTreeMap<(u32, u32), f64>,
+        constant: f64,
+    }
+
+    impl Reference {
+        fn add_linear(&mut self, v: VarId, c: f64) -> Result<(), QuadraticBuildError> {
+            finite(c)?;
+            if c != 0.0 {
+                let current = self.linear.get(&v.0).copied().unwrap_or(0.0);
+                self.linear.insert(v.0, sum(current, c)?);
+            }
+            Ok(())
+        }
+
+        fn add_quadratic(&mut self, a: VarId, b: VarId, c: f64) -> Result<(), QuadraticBuildError> {
+            finite(c)?;
+            if c != 0.0 {
+                let key = (a.0.min(b.0), a.0.max(b.0));
+                let current = self.quadratic.get(&key).copied().unwrap_or(0.0);
+                self.quadratic.insert(key, sum(current, c)?);
+            }
+            Ok(())
+        }
+
+        fn merge(&mut self, other: &mut Self) -> Result<(), QuadraticBuildError> {
+            let constant = sum(self.constant, other.constant)?;
+            for (v, &c) in &other.linear {
+                sum(self.linear.get(v).copied().unwrap_or(0.0), c)?;
+            }
+            for (pair, &h) in &other.quadratic {
+                sum(self.quadratic.get(pair).copied().unwrap_or(0.0), h)?;
+            }
+            self.constant = constant;
+            for (&v, &c) in &other.linear {
+                *self.linear.entry(v).or_default() += c;
+            }
+            for (&pair, &h) in &other.quadratic {
+                *self.quadratic.entry(pair).or_default() += h;
+            }
+            Ok(())
+        }
+
+        #[expect(clippy::type_complexity, reason = "test-only view")]
+        fn merged(&self) -> (Vec<(VarId, f64)>, Vec<(VarId, VarId, f64)>, f64) {
+            (
+                self.linear
+                    .iter()
+                    .filter(|&(_, &c)| c != 0.0)
+                    .map(|(&v, &c)| (VarId(v), c))
+                    .collect(),
+                self.quadratic
+                    .iter()
+                    .filter(|&(_, &h)| h != 0.0)
+                    .map(|(&(b, a), &h)| (VarId(a), VarId(b), h))
+                    .collect(),
+                self.constant,
+            )
+        }
+    }
+
     /// Frozen ordered expansion and merge from before scratch optimizations.
     fn ordered_product_reference(
-        destination: &mut Accumulator,
+        destination: &mut Reference,
         c: f64,
         left: &crate::LinearTerms<'_>,
         right: &crate::LinearTerms<'_>,
     ) -> Result<(), QuadraticBuildError> {
         finite(c)?;
-        let mut scratch = Accumulator::default();
+        let mut scratch = Reference::default();
         let offset = product(c, finite(left.constant)?)?;
         scratch.constant = product(offset, finite(right.constant)?)?;
 
@@ -1368,11 +1812,11 @@ mod tests {
         }
 
         let constant = sum(destination.constant, scratch.constant)?;
-        for (&v, &value) in &scratch.linear {
-            sum(destination.linear.get(&v).copied().unwrap_or(0.0), value)?;
+        for (v, &value) in &scratch.linear {
+            sum(destination.linear.get(v).copied().unwrap_or(0.0), value)?;
         }
-        for (&pair, &value) in &scratch.quadratic {
-            sum(destination.quadratic.get(&pair).copied().unwrap_or(0.0), value)?;
+        for (pair, &value) in &scratch.quadratic {
+            sum(destination.quadratic.get(pair).copied().unwrap_or(0.0), value)?;
         }
 
         destination.constant = constant;
@@ -1386,16 +1830,24 @@ mod tests {
         Ok(())
     }
 
-    fn assert_accumulator_bits(actual: &Accumulator, expected: &Accumulator) {
-        assert_eq!(actual.constant.to_bits(), expected.constant.to_bits());
-        assert_eq!(actual.linear.len(), expected.linear.len());
-        assert_eq!(actual.quadratic.len(), expected.quadratic.len());
-        for (key, value) in &expected.linear {
-            assert_eq!(actual.linear.get(key).map(|v| v.to_bits()), Some(value.to_bits()));
-        }
-        for (key, value) in &expected.quadratic {
-            assert_eq!(actual.quadratic.get(key).map(|v| v.to_bits()), Some(value.to_bits()));
-        }
+    #[expect(clippy::type_complexity, reason = "test-only view")]
+    fn assert_merged_bits(
+        actual: (Vec<(VarId, f64)>, Vec<(VarId, VarId, f64)>, f64),
+        expected: (Vec<(VarId, f64)>, Vec<(VarId, VarId, f64)>, f64),
+    ) {
+        let bits =
+            |(linear, quadratic, constant): (Vec<(VarId, f64)>, Vec<(VarId, VarId, f64)>, f64)| {
+                (
+                    linear.into_iter().map(|(v, c)| (v, c.to_bits())).collect::<Vec<_>>(),
+                    quadratic.into_iter().map(|(a, b, h)| (a, b, h.to_bits())).collect::<Vec<_>>(),
+                    constant.to_bits(),
+                )
+            };
+        assert_eq!(bits(actual), bits(expected));
+    }
+
+    fn assert_accumulator_bits(actual: &Accumulator, expected: &Reference) {
+        assert_merged_bits(actual.merged(), expected.merged());
     }
 
     #[test]
@@ -1427,7 +1879,7 @@ mod tests {
                         let right = Expr::new(right_id, &arena).into_affine().unwrap();
                         let terms = crate::LinearTerms::borrowed(&coeffs, offset);
                         let mut builder = QuadraticBuilder::with_capacity(&arena, 16, 64);
-                        let mut expected = Accumulator::default();
+                        let mut expected = Reference::default();
                         for _ in 0..3 {
                             let reference =
                                 ordered_product_reference(&mut expected, weight, &terms, &terms);
@@ -1437,14 +1889,14 @@ mod tests {
                         }
 
                         builder.build_terms();
-                        expected.clear();
+                        expected = Reference::default();
                         let reference =
                             ordered_product_reference(&mut expected, 0.1, &terms, &terms);
                         assert_eq!(builder.add_product(0.1, &left, &right).map(|_| ()), reference);
 
                         assert_accumulator_bits(&builder.coefficients, &expected);
                         builder.clear();
-                        assert_accumulator_bits(&builder.coefficients, &Accumulator::default());
+                        assert_accumulator_bits(&builder.coefficients, &Reference::default());
                     }
                 }
             }
@@ -1472,7 +1924,7 @@ mod tests {
             builder.add_linear_raw(3.0, VarId(0)).unwrap();
             assert_eq!(builder.add_product(weight, &bad, &bad).unwrap_err(), error);
 
-            let mut expected = Accumulator { constant: 7.0, ..Accumulator::default() };
+            let mut expected = Reference { constant: 7.0, ..Reference::default() };
             expected.add_linear(VarId(0), 3.0).unwrap();
             assert_accumulator_bits(&builder.coefficients, &expected);
 
@@ -1485,24 +1937,211 @@ mod tests {
     }
 
     #[test]
-    fn empty_map_transfers_wait_for_all_merge_validation() {
+    fn merges_validate_every_destination_before_any_change() {
         let mut destination = Accumulator::default();
-        destination.quadratic.insert((VarId(0), VarId(0)), f64::MAX);
+        destination.add_quadratic(VarId(0), VarId(0), f64::MAX).unwrap();
         let mut scratch = Accumulator::default();
-        scratch.linear.insert(VarId(1), 2.0);
-        scratch.quadratic.insert((VarId(0), VarId(0)), f64::MAX);
+        scratch.add_linear(VarId(1), 2.0).unwrap();
+        scratch.add_quadratic(VarId(0), VarId(0), f64::MAX).unwrap();
         assert_eq!(destination.merge(&mut scratch), Err(QuadraticBuildError::AccumulationOverflow));
-        assert!(destination.linear.is_empty());
-        assert_eq!(scratch.linear.len(), 1, "failed merge must not transfer a map");
-        assert_eq!(destination.quadratic[&(VarId(0), VarId(0))], f64::MAX);
+        assert_eq!(*destination.linear, []);
+        assert_eq!(scratch.linear.len(), 1, "a failed merge must not transfer entries");
+        assert_eq!(destination.merged().1, [(VarId(0), VarId(0), f64::MAX)]);
 
         destination.clear();
         scratch.constant = -0.0;
         destination.merge(&mut scratch).unwrap();
         assert_eq!(destination.constant.to_bits(), 0.0_f64.to_bits());
-        assert_eq!(destination.linear[&VarId(1)], 2.0);
-        assert!(scratch.linear.is_empty());
-        assert!(scratch.quadratic.is_empty());
+        assert_eq!(destination.merged().0, [(VarId(1), 2.0)]);
+        assert_eq!(*scratch.linear, []);
+        assert_eq!(*scratch.quadratic, []);
+    }
+
+    #[test]
+    fn near_overflow_inputs_switch_to_exact_insertion_and_back() {
+        let mut acc = Accumulator::default();
+        acc.add_linear(VarId(0), f64::MAX).unwrap();
+        acc.add_linear(VarId(1), f64::MAX).unwrap();
+        assert!(acc.linear.exact);
+        assert_eq!(
+            acc.add_linear(VarId(0), f64::MAX),
+            Err(QuadraticBuildError::AccumulationOverflow)
+        );
+
+        acc.add_linear(VarId(0), -f64::MAX).unwrap();
+        acc.add_linear(VarId(1), -f64::MAX).unwrap();
+        acc.add_linear(VarId(2), 1.0).unwrap();
+        acc.add_linear(VarId(2), 2.0).unwrap();
+        assert_eq!(acc.linear.len(), 3);
+        assert_eq!(
+            (0..3).map(|i| acc.linear.coefficient_at(i)).collect::<Vec<_>>(),
+            [0.0, 0.0, 3.0]
+        );
+
+        // Compaction finds a fb.
+        acc.linear.compact();
+        assert!(!acc.linear.exact);
+        assert_eq!(acc.linear.magnitude, 3.0);
+
+        acc.add_linear(VarId(2), 1.0).unwrap();
+        assert_eq!(acc.linear.len(), 2);
+        assert_eq!(acc.finish().linear(), [(VarId(2), 4.0)]);
+    }
+
+    #[test]
+    fn exact_mode_matches_running_sums_for_insertions_and_merges() {
+        let values = [f64::MAX, -f64::MAX, 0.75 * f64::MAX, 1.0, -0.5, 1e300, -1e300];
+        for merge_every in [0, 3, 17] {
+            let mut acc = Accumulator::default();
+            let mut scratch = Accumulator::default();
+            let mut reference = Reference::default();
+            let mut pending = Reference::default();
+            for i in 0..5_000_usize {
+                let v = VarId(u32::try_from(i * 7 % 37).unwrap());
+                let w = VarId(u32::try_from(i * 5 % 11).unwrap());
+                let c = values[i * 3 % values.len()];
+                if merge_every == 0 {
+                    assert_eq!(acc.add_linear(v, c), reference.add_linear(v, c));
+                    assert_eq!(acc.add_quadratic(v, w, c), reference.add_quadratic(v, w, c));
+
+                    continue;
+                }
+                let staged = scratch.add_linear(v, c).and(scratch.add_quadratic(v, w, c));
+                let expected = pending.add_linear(v, c).and(pending.add_quadratic(v, w, c));
+                assert_eq!(staged, expected);
+
+                if staged.is_err() {
+                    scratch.clear();
+                    pending = Reference::default();
+                } else if i % merge_every == 0 {
+                    assert_eq!(acc.merge(&mut scratch), reference.merge(&mut pending));
+                    scratch.clear();
+                    pending = Reference::default();
+                }
+            }
+
+            assert_accumulator_bits(&acc, &reference);
+            assert!(acc.linear.len() <= 2 * 37_usize.max(COMPACT_THRESHOLD));
+        }
+    }
+
+    #[test]
+    fn duplicate_variable_leaves_round_like_the_unfused_operators() {
+        let mut raw = ExprArena::new();
+        let first = raw.linear(vec![(VarId(0), 0.1)], 0.0);
+        let duplicate = raw.linear(vec![(VarId(0), 0.2), (VarId(0), 0.3)], 0.0);
+        let arena = ExprArenaCell::new(raw);
+        let first = Expr::<crate::Dynamic>::new(first, &arena);
+        let duplicate = Expr::<crate::Dynamic>::new(duplicate, &arena);
+        assert_ne!(((0.1 + 0.2) + 0.3_f64).to_bits(), (0.1 + (0.2 + 0.3_f64)).to_bits());
+
+        for scale in [1.0, 3.0] {
+            let mut builder = QuadraticBuilder::new(&arena);
+            builder.begin_term();
+            assert_eq!(builder.add_numeric_leaf(1.0, &first), Ok(true));
+            assert_eq!(builder.add_numeric_leaf(scale, &duplicate), Ok(true));
+            assert!(builder.end_term(true));
+
+            let fused = builder.build_terms();
+            let unfused = first.clone() + scale * duplicate.clone();
+            let mut reference = QuadraticBuilder::new(&arena);
+            reference.add_quadratic(1.0, &unfused).unwrap();
+            let unfused = reference.build_terms();
+            assert_eq!(fused.linear().len(), 1);
+            assert_eq!(fused.linear()[0].1.to_bits(), unfused.linear()[0].1.to_bits());
+        }
+    }
+
+    #[test]
+    fn merges_compact_the_source_without_indexing_and_keep_it_usable() {
+        let mut destination = Accumulator::default();
+        destination.add_linear(VarId(0), f64::MAX).unwrap();
+        let mut scratch = Accumulator::default();
+        let mut pending = Reference::default();
+        for (v, c) in [(0, f64::MAX), (1, f64::MAX), (1, -f64::MAX), (2, 1.0)] {
+            scratch.add_linear(VarId(v), c).unwrap();
+            pending.add_linear(VarId(v), c).unwrap();
+        }
+        assert!(scratch.linear.exact);
+        assert_eq!(destination.merge(&mut scratch), Err(QuadraticBuildError::AccumulationOverflow));
+        assert!(scratch.linear.slots.is_empty() && !scratch.linear.exact);
+
+        for (v, c) in [(0, -f64::MAX), (1, f64::MAX), (3, 2.0)] {
+            assert_eq!(scratch.add_linear(VarId(v), c), pending.add_linear(VarId(v), c));
+        }
+
+        assert_accumulator_bits(&scratch, &pending);
+    }
+
+    #[test]
+    fn distinct_keys_skip_the_index_and_repeats_build_it() {
+        let mut acc = Accumulator::default();
+        for i in 0..4096 {
+            acc.add_linear(VarId(i), 1.0).unwrap();
+        }
+        assert!(acc.linear.slots.is_empty(), "no repeats: the first index is dropped");
+
+        let period = u32::try_from(COMPACT_THRESHOLD).unwrap();
+        let mut periodic = Accumulator::default();
+        for i in 0..period {
+            periodic.add_linear(VarId(i), 1.0).unwrap();
+        }
+        assert_eq!(periodic.linear.slots.len(), COMPACT_THRESHOLD, "the first compaction indexes");
+
+        for i in 0..4 * period {
+            periodic.add_linear(VarId(i % period), 1.0).unwrap();
+        }
+        assert_eq!(
+            periodic.linear.len(),
+            COMPACT_THRESHOLD,
+            "repeats with that period stay in place"
+        );
+
+        let mut repeated = Accumulator::default();
+        for i in 0..4096 {
+            repeated.add_linear(VarId(i % 16), 1.0).unwrap();
+        }
+        assert_eq!(repeated.linear.slots.len(), 16);
+        assert_eq!(repeated.linear.len(), 16, "repeats update the indexed prefix in place");
+    }
+
+    #[test]
+    fn unique_products_expand_without_scratch_compaction_and_index_on_adoption() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let coeffs: Vec<_> = (0..64).map(|i| (VarId(i), 1.0 + f64::from(i))).collect();
+        let expression: Expr<'_, Affine> =
+            Expr::build(&arena, |a| a.push(ExprNode::Linear { coeffs, constant: 0.0 }));
+        let x = Expr::from_var(&arena, VarId(3));
+
+        let mut builder = QuadraticBuilder::new(&arena);
+        builder.add_product(1.0, &expression, &expression).unwrap();
+        assert_eq!(builder.coefficients.quadratic.len(), 64 * 65 / 2);
+        assert!(builder.coefficients.quadratic.slots.is_empty());
+
+        let before = builder.coefficients.quadratic.len();
+        builder.add_product(1.0, &x, &x).unwrap();
+        assert_eq!(builder.coefficients.quadratic.slots.len(), before);
+        assert_eq!(builder.coefficients.quadratic.len(), before, "updated in place");
+    }
+
+    #[test]
+    fn compaction_preserves_insertion_order_sums_and_bounds_duplicates() {
+        let mut acc = Accumulator::default();
+        let mut reference = Reference::default();
+        let values = [0.1, 0.2, -0.3, 1e-300, 7.0, -7.0, 1e16, 1.0];
+        for i in 0..20_000_usize {
+            let v = VarId(u32::try_from(i * 7 % 37).unwrap());
+            let w = VarId(u32::try_from(i * 11 % 29).unwrap());
+            let c = values[i % values.len()];
+            acc.add_linear(v, c).unwrap();
+            acc.add_quadratic(v, w, c).unwrap();
+            reference.add_linear(v, c).unwrap();
+            reference.add_quadratic(v, w, c).unwrap();
+            assert!(acc.linear.len() <= 2 * 37_usize.max(COMPACT_THRESHOLD));
+            assert!(acc.quadratic.len() <= 2 * (37_usize * 29).max(COMPACT_THRESHOLD));
+        }
+
+        assert_accumulator_bits(&acc, &reference);
     }
 
     #[test]
@@ -1516,10 +2155,10 @@ mod tests {
         let first = (0.1_f64 * 0.1) * 0.3;
         let second = (0.1_f64 * 0.3) * 0.1;
         assert_ne!((first + second).to_bits(), (2.0 * first).to_bits());
-        assert_eq!(
-            builder.coefficients.quadratic[&(VarId(1), VarId(0))].to_bits(),
-            (first + second).to_bits()
-        );
+
+        let (_, quadratic, _) = builder.coefficients.merged();
+        let entry = quadratic.iter().find(|&&(a, b, _)| (a, b) == (VarId(1), VarId(0))).unwrap();
+        assert_eq!(entry.2.to_bits(), (first + second).to_bits());
     }
 
     #[test]
@@ -1565,7 +2204,7 @@ mod tests {
                 let mut builder = QuadraticBuilder::new(&arena);
                 builder.add_product(weight, &left, &right).unwrap();
                 let terms = crate::LinearTerms::borrowed(&coeffs, 0.0);
-                let mut expected = Accumulator::default();
+                let mut expected = Reference::default();
                 ordered_product_reference(&mut expected, weight, &terms, &terms).unwrap();
                 assert_accumulator_bits(&builder.coefficients, &expected);
                 assert_eq!(builder.coefficients.quadratic.len(), count);
@@ -1605,7 +2244,7 @@ mod tests {
             builder.add_constant(7.0).unwrap();
             builder.add_linear_raw(3.0, VarId(0)).unwrap();
 
-            let mut expected = Accumulator { constant: 7.0, ..Accumulator::default() };
+            let mut expected = Reference { constant: 7.0, ..Reference::default() };
             expected.add_linear(VarId(0), 3.0).unwrap();
             let terms = crate::LinearTerms::borrowed(&coeffs, 0.0);
             let reference = ordered_product_reference(&mut expected, weight, &terms, &terms);

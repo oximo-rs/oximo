@@ -777,3 +777,155 @@ fn quadratic_sums_work_in_serial_and_parallel_forks() {
         });
     }
 }
+
+#[test]
+fn sum_of_products_bodies_emit_one_node_with_unfused_coefficient_bits() {
+    let m = Model::new("mixed bodies");
+    variable!(m, x[j in 0..8]);
+    let li: Vec<usize> = (0..256).map(|k| (k * 7 + 1) % 8).collect();
+    let lj: Vec<usize> = (0..256).map(|k| (k * 3 + 2) % 8).collect();
+    let c: Vec<f64> = (0..256).map(|k| [0.1, 0.3, -0.7, 1e-310, 1.1, -0.1, 3.0][k % 7]).collect();
+    let f: Vec<_> = (0..8).map(|j| 0.3 * x[j] + 0.1).collect();
+
+    let pairs = [
+        (
+            one_node(&m, || sum!(m, x[li[k]] * x[lj[k]] + c[k] * x[li[k]] for k in 0..256)),
+            sum!(m, unfused: x[li[k]] * x[lj[k]] + c[k] * x[li[k]] for k in 0..256),
+        ),
+        (
+            one_node(&m, || {
+                sum!(m, c[k] * x[li[k]] * x[lj[k]] - x[li[k]] * x[li[k]] + 1.5
+                for k in 0..256)
+            }),
+            sum!(m, unfused: c[k] * x[li[k]] * x[lj[k]] - x[li[k]] * x[li[k]] + 1.5
+                for k in 0..256),
+        ),
+        (
+            one_node(&m, || {
+                sum!(m, x[li[k]] - &f[lj[k]] * &f[li[k]] - c[k] * x[lj[k]] + c[k]
+                for k in 0..256)
+            }),
+            sum!(m, unfused: x[li[k]] - &f[lj[k]] * &f[li[k]] - c[k] * x[lj[k]] + c[k]
+                for k in 0..256),
+        ),
+        (
+            sum!(m, (x[li[k]] * x[lj[k]]) + (c[k] * x[li[k]] + x[lj[k]]) for k in 0..256),
+            sum!(m, unfused: (x[li[k]] * x[lj[k]]) + (c[k] * x[li[k]] + x[lj[k]])
+                for k in 0..256),
+        ),
+    ];
+
+    let scaled: Vec<_> = (0..8).map(|j| 0.7 * x[j] * x[(j + 3) % 8] - 0.1 * x[j]).collect();
+    let pairs = pairs.into_iter().chain([(
+        sum!(m, c[k] * &scaled[li[k]] - x[lj[k]] * x[li[k]] for k in 0..256),
+        sum!(m, unfused: c[k] * &scaled[li[k]] - x[lj[k]] * x[li[k]] for k in 0..256),
+    )]);
+
+    for (fused, unfused) in &pairs.collect::<Vec<_>>() {
+        same_coefficients(&terms(fused), &terms(unfused));
+        let point: Vec<f64> = (0..8).map(|j| 0.25 * f64::from(j) - 0.6).collect();
+        let (fused, unfused) = (value(fused, &point), value(unfused, &point));
+        assert!((fused - unfused).abs() <= 1e-12 * unfused.abs().max(1.0));
+    }
+
+    let affine: Expr<'_, Affine> = sum!(m, c[k] * x[li[k]] + x[lj[k]] for k in 0..4);
+    let reference = sum!(m, unfused: c[k] * x[li[k]] + x[lj[k]] for k in 0..4);
+    same_coefficients(&terms(&affine), &terms(&reference));
+}
+
+#[test]
+fn symbolic_parts_keep_the_source_operators_and_numeric_prefixes() {
+    let m = Model::new("symbolic parts");
+    variable!(m, x[j in 0..4]);
+    param!(m, p = 2.0);
+    let parameterized = sum!(m, p * x[i] * x[i] + x[i] for i in 0..4);
+    let nonlinear: Expr<'_, Nonlinear> = sum!(m, x[i] * x[i] - x[i].sin() for i in 0..4);
+
+    let interleaved = sum!(m, x[i] * x[i] + (if i % 2 == 1 { p * x[i] } else { 2.0 * x[i] })
+        for i in 0..4);
+    let point = [0.5, -1.0, 2.0, 3.0];
+    for parameter in [2.0, -3.0] {
+        p.set_param_value(parameter).unwrap();
+        let squares: f64 = point.iter().map(|v| v * v).sum();
+        let total: f64 = point.iter().sum();
+        assert_eq!(value(&parameterized, &point), parameter * squares + total);
+        assert_eq!(
+            value(&interleaved, &point),
+            squares + 2.0 * (point[0] + point[2]) + parameter * (point[1] + point[3])
+        );
+    }
+
+    let sines: f64 = point.iter().map(|v| v.sin()).sum();
+    let squares: f64 = point.iter().map(|v| v * v).sum();
+    assert!((value(&nonlinear, &point) - (squares - sines)).abs() < 1e-12);
+
+    variable!(m, y[j in 0..40]);
+    let wide = 1.0 * sum!(m, y[j] for j in 0..40);
+    let fused = sum!(m, x[i] * x[i] + &wide for i in 0..3);
+    let unfused = sum!(m, unfused: x[i] * x[i] + &wide for i in 0..3);
+    same_coefficients(&terms(&fused), &terms(&unfused));
+}
+
+#[test]
+fn foreign_parts_finish_callbacks_without_emitting_collector_nodes() {
+    let m = Model::new("local");
+    let other = Model::new("foreign");
+    variable!(m, x);
+    variable!(other, y);
+    param!(m, p = 2.0);
+
+    let (symbolic, numeric) = (p * x, 1.0 * x);
+    for symbolic_prefix in [false, true] {
+        let before = (m.arena().len(), other.arena().len());
+        let mut visited = Vec::new();
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            sum!(m, (if symbolic_prefix && i == 0 { &symbolic } else { &numeric }) * x
+                + { visited.push(i); if i == 2 { y } else { x } }
+                for i in 0..4)
+        }));
+        assert!(result.is_err());
+        assert_eq!(visited, [0, 1, 2, 3]);
+        assert_eq!((m.arena().len(), other.arena().len()), before);
+    }
+}
+
+#[test]
+fn custom_part_types_fall_back_to_their_own_operators() {
+    struct Shift<'a>(Expr<'a, Affine>);
+    impl<'a> std::ops::Add<Shift<'a>> for Expr<'a, Quadratic> {
+        type Output = Expr<'a, Quadratic>;
+        fn add(self, shift: Shift<'a>) -> Expr<'a, Quadratic> {
+            self + shift.0 + 1.0
+        }
+    }
+
+    let m = Model::new("custom parts");
+    variable!(m, x[j in 0..3]);
+    let shifted = sum!(m, x[i] * x[i] + Shift(2.0 * x[i]) for i in 0..3);
+    let point = [1.0, 2.0, 3.0];
+    assert_eq!(value(&shifted, &point), 14.0 + 12.0 + 3.0);
+}
+
+#[test]
+fn the_eager_limit_applies_per_addition_as_in_the_operators() {
+    let m = Model::new("per addition");
+    variable!(m, x[j in 0..24]);
+    let weights: Vec<f64> = (0..25).map(|j| 0.3 + 0.1 * f64::from(j)).collect();
+    let shared = sum!(m, weights[j] * x[j] for j in 0..12);
+    let fused = one_node(&m, || {
+        sum!(m, x[i] * x[i + 1] + &shared - &shared + &shared
+        for i in 12..20)
+    });
+    let unfused = sum!(m, unfused: x[i] * x[i + 1] + &shared - &shared + &shared for i in 12..20);
+    same_coefficients(&terms(&fused), &terms(&unfused));
+
+    let low = sum!(m, weights[j + 1] * x[j] for j in 0..20);
+    let high = sum!(m, -weights[j] * x[j] for j in 4..24);
+    let before = m.arena().len();
+    let fused = sum!(m, x[i] * x[i] + &low + &high for i in 0..3);
+    assert!(m.arena().len() > before + 1, "terms past the limit stay symbolic");
+
+    let unfused = sum!(m, unfused: x[i] * x[i] + &low + &high for i in 0..3);
+    same_coefficients(&terms(&fused), &terms(&unfused));
+}
