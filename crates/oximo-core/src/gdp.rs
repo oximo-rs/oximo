@@ -16,7 +16,8 @@ use crate::function_set::{
     FunctionDegree, IntoAffineFunction, IntoFunction, PreparedScalarConstraint, RotatedHead,
     ScalarConstraintInput, SocHeadInput, SocMember,
 };
-use crate::{FromIndexKey, IndexKey, Model, ReformulatedModel, Set, display_index_key};
+use crate::set::SetData;
+use crate::{FromIndexKey, LookupKey, Model, ReformulatedModel, Set};
 
 macro_rules! gdp_id {
     ($name:ident) => {
@@ -391,46 +392,60 @@ pub enum GdpRangeHandles {
 }
 
 /// Ordered indexed GDP family with typed keys.
-#[derive(Clone, Debug)]
 pub struct GdpFamily<K, T> {
-    entries: Vec<(IndexKey, T)>,
-    lookup: FxHashMap<IndexKey, usize>,
+    values: Vec<T>,
+    set: Arc<SetData>,
     marker: PhantomData<fn() -> K>,
+}
+
+impl<K, T: Clone> Clone for GdpFamily<K, T> {
+    fn clone(&self) -> Self {
+        Self { values: self.values.clone(), set: Arc::clone(&self.set), marker: PhantomData }
+    }
+}
+
+impl<K, T: std::fmt::Debug> std::fmt::Debug for GdpFamily<K, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GdpFamily")
+            .field("entries", &self.set.key_refs().zip(&self.values).collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl<K, T> GdpFamily<K, T> {
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.values.is_empty()
     }
 
-    pub fn get_ref(&self, key: impl Into<IndexKey>) -> Option<&T> {
-        self.lookup.get(&key.into()).map(|&i| &self.entries[i].1)
+    /// Entry at `key`.
+    pub fn get_ref(&self, key: impl LookupKey) -> Option<&T> {
+        key.with_key(|key| self.set.position(key)).map(|position| &self.values[position])
     }
 }
 
 impl<K: FromIndexKey, T> GdpFamily<K, T> {
     pub fn iter_ref(&self) -> impl Iterator<Item = (K, &T)> {
-        self.entries.iter().map(|(k, v)| (K::from_index_key(k), v))
+        self.set.key_refs().map(K::from_key_ref).zip(&self.values)
     }
 }
 
 impl<K, T: Copy> GdpFamily<K, T> {
-    pub fn get(&self, key: impl Into<IndexKey>) -> Option<T> {
+    pub fn get(&self, key: impl LookupKey) -> Option<T> {
         self.get_ref(key).copied()
     }
 
     pub fn values(&self) -> impl ExactSizeIterator<Item = T> + DoubleEndedIterator + '_ {
-        self.entries.iter().map(|(_, value)| *value)
+        self.values.iter().copied()
     }
 }
 
 impl<K: FromIndexKey, T: Copy> GdpFamily<K, T> {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (K, T)> + DoubleEndedIterator + '_ {
-        self.entries.iter().map(|(key, value)| (K::from_index_key(key), *value))
+        self.set.key_refs().map(K::from_key_ref).zip(self.values.iter().copied())
     }
 }
 
@@ -452,7 +467,7 @@ pub enum ReformulationState {
     Reformulated,
 }
 
-impl<K, T, Q: Into<IndexKey>> Index<Q> for GdpFamily<K, T> {
+impl<K, T, Q: LookupKey> Index<Q> for GdpFamily<K, T> {
     type Output = T;
 
     fn index(&self, index: Q) -> &T {
@@ -1666,16 +1681,11 @@ impl Model {
         set: &Set<K>,
         mut rule: impl FnMut(K, String) -> T,
     ) -> GdpFamily<K, T> {
-        let entries: Vec<_> = set
-            .iter()
-            .map(|key| {
-                let name = format!("{prefix}[{}]", display_index_key(&key));
-                let value = rule(K::from_index_key(&key), name);
-                (key, value)
-            })
+        let values = set
+            .iter_ref()
+            .map(|key| rule(K::from_key_ref(key), format!("{prefix}[{key}]")))
             .collect();
-        let lookup = entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
-        GdpFamily { entries, lookup, marker: PhantomData }
+        GdpFamily { values, set: Arc::clone(set.data()), marker: PhantomData }
     }
 
     #[doc(hidden)]

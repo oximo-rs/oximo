@@ -145,3 +145,21 @@ fn range_overrides_follow_lower_and_upper_sides_for_both_representations() {
     assert_eq!(BigMValues::lower(1.0).upper, None);
     assert_eq!(BigMValues::upper(1.0).lower, None);
 }
+
+#[test]
+fn gdp_families_take_the_same_key_forms_as_other_families() {
+    let model = Model::new("gdp_keys");
+    let modes = Set::strings(["on", "off"]);
+    boolean_variable!(model, pick[_m in modes]);
+    let on = pick.get("on").unwrap().id();
+    let owned = String::from("on");
+    assert_eq!(pick.get(&owned).unwrap().id(), on);
+    assert_eq!(pick.get(owned).unwrap().id(), on);
+    assert_eq!(pick.get_ref("on").unwrap().id(), on);
+    assert_eq!(pick[&IndexKey::from("on")].id(), on);
+    assert_eq!(pick[IndexKeyRef::from("on")].id(), on);
+    assert!(pick.get("auto").is_none());
+
+    let names: Vec<String> = pick.iter().map(|(k, _)| k).collect();
+    assert_eq!(names, ["on", "off"]);
+}

@@ -124,7 +124,7 @@ result.report(&model)         // Result<ModelReport, ModelMismatchError>
 
 // Indexed variables
 result.value_of_idx(&flow, "nyc")                           // Result<Option<f64>, ModelMismatchError>
-result.values_of(&flow)?                                    // Iterator<(&IndexKey, f64)>
+result.values_of(&flow)?                                    // Iterator<(IndexKeyRef, f64)>
 result.values_of(&flow)?.filter(|(_, v)| *v != 0.0)         // nonzero only
 ```
 

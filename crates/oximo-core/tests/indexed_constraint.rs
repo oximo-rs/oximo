@@ -266,3 +266,136 @@ fn sums_acknowledge_unused_bindings_and_allow_moves() {
         assert!((linear.coeffs[0].1 - 10.0).abs() < f64::EPSILON);
     }
 }
+
+#[test]
+fn gapped_and_contiguous_int_domains_support_lookup() {
+    let m = Model::new("int_ids");
+    variable!(m, x);
+    let gaps = Set::from_ints([4, 0, 2]);
+    let gapped: IndexedConstraint<usize, _, _> = constraint!(m, gapped[_i in gaps], x <= 5.0);
+
+    assert_eq!(gapped.iter().map(|(i, _)| i).collect::<Vec<_>>(), [4, 0, 2]);
+    for (i, cid) in gapped.iter() {
+        assert_eq!(gapped.get(i), Some(cid));
+        assert_eq!(m.constraint_handle(&format!("gapped[{i}]")), Some(cid.erase()));
+    }
+    assert_eq!(gapped.get(1), None);
+    assert_eq!(gapped.get(5), None);
+
+    let contig = Set::from_ints(5..9);
+    let rows: IndexedConstraint<usize, _, _> = constraint!(m, contig[_i in contig], x <= 5.0);
+    for (i, cid) in rows.iter() {
+        assert_eq!(rows.get(i), Some(cid));
+        assert_eq!(m.constraint_handle(&format!("contig[{i}]")), Some(cid.erase()));
+    }
+    assert_eq!(rows.get(4), None);
+    assert_eq!(rows.get(9), None);
+}
+
+#[test]
+#[expect(clippy::needless_borrows_for_generic_args, reason = "checks the reference key forms")]
+fn every_key_form_reaches_the_same_entry() {
+    let m = Model::new("key_forms");
+    let names = Set::strings(["west", "a_plant_name_longer_than_twenty_three"]);
+    variable!(m, x[_p in names] >= 0.0);
+    param!(m, cap[_p in names] = 1.0);
+    let rows: IndexedConstraint<String, _, _> = constraint!(m, supply[p in names], x[p] <= 5.0);
+
+    let long = String::from("a_plant_name_longer_than_twenty_three");
+    let owned = IndexKey::from(long.as_str());
+    use smol_str::SmolStr;
+    let id = x.get(long.as_str()).unwrap().id();
+    for got in [
+        x.get(&long),
+        x.get(&&long),
+        x.get(long.clone()),
+        x.get(SmolStr::new(&long)),
+        x.get(&owned),
+        x.get(owned.clone()),
+        x.get(IndexKeyRef::from(&owned)),
+    ] {
+        assert_eq!(got.map(|e| e.id()), Some(id));
+    }
+    assert_eq!(x[&long].id(), id);
+    assert_eq!(x[IndexKeyRef::from("west")].id(), x["west"].id());
+    assert!(x.get("east").is_none());
+    assert_eq!(rows.get(&long), rows.get(owned));
+
+    m.set_param_idx(&cap, "west", 4.0).unwrap();
+    assert_eq!(m.param_value_idx(&cap, &String::from("west")), Ok(Some(4.0)));
+    assert_eq!(m.param_value_idx(&cap, "east"), Ok(None));
+    assert!(m.set_param_idx(&cap, "east", 1.0).is_err());
+
+    for (key, e) in x.iter() {
+        assert_eq!(x.get(key).map(|f| f.id()), Some(e.id()));
+        assert_eq!(key, key.into_owned());
+    }
+    use rayon::prelude::*;
+    let borrowed: Vec<IndexKeyRef<'_>> = names.par_iter_ref().collect();
+    assert_eq!(borrowed, names.iter_ref().collect::<Vec<_>>());
+}
+
+#[test]
+#[expect(clippy::needless_borrows_for_generic_args, reason = "checks the reference key forms")]
+fn integer_and_tuple_keys_by_value_or_reference() {
+    let model = Model::new("int_tuple_keys");
+    let idx: Vec<usize> = vec![0, 2, 4];
+    let gapped = Set::from_ints(idx.iter().copied());
+    variable!(model, y[_i in gapped]);
+
+    for i in &idx {
+        assert_eq!(y.get(i).map(|e| e.id()), y.get(*i).map(|e| e.id()));
+        assert!(y.get(i).is_some());
+    }
+
+    let (wide, narrow) = (2_i64, 2_i32);
+    assert_eq!(y.get(&wide).map(|e| e.id()), y.get(&narrow).map(|e| e.id()));
+
+    let names = Set::strings(["a", "b"]);
+    let grid = &names * &Set::range(0..3);
+    variable!(model, z[_k in grid]);
+    let pair = IndexKey::from(("b", 2));
+    let id = z.get(&pair).unwrap().id();
+    assert_eq!(z.get(("b", 2)).unwrap().id(), id);
+    assert_eq!(z.get((String::from("b"), 2_usize)).unwrap().id(), id);
+    assert_eq!(z[("b", 2)].id(), id);
+    assert!(z.get(("b", 3)).is_none());
+    assert!(z.get(("b", 2, 0)).is_none());
+
+    let cube = &grid * &Set::range(0..2);
+    variable!(model, w[_k in cube]);
+    let flat = w.get(("a", 1, 1)).unwrap().id();
+    assert_eq!(w.get((("a", 1), 1)).unwrap().id(), flat);
+    assert_eq!(w.get((IndexKey::from(("a", 1)), 1)).unwrap().id(), flat);
+}
+
+#[test]
+fn one_tuple_keys_are_rejected_whether_or_not_the_set_is_dense() {
+    let m = Model::new("one_tuples");
+    let dense = Set::from_ints([3, 4, 5]);
+    let gapped = Set::from_ints([3, 5, 7]);
+    variable!(m, d[_i in dense]);
+    variable!(m, g[_i in gapped]);
+    assert!(d.is_dense() && !g.is_dense());
+
+    let one = IndexKey::Tuple(vec![IndexKey::Int(5)].into_boxed_slice());
+    assert!(d.get(5).is_some() && g.get(5).is_some());
+    assert!(d.get(&one).is_none());
+    assert!(g.get(&one).is_none());
+}
+
+#[test]
+fn consuming_filter_on_a_set_a_family_shares_keeps_the_family_intact() {
+    let m = Model::new("shared_filter");
+    let s = Set::strings(["a", "b", "c", "d"]);
+    variable!(m, x[_k in s]);
+    let kept = s.clone().into_filter(|k| k.as_str() != Some("b"));
+    let kept_ref = s.clone().into_filter_ref(|k| k != "c");
+    assert_eq!(kept.iter_ref().collect::<Vec<_>>(), ["a", "c", "d"]);
+    assert_eq!(kept_ref.iter_ref().collect::<Vec<_>>(), ["a", "b", "d"]);
+
+    assert_eq!(x.iter().map(|(k, _)| k.to_string()).collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+    let only = Set::from_ints([1, 2, 3, 5]).into_filter_ref(|k| k.as_i64() != Some(5));
+    assert!(only.is_range());
+    assert_eq!(only.len(), 3);
+}
