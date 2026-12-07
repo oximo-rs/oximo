@@ -42,7 +42,9 @@ pub use crate::reformulation::{
     IndicatorReformulationArtifacts, IndicatorReformulationOptions, ReformulatedModel,
     ReformulationError, SosReformulationArtifacts, SosReformulationOptions,
 };
-pub use crate::set::{FromIndexKey, IndexKey, IndexTuple, Set, SetIter};
+pub use crate::set::{
+    FromIndexKey, FromIndexKeyRef, IndexKey, IndexKeyRef, IndexTuple, LookupKey, Set, SetIter,
+};
 pub use crate::soc::{
     RotatedSocConstraintHandle, SocConstraint, SocConstraintHandle, SocConstraintId, SocForm,
     SocHead, SocKind,

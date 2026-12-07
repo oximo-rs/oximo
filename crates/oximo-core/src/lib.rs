@@ -76,8 +76,8 @@ pub use semantic::{
     SymmetricAffineData, VariableVectorData, VariableVectorRef, VectorAffineData,
 };
 pub use set::{
-    Axis, FromIndexKey, FromIndexKeyRef, IndexKey, IndexKeyRef, IndexTuple, KeyCat, ScalarKey, Set,
-    SetIter,
+    Axis, FromIndexKey, FromIndexKeyRef, IndexKey, IndexKeyRef, IndexTuple, KeyCat, LookupKey,
+    ScalarKey, Set, SetIter,
 };
 pub use shared::SharedSlice;
 #[doc(hidden)]
