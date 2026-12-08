@@ -1681,6 +1681,7 @@ impl Model {
         set: &Set<K>,
         mut rule: impl FnMut(K, String) -> T,
     ) -> GdpFamily<K, T> {
+        set.data().assert_distinct_keys();
         let values = set
             .iter_ref()
             .map(|key| rule(K::from_key_ref(key), format!("{prefix}[{key}]")))

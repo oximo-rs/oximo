@@ -173,6 +173,7 @@ impl Model {
         K: FromIndexKey,
         F: Fn(K) -> f64 + Send + Sync,
     {
+        set.data().assert_distinct_keys();
         let len = set.len();
         if !indexed_parallel(len, forced_parallel, PAR_INDEXED_METADATA_THRESHOLD) {
             self.parameters.borrow_mut().reserve(len);
@@ -263,6 +264,7 @@ impl Model {
         F: Fn(K) -> C + Send + Sync,
         C: crate::function_set::ScalarConstraintInput,
     {
+        set.data().assert_distinct_keys();
         let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
 
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_ALGEBRAIC_THRESHOLD) {
@@ -392,6 +394,7 @@ impl Model {
         B2: IntoRhs<'a, D>,
         F: Fn(K) -> (E, B1, B2) + Send + Sync,
     {
+        set.data().assert_distinct_keys();
         let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
 
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_RANGE_THRESHOLD) {
@@ -848,6 +851,7 @@ impl Model {
         F: Fn(K) -> (E, bool, C),
         C: IntoAffineConstraint<'a>,
     {
+        set.data().assert_distinct_keys();
         let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let pending: Vec<_> = keys
             .iter()
@@ -891,6 +895,7 @@ impl Model {
         B2: IntoRhs<'a>,
         F: Fn(K) -> (T, bool, E, B1, B2),
     {
+        set.data().assert_distinct_keys();
         let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let mut pending = Vec::new();
         let mut row_counts = Vec::with_capacity(keys.len());
@@ -1082,6 +1087,7 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
     /// Panics if a scalar variable name collides with one already registered.
     pub fn build(self) -> IndexedVar<'a, K> {
         let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, _k } = self;
+        set.assert_distinct_keys();
         let len = set.len();
 
         if !indexed_parallel(len, parallel, PAR_INDEXED_METADATA_THRESHOLD) {

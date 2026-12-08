@@ -163,3 +163,11 @@ fn gdp_families_take_the_same_key_forms_as_other_families() {
     let names: Vec<String> = pick.iter().map(|(k, _)| k).collect();
     assert_eq!(names, ["on", "off"]);
 }
+
+#[test]
+#[should_panic(expected = "must not repeat a key")]
+fn families_reject_repeated_keys() {
+    let model = Model::new("repeated_keys");
+    let indices = Set::from_ints([5, 6, 5]);
+    boolean_variable!(model, _decisions[i in indices]);
+}

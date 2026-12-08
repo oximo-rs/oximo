@@ -73,6 +73,7 @@ pub struct Set<K = IndexKey> {
 pub(crate) struct SetData {
     repr: SetRepr,
     axes: Option<Box<[Axis]>>,
+    known_distinct: bool,
     lookup: OnceLock<Lookup>,
 }
 
@@ -90,20 +91,20 @@ impl<K> std::fmt::Debug for Set<K> {
 }
 
 impl<K> Set<K> {
-    fn from_data(repr: SetRepr, axes: Option<Box<[Axis]>>) -> Self {
+    fn from_data(repr: SetRepr, axes: Option<Box<[Axis]>>, known_distinct: bool) -> Self {
         debug_assert!(
             axes.as_ref().is_none_or(|a| a.iter().map(|a| a.len).product::<usize>() == repr.len()),
             "grid axes do not match the set's key count"
         );
 
-        let data = SetData { repr, axes, lookup: OnceLock::new() };
+        let data = SetData { repr, axes, known_distinct, lookup: OnceLock::new() };
         Self { data: Arc::new(data), _k: PhantomData }
     }
 
     /// Wrap a string or tuple payload (no grid axes).
-    fn from_repr(repr: SetRepr) -> Self {
+    fn from_repr(repr: SetRepr, known_distinct: bool) -> Self {
         debug_assert!(!matches!(repr, SetRepr::Range(_)), "integer sets go through `from_vals`");
-        Self::from_data(repr, None)
+        Self::from_data(repr, None, known_distinct)
     }
 
     /// Per-axis extents when this set is a dense integer grid (a range or a
@@ -132,7 +133,7 @@ impl<K> Set<K> {
         I: IntoIterator<Item = T>,
         T: Into<IndexTuple>,
     {
-        Self::from_repr(SetRepr::Tuples(iter.into_iter().map(Into::into).collect()))
+        Self::from_repr(SetRepr::Tuples(iter.into_iter().map(Into::into).collect()), false)
     }
 
     /// Filter keys with a predicate. Preserves the original variant where
@@ -143,11 +144,13 @@ impl<K> Set<K> {
         F: FnMut(&IndexKey) -> bool,
     {
         let trusted_ascending = self.is_dense_run();
+        let distinct = self.data.distinct_without_lookup();
         let repr = match &self.data.repr {
             SetRepr::Range(v) => {
                 return Self::from_vals(
                     v.iter().copied().filter(|i| f(&IndexKey::Int(*i))).collect(),
                     trusted_ascending,
+                    distinct,
                 );
             }
             SetRepr::Strings(v) => SetRepr::Strings(
@@ -177,7 +180,7 @@ impl<K> Set<K> {
                     .collect(),
             ),
         };
-        Self::from_repr(repr)
+        Self::from_repr(repr, distinct)
     }
 
     /// Filter keys with a predicate, consuming the set.
@@ -187,6 +190,7 @@ impl<K> Set<K> {
         F: FnMut(&IndexKey) -> bool,
     {
         let trusted_ascending = self.is_dense_run();
+        let distinct = self.data.distinct_without_lookup();
 
         // We only consume the keys when no family or clone shares them.
         let data = match Arc::try_unwrap(self.data) {
@@ -199,6 +203,7 @@ impl<K> Set<K> {
                 return Self::from_vals(
                     v.into_iter().filter(|i| f(&IndexKey::Int(*i))).collect(),
                     trusted_ascending,
+                    distinct,
                 );
             }
             SetRepr::Strings(v) => SetRepr::Strings(
@@ -226,7 +231,7 @@ impl<K> Set<K> {
                     .collect(),
             ),
         };
-        Self::from_repr(repr)
+        Self::from_repr(repr, distinct)
     }
 
     /// Filter keys with a predicate over the typed, by-value decoded key.
@@ -261,11 +266,13 @@ impl<K> Set<K> {
         F: FnMut(IndexKeyRef<'_>) -> bool,
     {
         let trusted_ascending = self.is_dense_run();
+        let distinct = self.data.distinct_without_lookup();
         let repr = match &self.data.repr {
             SetRepr::Range(v) => {
                 return Self::from_vals(
                     v.iter().copied().filter(|i| f(IndexKeyRef::Int(*i))).collect(),
                     trusted_ascending,
+                    distinct,
                 );
             }
             SetRepr::Strings(v) => SetRepr::Strings(
@@ -275,7 +282,7 @@ impl<K> Set<K> {
                 SetRepr::Tuples(v.iter().filter(|t| f(IndexKeyRef::Tuple(t))).cloned().collect())
             }
         };
-        Self::from_repr(repr)
+        Self::from_repr(repr, distinct)
     }
 
     /// Consuming variant of [`Self::filter_ref`].
@@ -285,6 +292,7 @@ impl<K> Set<K> {
         F: FnMut(IndexKeyRef<'_>) -> bool,
     {
         let trusted_ascending = self.is_dense_run();
+        let distinct = self.data.distinct_without_lookup();
         let data = match Arc::try_unwrap(self.data) {
             Ok(data) => data,
             Err(shared) => return Self { data: shared, _k: PhantomData }.filter_ref(f),
@@ -294,6 +302,7 @@ impl<K> Set<K> {
                 return Self::from_vals(
                     v.into_iter().filter(|i| f(IndexKeyRef::Int(*i))).collect(),
                     trusted_ascending,
+                    distinct,
                 );
             }
             SetRepr::Strings(v) => SetRepr::Strings(
@@ -303,7 +312,7 @@ impl<K> Set<K> {
                 v.into_iter().filter(|t| f(IndexKeyRef::Tuple(t.as_ref()))).collect(),
             ),
         };
-        Self::from_repr(repr)
+        Self::from_repr(repr, distinct)
     }
 
     /// Consuming typed filter that moves the set (see [`Self::into_filter`]).
@@ -391,7 +400,9 @@ impl<K> Set<K> {
                 .collect()
         };
 
-        Set::from_data(SetRepr::Tuples(out), axes)
+        let distinct =
+            a.data.has_uniform_arity() && a.data.keys_distinct() && b.data.keys_distinct();
+        Set::from_data(SetRepr::Tuples(out), axes, distinct)
     }
 }
 
@@ -420,7 +431,7 @@ impl Set<usize> {
         let len = vals.len();
         // Empty sets carry no axes, whichever constructor built them.
         let axes = (len > 0).then(|| Box::from([Axis { start, len }]));
-        Self::from_data(SetRepr::Range(vals), axes)
+        Self::from_data(SetRepr::Range(vals), axes, true)
     }
 
     /// Build an integer index set from an iterator of any primitive integer
@@ -439,7 +450,7 @@ impl Set<usize> {
     {
         let vals =
             iter.into_iter().map(|v| v.to_i64().expect("element out of i64 range")).collect();
-        Self::from_vals(vals, false)
+        Self::from_vals(vals, false, false)
     }
 }
 
@@ -452,7 +463,7 @@ impl<K> Set<K> {
 
     /// Wrap collected integers, recording a dense axis if they form a strictly
     /// ascending sequence of consecutive integers..
-    fn from_vals(vals: Vec<i64>, trusted_ascending: bool) -> Self {
+    fn from_vals(vals: Vec<i64>, trusted_ascending: bool, known_distinct: bool) -> Self {
         debug_assert!(
             !trusted_ascending || vals.windows(2).all(|w| w[0] < w[1]),
             "`trusted_ascending` values are not strictly ascending"
@@ -468,7 +479,7 @@ impl<K> Set<K> {
         };
         let axes = contiguous.then(|| Box::from([Axis { start: vals[0], len: vals.len() }]));
 
-        Self::from_data(SetRepr::Range(vals), axes)
+        Self::from_data(SetRepr::Range(vals), axes, known_distinct || trusted_ascending)
     }
 }
 
@@ -478,7 +489,7 @@ impl Set<String> {
         I: IntoIterator<Item = S>,
         S: Into<SmolStr>,
     {
-        Self::from_repr(SetRepr::Strings(iter.into_iter().map(Into::into).collect()))
+        Self::from_repr(SetRepr::Strings(iter.into_iter().map(Into::into).collect()), false)
     }
 }
 
@@ -1251,7 +1262,8 @@ enum Lookup {
     /// Distinct integers with a sufficiently small range for direct addressing.
     Slots(IntSlots),
     /// Positions hashed by the key they point at.
-    Hash(HashTable<u32>),
+    /// `distinct` is false when a key repeats.
+    Hash { table: HashTable<u32>, distinct: bool },
 }
 
 /// Direct-address table for an integer domain with gaps.
@@ -1356,7 +1368,7 @@ impl SetData {
                 IndexKeyRef::Int(v) => slots.get(v),
                 _ => None,
             },
-            Lookup::Hash(table) => {
+            Lookup::Hash { table, .. } => {
                 table.find(hash_key(key), |&p| self.key_ref(p as usize) == key).map(|&p| p as usize)
             }
         }
@@ -1376,6 +1388,44 @@ impl SetData {
             .collect::<Option<Box<[IndexKey]>>>()?;
 
         self.position(IndexKeyRef::Tuple(&parts))
+    }
+
+    /// Reject a set that repeats a key, so a family over it maps each key to
+    /// exactly one entry and lookup reaches every entry iteration yields.
+    ///
+    /// # Panics
+    /// Panics if any key occurs more than once.
+    pub(crate) fn assert_distinct_keys(&self) {
+        assert!(self.keys_distinct(), "an indexed family's set must not repeat a key");
+    }
+
+    /// Whether no key repeats, building the lookup only when how the set was
+    /// built does not already tell.
+    fn keys_distinct(&self) -> bool {
+        self.distinct_without_lookup()
+            || match self.lookup() {
+                Lookup::Slots(_) => true,
+                Lookup::Hash { distinct, .. } => *distinct,
+            }
+    }
+
+    /// Whether the set is known to be distinct without building its lookup.
+    /// `false` means unknown.
+    fn distinct_without_lookup(&self) -> bool {
+        self.axes.is_some()
+            || self.known_distinct
+            || matches!(
+                self.lookup.get(),
+                Some(Lookup::Slots(_) | Lookup::Hash { distinct: true, .. })
+            )
+    }
+
+    /// Whether every key has the same flattened arity.
+    fn has_uniform_arity(&self) -> bool {
+        match &self.repr {
+            SetRepr::Range(_) | SetRepr::Strings(_) => true,
+            SetRepr::Tuples(v) => v.windows(2).all(|w| w[0].len() == w[1].len()),
+        }
     }
 
     #[cfg(test)]
@@ -1400,6 +1450,7 @@ impl SetData {
         assert!(u32::try_from(len).is_ok(), "set too large to index: {len} keys");
 
         let mut table = HashTable::with_capacity(len);
+        let mut distinct = true;
         let rehash = |&p: &u32| hash_key(self.key_ref(p as usize));
         for position in 0..len {
             let key = self.key_ref(position);
@@ -1408,14 +1459,17 @@ impl SetData {
             let position = position as u32;
 
             match table.entry(hash_key(key), |&p| self.key_ref(p as usize) == key, rehash) {
-                Entry::Occupied(mut slot) => *slot.get_mut() = position,
+                Entry::Occupied(mut slot) => {
+                    distinct = false;
+                    *slot.get_mut() = position;
+                }
                 Entry::Vacant(slot) => {
                     slot.insert(position);
                 }
             }
         }
 
-        Lookup::Hash(table)
+        Lookup::Hash { table, distinct }
     }
 }
 
@@ -1524,7 +1578,7 @@ mod tests {
         }
         match set.lookup() {
             Lookup::Slots(_) => "slots",
-            Lookup::Hash(_) => "hash",
+            Lookup::Hash { .. } => "hash",
         }
     }
 
@@ -1538,6 +1592,10 @@ mod tests {
         let dup = Set::from_ints([5, 6, 5]);
         assert_eq!(kind(dup.data()), "hash");
         assert_eq!(dup.data().position(IndexKeyRef::Int(5)), Some(2));
+        let rejected = std::panic::catch_unwind(|| dup.data().assert_distinct_keys());
+        assert!(rejected.is_err());
+        Set::from_ints([0, 2, 4]).data().assert_distinct_keys();
+        Set::strings(["a", "b"]).data().assert_distinct_keys();
         assert_eq!(kind(Set::from_ints([0, 1_000]).data()), "hash");
         assert_eq!(kind(Set::from_ints(Vec::<i64>::new()).data()), "hash");
         assert_eq!(Set::from_ints(Vec::<i64>::new()).data().position(IndexKeyRef::Int(0)), None);
@@ -1618,6 +1676,26 @@ mod tests {
         let missing = IndexKey::from(("a", 8_usize));
         assert_eq!(pairs.data().position((&missing).into()), None);
         assert_eq!(pairs.data().position_coords_by_lookup(&[7]), None);
+    }
+
+    #[test]
+    fn distinct_products_and_filters_skip_the_hashed_check() {
+        let names = Set::strings(["a", "b", "c"]);
+        let pairs = &names * &Set::from_ints([7, 9]);
+        let kept = pairs.filter_ref(|k| k.as_tuple().is_some_and(|t| t[1] != IndexKey::Int(9)));
+        for set in [&pairs, &kept] {
+            set.data().assert_distinct_keys();
+            assert!(set.data().lookup.get().is_none());
+        }
+
+        let repeated = &Set::strings(["a", "a"]) * &Set::range(0..2);
+        assert!(!repeated.data().keys_distinct());
+
+        // Mixed-arity left keys can flatten to the same tuple: (1)+(2,3) == (1,2)+(3).
+        let ints = |v: &[i64]| v.iter().map(|&i| IndexKey::Int(i)).collect::<IndexTuple>();
+        let left = Set::<IndexKey>::tuples([ints(&[1]), ints(&[1, 2])]);
+        let right = Set::<IndexKey>::tuples([ints(&[2, 3]), ints(&[3])]);
+        assert!(!(&left * &right).data().keys_distinct());
     }
 
     #[test]

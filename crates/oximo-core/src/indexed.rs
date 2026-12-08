@@ -21,6 +21,7 @@ impl<T: Copy> ConstraintFamilyStorage<T> {
     fn new(set: &Arc<SetData>, values: impl IntoIterator<Item = T>) -> Self {
         let values: Vec<T> = values.into_iter().collect();
         assert_eq!(values.len(), set.len(), "constraint family value count must match its set");
+        set.assert_distinct_keys();
         Self { values, set: Arc::clone(set) }
     }
 
@@ -292,6 +293,7 @@ impl<'a, K, F: Family> IndexedFamily<'a, K, F> {
         model_id: ModelId,
     ) -> Self {
         assert_eq!(data.len(), set.len(), "indexed family value count must match its set");
+        set.assert_distinct_keys();
         Self {
             data,
             axes: set.axes().map(Box::from),
@@ -431,9 +433,8 @@ mod tests {
             [IndexKey::from("a"), IndexKey::from("b"), IndexKey::from("c")]
         );
         assert_eq!(p.keys().map(|(k, _)| k).collect::<Vec<String>>(), ["a", "b", "c"]);
-        assert!(x.set.lookup_built_for_test().is_none());
-        assert!(p.get("b").is_some());
         assert!(x.set.lookup_built_for_test().is_some());
+        assert!(p.get("b").is_some());
 
         let rows = model.__add_constraints_over("r", &set, |s: String| x[s].le(1.0));
         assert!(Arc::ptr_eq(&x.set, &rows.storage.set));
