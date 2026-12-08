@@ -25,7 +25,7 @@ pub trait SumDomain<K> {
 // (the erased `Set` defaulted to `Set<IndexKey>`).
 impl<K: FromIndexKey> SumDomain<K> for Set<K> {
     fn keys(&self) -> impl Iterator<Item = K> + '_ {
-        self.iter().map(|k| K::from_index_key(&k))
+        self.iter_ref().map(K::from_key_ref)
     }
 }
 

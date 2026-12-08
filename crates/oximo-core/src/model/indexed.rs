@@ -16,10 +16,10 @@ use crate::function_set::{
 };
 use crate::indexed::{
     IndexedConstraint, IndexedFamily, IndexedIndicatorConstraint, IndexedParam,
-    IndexedRangeConstraint, IndexedRangeIndicatorConstraint, IndexedVar, build_storage,
+    IndexedRangeConstraint, IndexedRangeIndicatorConstraint, IndexedVar,
 };
 use crate::indicator::{IndicatorConstraintHandle, RangeIndicatorConstraintHandles};
-use crate::set::{Axis, FromIndexKey, IndexKey, Set};
+use crate::set::{FromIndexKey, IndexKey, IndexKeyRef, LookupKey, Set, SetData};
 use crate::sos::{SosMember, SosType, validate_members};
 use crate::{
     IntoSymmetricAffineFunction, PositiveSemidefiniteCone, PsdConstraint, PsdConstraintId,
@@ -27,7 +27,7 @@ use crate::{
 use oximo_expr::{Expr, ExprClass, ExprInput, ModelMismatchError};
 use rayon::prelude::*;
 use smol_str::SmolStr;
-use std::fmt;
+use std::fmt::Write;
 use std::marker::PhantomData;
 
 const PAR_INDEXED_METADATA_THRESHOLD: usize = 1_024;
@@ -127,8 +127,7 @@ impl Model {
         IndexedVarBuilder {
             model: self,
             base_name: name.into(),
-            keys: set.iter().collect(),
-            axes: set.axes().map(Box::from),
+            set: std::sync::Arc::clone(set.data()),
             lb: Bound::Constant(f64::NEG_INFINITY),
             ub: Bound::Constant(f64::INFINITY),
             lb_by: None,
@@ -174,32 +173,29 @@ impl Model {
         K: FromIndexKey,
         F: Fn(K) -> f64 + Send + Sync,
     {
-        let axes = set.axes().map(Box::from);
-        let keys: Vec<IndexKey> = set.iter().collect();
-
-        if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_METADATA_THRESHOLD) {
-            self.parameters.borrow_mut().reserve(keys.len());
-            self.param_names.borrow_mut().reserve(keys.len());
-            self.arena.borrow_mut().__reserve_nodes(keys.len());
-            let handles = keys
-                .iter()
+        set.data().assert_distinct_keys();
+        let len = set.len();
+        if !indexed_parallel(len, forced_parallel, PAR_INDEXED_METADATA_THRESHOLD) {
+            self.parameters.borrow_mut().reserve(len);
+            self.param_names.borrow_mut().reserve(len);
+            self.arena.borrow_mut().__reserve_nodes(len);
+            let handles = set
+                .iter_ref()
                 .map(|key| {
                     let name = format_index_name_small(&base, key);
-                    self.register_param(name, value(K::from_index_key(key)))
+                    self.register_param(name, value(K::from_key_ref(key)))
                 })
                 .collect();
-            let storage = build_storage(keys, axes, handles);
-            return IndexedFamily { storage, model_id: self.id(), _marker: PhantomData };
+            return IndexedFamily::new(set.data(), handles, self.id());
         }
-        let prepare = |key: &IndexKey| PendingParam {
+        let prepare = |key: IndexKeyRef<'_>| PendingParam {
             name: format_index_name_small(&base, key),
-            value: value(K::from_index_key(key)),
+            value: value(K::from_key_ref(key)),
         };
-        let prepared: Vec<_> = keys.par_iter().map(prepare).collect();
+        let prepared: Vec<_> = set.par_iter_ref().map(prepare).collect();
         let handles = self.register_params_batch(&prepared);
         drop(prepared);
-        let storage = build_storage(keys, axes, handles);
-        IndexedFamily { storage, model_id: self.id(), _marker: PhantomData }
+        IndexedFamily::new(set.data(), handles, self.id())
     }
 
     /// Re-bind the parameter at `key` of an indexed family to `value`. Takes
@@ -209,10 +205,10 @@ impl Model {
     ///
     /// Returns [`ModelMismatchError`] if `params` belongs to another model.
     /// Missing keys, frozen parameters, invalid values, and inverted bounds are errors.
-    pub fn set_param_idx<K, Q: Into<IndexKey>>(
+    pub fn set_param_idx<K>(
         &self,
         params: &IndexedParam<'_, K>,
-        key: Q,
+        key: impl LookupKey,
         value: f64,
     ) -> std::result::Result<(), ModelError> {
         self.ensure_model_id(params.model_id())?;
@@ -228,10 +224,10 @@ impl Model {
     /// # Errors
     ///
     /// Returns [`ModelMismatchError`] if `params` belongs to another model.
-    pub fn param_value_idx<K, Q: Into<IndexKey>>(
+    pub fn param_value_idx<K>(
         &self,
         params: &IndexedParam<'_, K>,
-        key: Q,
+        key: impl LookupKey,
     ) -> std::result::Result<Option<f64>, ModelMismatchError> {
         self.ensure_model_id(params.model_id())?;
         params.get(key).map_or(Ok(None), |e| self.param_value_of(e))
@@ -268,19 +264,20 @@ impl Model {
         F: Fn(K) -> C + Send + Sync,
         C: crate::function_set::ScalarConstraintInput,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        set.data().assert_distinct_keys();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
 
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_ALGEBRAIC_THRESHOLD) {
             self.reserve_scalar_family(keys.len());
             let mut ids = Vec::with_capacity(keys.len());
 
             for key in &keys {
-                let constraint = rule(K::from_index_key(key));
+                let constraint = rule(K::from_key_ref(*key));
                 let name: SmolStr = format_index_name_small(name_prefix, key);
                 let handle = self.__add_constraint(name, constraint);
                 ids.push(ConstraintHandle::new(handle.id(), self.id()));
             }
-            return IndexedConstraint::new(keys, set.axes(), ids);
+            return IndexedConstraint::new(set.data(), ids);
         }
 
         #[cfg(feature = "benchmark-support")]
@@ -301,7 +298,7 @@ impl Model {
                         .iter()
                         .map(|key| {
                             let name = format_index_name_small(name_prefix, key);
-                            let constraint = rule(K::from_index_key(key)).into_scalar_input();
+                            let constraint = rule(K::from_key_ref(*key)).into_scalar_input();
                             constraint.validate(arena.model_id(), arena.__node_count());
                             PendingConstraint::from_expr(name, constraint)
                         })
@@ -343,7 +340,7 @@ impl Model {
         phases.mark(IndexedPhase::Registration);
 
         let ids = registered.into_iter().map(|id| ConstraintHandle::new(id, self.id()));
-        let result = IndexedConstraint::new(keys, set.axes(), ids);
+        let result = IndexedConstraint::new(set.data(), ids);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::HandleAssembly);
 
@@ -397,18 +394,19 @@ impl Model {
         B2: IntoRhs<'a, D>,
         F: Fn(K) -> (E, B1, B2) + Send + Sync,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        set.data().assert_distinct_keys();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
 
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_RANGE_THRESHOLD) {
             self.reserve_scalar_family(keys.len());
             let mut ids = Vec::with_capacity(keys.len());
 
             for key in &keys {
-                let (mid, lo, hi) = rule(K::from_index_key(key));
+                let (mid, lo, hi) = rule(K::from_key_ref(*key));
                 self.assert_expr_belongs(mid.as_expression());
                 ids.push(self.__add_range(&format_index_name_small(name, key), mid, lo, hi));
             }
-            return IndexedRangeConstraint::new(keys, set.axes(), ids);
+            return IndexedRangeConstraint::new(set.data(), ids);
         }
 
         #[cfg(feature = "benchmark-support")]
@@ -431,7 +429,7 @@ impl Model {
                         row_counts: Vec::with_capacity(chunk.len()),
                     };
                     for key in chunk {
-                        let (mid, lo, hi) = rule(K::from_index_key(key));
+                        let (mid, lo, hi) = rule(K::from_key_ref(*key));
                         assert_expr_arena(mid.as_expression(), expected_arena);
                         let (first, upper) =
                             prepare_range(format_index_name_small(name, key), mid, lo, hi);
@@ -494,7 +492,7 @@ impl Model {
             }
         });
 
-        let result = IndexedRangeConstraint::new(keys, set.axes(), groups);
+        let result = IndexedRangeConstraint::new(set.data(), groups);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::HandleAssembly);
 
@@ -509,18 +507,18 @@ impl Model {
         M: IntoSymmetricAffineFunction<'a>,
         F: Fn(K) -> M + Send + Sync,
     {
-        let keys: Vec<_> = set.iter().collect();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let arena = &self.arena;
         let expected_arena = arena_key(arena);
         let mut batch = arena.__begin_batch();
         let snapshot = batch.snapshot();
-        let prepare = |chunk: &[IndexKey]| {
+        let prepare = |chunk: &[IndexKeyRef<'_>]| {
             arena.__with_fork(snapshot.clone(), || {
                 chunk
                     .iter()
                     .map(|key| {
                         let function =
-                            rule(K::from_index_key(key)).__into_symmetric_affine_function(arena);
+                            rule(K::from_key_ref(*key)).__into_symmetric_affine_function(arena);
                         for entry in function.matrix().upper_triangle() {
                             assert_expr_arena(entry, expected_arena);
                         }
@@ -619,7 +617,7 @@ impl Model {
         T: IntoIterator<Item = A>,
         F: Fn(K) -> (T, B) + Send + Sync,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
 
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_SOC_THRESHOLD) {
             self.soc_constraints.borrow_mut().reserve(keys.len());
@@ -627,7 +625,7 @@ impl Model {
 
             for key in &keys {
                 let name: SmolStr = format_index_name_small(name_prefix, key);
-                let (terms, bound) = rule(K::from_index_key(key));
+                let (terms, bound) = rule(K::from_key_ref(*key));
                 self.__add_soc_constraint_head(name, terms, bound);
             }
             return;
@@ -649,7 +647,7 @@ impl Model {
                         .iter()
                         .map(|key| {
                             let name = format_index_name_small(name_prefix, key);
-                            let (terms, bound) = rule(K::from_index_key(key));
+                            let (terms, bound) = rule(K::from_key_ref(*key));
                             prepare_soc(name, terms, bound, arena)
                         })
                         .collect::<Vec<_>>()
@@ -691,10 +689,10 @@ impl Model {
 
     fn add_pending_sos_over(
         &self,
-        keys: Vec<IndexKey>,
+        keys: Vec<IndexKeyRef<'_>>,
         sos_type: SosType,
         forced_parallel: Option<bool>,
-        prepare: impl Fn(&IndexKey) -> PendingSos + Send + Sync,
+        prepare: impl Fn(&IndexKeyRef<'_>) -> PendingSos + Send + Sync,
     ) {
         if !indexed_parallel(keys.len(), forced_parallel, PAR_INDEXED_SOS_THRESHOLD) {
             self.sos_constraints.borrow_mut().reserve(keys.len());
@@ -773,11 +771,11 @@ impl Model {
         T: IntoIterator<Item = (E, f64)>,
         F: Fn(K) -> T + Send + Sync,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let expected_arena = arena_key(&self.arena);
         self.add_pending_sos_over(keys, sos_type, forced_parallel, |key| {
             let name: SmolStr = format_index_name_small(name_prefix, key);
-            let members: Vec<_> = rule(K::from_index_key(key))
+            let members: Vec<_> = rule(K::from_key_ref(*key))
                 .into_iter()
                 .map(|(expr, weight)| {
                     let expr = expr.as_expression();
@@ -818,11 +816,11 @@ impl Model {
         T: IntoIterator<Item = E>,
         F: Fn(K) -> T + Send + Sync,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let expected_arena = arena_key(&self.arena);
         self.add_pending_sos_over(keys, sos_type, forced_parallel, |key| {
             let name: SmolStr = format_index_name_small(name_prefix, key);
-            let members: Vec<_> = rule(K::from_index_key(key))
+            let members: Vec<_> = rule(K::from_key_ref(*key))
                 .into_iter()
                 .enumerate()
                 .map(|(index, expr)| {
@@ -853,11 +851,12 @@ impl Model {
         F: Fn(K) -> (E, bool, C),
         C: IntoAffineConstraint<'a>,
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        set.data().assert_distinct_keys();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let pending: Vec<_> = keys
             .iter()
             .map(|key| {
-                let (trigger, value, consequent) = rule(K::from_index_key(key));
+                let (trigger, value, consequent) = rule(K::from_key_ref(*key));
                 let trigger = self.indicator_trigger(trigger.into_expression().into_dynamic());
                 self.prepare_indicator(
                     format_index_name_small(prefix, key),
@@ -872,7 +871,7 @@ impl Model {
             .into_iter()
             .map(|id| IndicatorConstraintHandle::new(id, self.id()))
             .collect();
-        IndexedIndicatorConstraint::new(keys, set.axes(), handles)
+        IndexedIndicatorConstraint::new(set.data(), handles)
     }
 
     #[doc(hidden)]
@@ -896,11 +895,12 @@ impl Model {
         B2: IntoRhs<'a>,
         F: Fn(K) -> (T, bool, E, B1, B2),
     {
-        let keys: Vec<IndexKey> = set.iter().collect();
+        set.data().assert_distinct_keys();
+        let keys: Vec<IndexKeyRef<'_>> = set.iter_ref().collect();
         let mut pending = Vec::new();
         let mut row_counts = Vec::with_capacity(keys.len());
         for key in &keys {
-            let (trigger, value, mid, lo, hi) = rule(K::from_index_key(key));
+            let (trigger, value, mid, lo, hi) = rule(K::from_key_ref(*key));
             let mid = mid.into_affine_function().expression().as_dynamic();
             self.assert_expr_belongs(&mid);
             let trigger = self.indicator_trigger(trigger.into_expression().into_dynamic());
@@ -956,7 +956,7 @@ impl Model {
                 }
             })
             .collect();
-        IndexedRangeIndicatorConstraint::new(keys, set.axes(), handles)
+        IndexedRangeIndicatorConstraint::new(set.data(), handles)
     }
 }
 
@@ -966,14 +966,13 @@ impl Model {
 /// `flow[2]` as separate scalar variables in the model. Call `.build()` to get
 /// an [`IndexedVar`] that maps each key to its [`Expr`] handle. Bounds and
 /// domain set here apply uniformly to every scalar in the collection.
-type BoundFn<'a> = Box<dyn Fn(&IndexKey) -> Bound + Send + Sync + 'a>;
+type BoundFn<'a> = Box<dyn Fn(IndexKeyRef<'_>) -> Bound + Send + Sync + 'a>;
 
 #[must_use = "IndexedVarBuilder does nothing until you call .build()"]
 pub struct IndexedVarBuilder<'a, K = IndexKey> {
     model: &'a Model,
     base_name: String,
-    keys: Vec<IndexKey>,
-    axes: Option<Box<[Axis]>>,
+    set: std::sync::Arc<SetData>,
     lb: Bound,
     ub: Bound,
     lb_by: Option<BoundFn<'a>>,
@@ -987,7 +986,7 @@ impl<'a, K> std::fmt::Debug for IndexedVarBuilder<'a, K> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexedVarBuilder")
             .field("base_name", &self.base_name)
-            .field("keys", &self.keys.len())
+            .field("keys", &self.set.len())
             .field("lb", &self.lb)
             .field("ub", &self.ub)
             .field("per_key_lb", &self.lb_by.is_some())
@@ -1035,8 +1034,8 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
         F: Send + Sync,
     {
         let model_id = self.model.id();
-        self.lb_by = Some(Box::new(move |k: &IndexKey| {
-            f(K::from_index_key(k))
+        self.lb_by = Some(Box::new(move |k: IndexKeyRef<'_>| {
+            f(K::from_key_ref(k))
                 .__into_bound_for_model(model_id)
                 .expect("invalid indexed lower bound")
         }));
@@ -1060,8 +1059,8 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
         F: Send + Sync,
     {
         let model_id = self.model.id();
-        self.ub_by = Some(Box::new(move |k: &IndexKey| {
-            f(K::from_index_key(k))
+        self.ub_by = Some(Box::new(move |k: IndexKeyRef<'_>| {
+            f(K::from_key_ref(k))
                 .__into_bound_for_model(model_id)
                 .expect("invalid indexed upper bound")
         }));
@@ -1087,18 +1086,19 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
     /// # Panics
     /// Panics if a scalar variable name collides with one already registered.
     pub fn build(self) -> IndexedVar<'a, K> {
-        let Self { model, base_name, keys, axes, lb, ub, lb_by, ub_by, domain, parallel, _k } =
-            self;
+        let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, _k } = self;
+        set.assert_distinct_keys();
+        let len = set.len();
 
-        if !indexed_parallel(keys.len(), parallel, PAR_INDEXED_METADATA_THRESHOLD) {
-            if !keys.is_empty() && keys.len() < PAR_INDEXED_METADATA_THRESHOLD {
-                model.variables.borrow_mut().reserve(keys.len());
-                model.var_names.borrow_mut().reserve(keys.len());
-                model.arena.borrow_mut().__reserve_nodes(keys.len());
+        if !indexed_parallel(len, parallel, PAR_INDEXED_METADATA_THRESHOLD) {
+            if len > 0 && len < PAR_INDEXED_METADATA_THRESHOLD {
+                model.variables.borrow_mut().reserve(len);
+                model.var_names.borrow_mut().reserve(len);
+                model.arena.borrow_mut().__reserve_nodes(len);
             }
 
-            let handles = keys
-                .iter()
+            let handles = set
+                .key_refs()
                 .map(|key| {
                     let scalar_name = format_index_name_small(&base_name, key);
                     let lo = lb_by.as_ref().map_or(lb, |f| f(key));
@@ -1111,20 +1111,18 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
                     }
                 })
                 .collect();
-            let storage = build_storage(keys, axes, handles);
-            return IndexedFamily { storage, model_id: self.model.id(), _marker: PhantomData };
+            return IndexedFamily::new(&set, handles, model.id());
         }
 
-        let prepare = |key: &IndexKey| PendingVar {
+        let prepare = |&key: &IndexKeyRef<'_>| PendingVar {
             name: format_index_name_small(&base_name, key),
             lb: lb_by.as_ref().map_or(lb, |f| f(key)),
             ub: ub_by.as_ref().map_or(ub, |f| f(key)),
         };
-        let prepared: Vec<_> = keys.par_iter().map(prepare).collect();
+        let prepared: Vec<_> = set.par_key_refs().map(|key| prepare(&key)).collect();
         let handles = model.register_vars_batch(&prepared, domain);
         drop(prepared);
-        let storage = build_storage(keys, axes, handles);
-        IndexedFamily { storage, model_id: self.model.id(), _marker: PhantomData }
+        IndexedFamily::new(&set, handles, model.id())
     }
 
     #[cfg(any(test, feature = "benchmark-support"))]
@@ -1135,35 +1133,36 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
 }
 
 #[cfg(test)]
-pub(super) fn format_index_name(base: &str, key: &IndexKey) -> String {
+pub(super) fn format_index_name<'k>(base: &str, key: impl Into<IndexKeyRef<'k>>) -> String {
     let mut out = String::with_capacity(base.len() + 4);
     out.push_str(base);
     out.push('[');
-    write_key_parts(&mut out, key);
+    write_key_parts(&mut out, key.into());
     out.push(']');
     out
 }
 
 // Indexed variable names usually fit SmolStr's inline storage.
-pub(super) fn format_index_name_small(base: &str, key: &IndexKey) -> SmolStr {
+pub(super) fn format_index_name_small<'k>(base: &str, key: impl Into<IndexKeyRef<'k>>) -> SmolStr {
     let mut out = smol_str::SmolStrBuilder::new();
     out.push_str(base);
     out.push('[');
-    write_key_parts(&mut out, key);
+    write_key_parts(&mut out, key.into());
     out.push(']');
     out.finish()
 }
 
-fn write_key_parts(out: &mut impl fmt::Write, key: &IndexKey) {
+// Writes strings straight into the name buffer.
+fn write_key_parts(out: &mut impl Write, key: IndexKeyRef<'_>) {
     match key {
-        IndexKey::Int(i) => write!(out, "{i}").unwrap(),
-        IndexKey::Str(s) => out.write_str(s).unwrap(),
-        IndexKey::Tuple(parts) => {
+        IndexKeyRef::Int(i) => write!(out, "{i}").unwrap(),
+        IndexKeyRef::Str(s) => out.write_str(s).unwrap(),
+        IndexKeyRef::Tuple(parts) => {
             for (i, p) in parts.iter().enumerate() {
                 if i > 0 {
                     out.write_char(',').unwrap();
                 }
-                write_key_parts(out, p);
+                write_key_parts(out, p.into());
             }
         }
     }
@@ -1172,9 +1171,7 @@ fn write_key_parts(out: &mut impl fmt::Write, key: &IndexKey) {
 /// Public render of an `IndexKey`'s textual form, used when deriving
 /// auto-generated names for indexed-family constraints.
 pub fn display_index_key(key: &IndexKey) -> String {
-    let mut out = String::new();
-    write_key_parts(&mut out, key);
-    out
+    IndexKeyRef::from(key).to_string()
 }
 
 impl Model {

@@ -1,7 +1,8 @@
 //! Dense-storage fast path for `IndexedVar` over integer-range grids.
 //!
-//! Range / product-of-range domains store densely; string, sparse `from_ints`,
-//! and `filter`ed families stay sparse.
+//! Range / product-of-range domains (and contiguous ascending `from_ints`/filtered
+//! ranges) store densely; string, gapped `from_ints`, and non-contiguous
+//! filtered families are sparse.
 
 use oximo_core::prelude::*;
 
@@ -114,4 +115,133 @@ fn dense_index_out_of_range_panics() {
     let m = Model::new("dpanic");
     variable!(m, b[i in 0..2, n in 0..2] >= 0.0);
     let _ = b[(2, 0)];
+}
+
+#[test]
+fn contiguous_from_ints_is_dense() {
+    for (keys, start) in
+        [((0..5).collect::<Vec<i64>>(), 0), ((3..8).collect(), 3), ((-3..3).collect(), -3)]
+    {
+        let m = Model::new("contig");
+        let s = Set::from_ints(keys.iter().copied());
+        variable!(m, x[i in s] >= 0.0);
+        assert!(x.is_dense(), "{keys:?}");
+        assert_eq!(x.shape().as_deref(), Some(&[keys.len()][..]));
+        for (pos, &k) in keys.iter().enumerate() {
+            assert_eq!(x.get(k).unwrap().var_id(), x.iter().nth(pos).unwrap().1.var_id());
+        }
+        assert!(x.get(start - 1).is_none());
+        assert!(x.get(start + i64::try_from(keys.len()).unwrap()).is_none());
+    }
+}
+
+#[test]
+fn unordered_from_ints_is_not_dense() {
+    let m = Model::new("unordered");
+    let s = Set::from_ints([2_i64, 1, 0]);
+    variable!(m, x[i in s] >= 0.0);
+    assert!(!x.is_dense());
+    let order: Vec<i64> = x.iter().map(|(k, _)| k.as_i64().unwrap()).collect();
+    assert_eq!(order, [2, 1, 0]);
+    assert!(x.get(1).is_some());
+    assert!(x.get(3).is_none());
+}
+
+#[test]
+fn filtered_contiguous_run_is_dense() {
+    let m = Model::new("fprefix");
+    let s = Set::range(0..10usize).filter_typed(|i| (2..6).contains(&i));
+    variable!(m, x[i in s] >= 0.0);
+    assert!(x.is_dense());
+    assert_eq!(x.shape().as_deref(), Some(&[4][..]));
+    assert!(x.get(1).is_none());
+    assert!(x.get(2).is_some());
+    assert!(x.get(5).is_some());
+    assert!(x.get(6).is_none());
+}
+
+#[test]
+fn product_of_contiguous_from_ints_is_dense() {
+    let m = Model::new("fprod");
+    let a = Set::from_ints(1..4usize);
+    let b = Set::range(0..2usize);
+    let ab = &a * &b;
+    variable!(m, x[(i, j) in ab] >= 0.0);
+    assert!(x.is_dense());
+    assert_eq!(x.shape().as_deref(), Some(&[3, 2][..]));
+    assert!(x.get((3, 1)).is_some());
+    assert!(x.get((0, 0)).is_none());
+}
+
+#[test]
+fn gapped_int_family_looks_up_without_hashing_in_key_order() {
+    let m = Model::new("gaps");
+    let s = Set::from_ints([10_i64, 4, 6, 12]);
+    variable!(m, x[i in s] >= 0.0);
+    assert!(!x.is_dense());
+    assert_eq!(x.shape(), None);
+    assert_eq!(x.len(), 4);
+    // Insertion (domain) order, not hash order.
+    let order: Vec<i64> = x.iter().map(|(k, _)| k.as_i64().unwrap()).collect();
+    assert_eq!(order, [10, 4, 6, 12]);
+    for k in [4_i64, 6, 10, 12] {
+        assert!(x.get(k).is_some());
+        assert_eq!(x[k].var_id(), x.get(k).unwrap().var_id());
+    }
+    for k in [3_i64, 5, 11, 13, -1, i64::MIN, i64::MAX] {
+        assert!(x.get(k).is_none());
+    }
+    assert_eq!(x.at([6]).var_id(), x[6_i64].var_id());
+    assert!(x.get_at([5]).is_none());
+    assert!(x.get_at([4, 0]).is_none());
+    assert!(x.get("a").is_none());
+}
+
+#[test]
+fn very_sparse_and_extreme_int_families_still_look_up() {
+    let m = Model::new("very_sparse");
+    let s = Set::from_ints([0_i64, 1_000_000, i64::MIN, i64::MAX]);
+    variable!(m, x[i in s] >= 0.0);
+    assert!(!x.is_dense());
+    for k in [0_i64, 1_000_000, i64::MIN, i64::MAX] {
+        assert!(x.get(k).is_some());
+    }
+    assert!(x.get(1).is_none());
+}
+
+#[test]
+fn get_at_out_of_range_coordinates_is_none_on_sparse_grids() {
+    let m = Model::new("coords");
+    let s = &Set::from_ints([0, 2]) * &Set::range(0..2usize);
+    variable!(m, x[(i, j) in s] >= 0.0);
+    assert!(!x.is_dense());
+    assert!(x.get_at([2, 1]).is_some());
+    assert!(x.get_at([1, 0]).is_none());
+    assert!(x.get_at([usize::MAX, 0]).is_none());
+    assert!(x.get_at([usize::MAX]).is_none());
+}
+
+#[test]
+fn integer_edge_domains() {
+    let m = Model::new("edges");
+    let top = Set::from_ints([i64::MAX - 1, i64::MAX]);
+    variable!(m, x[i in top] >= 0.0);
+    assert!(x.is_dense());
+    assert!(x.get(i64::MAX).is_some());
+    assert!(x.get(i64::MIN).is_none());
+}
+
+#[test]
+fn empty_sets_are_never_dense() {
+    let m = Model::new("empty");
+    for s in [
+        Set::range(5..5),
+        Set::from_ints(Vec::<i64>::new()),
+        Set::range(0..3).filter_ref(|_| false),
+    ] {
+        variable!(m, x[i in s] >= 0.0);
+        assert!(!x.is_dense());
+        assert_eq!(x.shape(), None);
+        assert!(x.get(5).is_none());
+    }
 }

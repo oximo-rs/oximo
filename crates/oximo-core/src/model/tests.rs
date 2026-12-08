@@ -742,3 +742,26 @@ fn scalar_dual_recovery_requires_a_semantic_record_even_for_an_existing_row() {
         Err(crate::ScalarDualHandleError::MissingScalarView(handle.id()))
     );
 }
+
+#[test]
+fn repeated_keys_are_rejected_before_any_registration() {
+    let model = Model::new("repeated_keys");
+    let x = &model.__var("x").build();
+    let keys = Set::from_ints([5usize, 6, 5]);
+    let arena_len = model.arena().len();
+    let attempts: [&dyn Fn(); 4] = [
+        &|| drop(model.__indexed_var("v", &keys).build()),
+        &|| drop(model.__indexed_param("p", &keys, |i: usize| i as f64)),
+        &|| drop(model.__add_constraints_over("c", &keys, |i: usize| (x + i as f64).le(1.0))),
+        &|| drop(model.__add_range_constraints_over("r", &keys, |_: usize| (*x, 0.0, 1.0))),
+    ];
+    for attempt in attempts {
+        let panic = catch_unwind(AssertUnwindSafe(attempt)).unwrap_err();
+        let message = panic.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(message.contains("must not repeat a key"), "{message}");
+    }
+    assert_eq!(model.num_variables(), 1);
+    assert_eq!(model.num_parameters(), 0);
+    assert_eq!(model.num_constraints(), 0);
+    assert_eq!(model.arena().len(), arena_len);
+}

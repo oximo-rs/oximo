@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::SolutionValues;
 use oximo_core::{
-    ConstraintHandle, ConstraintId, IndexKey, IndexedVar, Model, ModelId, ModelMismatchError,
-    SocConstraintId, VarId,
+    ConstraintHandle, ConstraintId, IndexKeyRef, IndexedVar, LookupKey, Model, ModelId,
+    ModelMismatchError, SocConstraintId, VarId,
 };
 
 use crate::SocDualRef;
@@ -179,10 +179,10 @@ impl SolutionPoint {
     /// # Errors
     ///
     /// Returns [`ModelMismatchError`] if `var` belongs to another model.
-    pub fn value_of_idx<V, K: Into<IndexKey>>(
+    pub fn value_of_idx<V>(
         &self,
         var: &IndexedVar<'_, V>,
-        key: K,
+        key: impl LookupKey,
     ) -> Result<Option<f64>, ModelMismatchError> {
         ensure_model_id(self.model_id, var.model_id())?;
         var.get(key).map_or(Ok(None), |e| self.value_of(e))
@@ -190,8 +190,8 @@ impl SolutionPoint {
 
     /// Iterate over primal values for all entries of an [`IndexedVar`].
     ///
-    /// Yields `(&IndexKey, f64)` for every index whose primal value is present
-    /// in the solution.
+    /// Yields `(IndexKeyRef, f64)` in domain order for every index whose primal
+    /// value is present in the solution.
     ///
     /// # Errors
     ///
@@ -199,7 +199,7 @@ impl SolutionPoint {
     pub fn values_of<'iv, 'a, V>(
         &'iv self,
         var: &'iv IndexedVar<'a, V>,
-    ) -> Result<impl Iterator<Item = (&'iv IndexKey, f64)> + 'iv, ModelMismatchError> {
+    ) -> Result<impl Iterator<Item = (IndexKeyRef<'iv>, f64)> + 'iv, ModelMismatchError> {
         ensure_model_id(self.model_id, var.model_id())?;
         Ok(var.iter().filter_map(|(k, e)| e.var_id().and_then(|id| self.value(id)).map(|v| (k, v))))
     }
@@ -832,10 +832,10 @@ impl SolverResult {
     /// # Errors
     ///
     /// Returns [`ModelMismatchError`] if `var` belongs to another model.
-    pub fn value_of_idx<V, K: Into<IndexKey>>(
+    pub fn value_of_idx<V>(
         &self,
         var: &IndexedVar<'_, V>,
-        key: K,
+        key: impl LookupKey,
     ) -> Result<Option<f64>, ModelMismatchError> {
         ensure_model_id(self.model_id, var.model_id())?;
         var.get(key).map_or(Ok(None), |e| self.value_of(e))
@@ -851,7 +851,7 @@ impl SolverResult {
     pub fn values_of<'iv, 'a, V>(
         &'iv self,
         var: &'iv IndexedVar<'a, V>,
-    ) -> Result<impl Iterator<Item = (&'iv IndexKey, f64)> + 'iv, ModelMismatchError> {
+    ) -> Result<impl Iterator<Item = (IndexKeyRef<'iv>, f64)> + 'iv, ModelMismatchError> {
         ensure_model_id(self.model_id, var.model_id())?;
         if let Some(point) = self.best() {
             ensure_model_id(self.model_id, point.model_id)?;
@@ -1073,6 +1073,40 @@ mod tests {
 
         let incomplete = SolutionPoint { model_id: m.id(), ..Default::default() };
         assert!(incomplete.value_of(x + y).unwrap().is_none());
+    }
+
+    #[test]
+    fn indexed_queries_accept_owned_and_borrowed_keys() {
+        use oximo_core::{IndexKey, Set, variable};
+
+        let m = Model::new("indexed");
+        let cities = Set::strings(["nyc", "a_city_name_longer_than_twenty_three"]);
+        variable!(m, flow[c in cities]);
+
+        let primal =
+            flow.iter().zip([1.5, 2.5]).map(|((_, e), v)| (e.var_id().unwrap(), v)).collect();
+        let point = SolutionPoint {
+            model_id: m.id(),
+            primal,
+            objective: None,
+            parameters: m.arena().parameter_snapshot(),
+        };
+        let result = SolverResult {
+            model_id: m.id(),
+            primal_status: PrimalStatus::FeasiblePoint,
+            solutions: vec![point.clone()],
+            ..Default::default()
+        };
+
+        let long = String::from("a_city_name_longer_than_twenty_three");
+        assert_eq!(point.value_of_idx(&flow, "nyc"), Ok(Some(1.5)));
+        assert_eq!(result.value_of_idx(&flow, &long), Ok(Some(2.5)));
+        assert_eq!(result.value_of_idx(&flow, IndexKey::from(long.as_str())), Ok(Some(2.5)));
+        assert_eq!(result.value_of_idx(&flow, "lax"), Ok(None));
+
+        let collected: Vec<(IndexKey, f64)> =
+            result.values_of(&flow).unwrap().map(|(k, v)| (k.into_owned(), v)).collect();
+        assert_eq!(collected, [(IndexKey::from("nyc"), 1.5), (IndexKey::from(long.as_str()), 2.5)]);
     }
 
     #[test]

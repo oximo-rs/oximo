@@ -1,58 +1,42 @@
 use std::marker::PhantomData;
 use std::ops::Index;
+use std::sync::Arc;
 
 use oximo_expr::{Expr, ModelId};
-use rustc_hash::FxHashMap;
 
 use crate::constraint::{ConstraintHandle, RangeConstraintHandles};
 use crate::indicator::{IndicatorConstraintHandle, RangeIndicatorConstraintHandles};
-use crate::set::{Axis, FromIndexKey, IndexKey};
+use crate::set::{
+    Axis, FromIndexKey, IndexKey, IndexKeyRef, LookupKey, SetData, grid_offset, grid_offset_coords,
+};
 
-/// Owned, ordered IDs with a domain-specific lookup index.
-#[derive(Clone, Debug)]
+/// Owned, ordered IDs over a shared set.
+#[derive(Clone)]
 struct ConstraintFamilyStorage<T> {
-    entries: Vec<(IndexKey, T)>,
-    lookup: ConstraintFamilyLookup,
-}
-
-#[derive(Clone, Debug)]
-enum ConstraintFamilyLookup {
-    Dense(Box<[Axis]>),
-    Sparse(FxHashMap<IndexKey, usize>),
+    values: Vec<T>,
+    set: Arc<SetData>,
 }
 
 impl<T: Copy> ConstraintFamilyStorage<T> {
-    fn new(
-        keys: Vec<IndexKey>,
-        axes: Option<&[Axis]>,
-        values: impl IntoIterator<Item = T>,
-    ) -> Self {
-        let mut values = values.into_iter();
-        let lookup = axes.map_or_else(
-            || {
-                ConstraintFamilyLookup::Sparse(
-                    keys.iter().cloned().enumerate().map(|(i, key)| (key, i)).collect(),
-                )
-            },
-            |axes| ConstraintFamilyLookup::Dense(axes.into()),
-        );
-        let entries = keys
-            .into_iter()
-            .map(|key| {
-                let value = values.next().expect("constraint family value missing");
-                (key, value)
-            })
-            .collect();
-        assert!(values.next().is_none(), "too many constraint family values");
-        Self { entries, lookup }
+    fn new(set: &Arc<SetData>, values: impl IntoIterator<Item = T>) -> Self {
+        let values: Vec<T> = values.into_iter().collect();
+        assert_eq!(values.len(), set.len(), "constraint family value count must match its set");
+        set.assert_distinct_keys();
+        Self { values, set: Arc::clone(set) }
     }
 
-    fn get(&self, key: &IndexKey) -> Option<T> {
-        let position = match &self.lookup {
-            ConstraintFamilyLookup::Dense(axes) => grid_offset(axes, key)?,
-            ConstraintFamilyLookup::Sparse(positions) => *positions.get(key)?,
-        };
-        self.entries.get(position).map(|(_, value)| *value)
+    fn get(&self, key: IndexKeyRef<'_>) -> Option<T> {
+        self.set.position(key).map(|position| self.values[position])
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (IndexKeyRef<'_>, T)> + '_ {
+        self.set.key_refs().zip(self.values.iter().copied())
+    }
+}
+
+impl<T: Copy + std::fmt::Debug> std::fmt::Debug for ConstraintFamilyStorage<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.entries()).finish()
     }
 }
 
@@ -72,34 +56,34 @@ macro_rules! constraint_family {
 
         impl<K> std::fmt::Debug for $name<K> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($name)).field("entries", &self.storage.entries).finish()
+                f.debug_struct(stringify!($name)).field("entries", &self.storage).finish()
             }
         }
 
         impl<K> $name<K> {
-            pub(crate) fn new(keys: Vec<IndexKey>, axes: Option<&[Axis]>, values: impl IntoIterator<Item = $value>) -> Self {
-                Self { storage: ConstraintFamilyStorage::new(keys, axes, values), _marker: PhantomData }
+            pub(crate) fn new(set: &Arc<SetData>, values: impl IntoIterator<Item = $value>) -> Self {
+                Self { storage: ConstraintFamilyStorage::new(set, values), _marker: PhantomData }
             }
 
             /// Number of domain entries (not the number of lowered rows).
             pub fn len(&self) -> usize {
-                self.storage.entries.len()
+                self.storage.values.len()
             }
 
             pub fn is_empty(&self) -> bool {
-                self.storage.entries.is_empty()
+                self.storage.values.is_empty()
             }
 
             /// Look up an entry, returning `None` for missing or filtered-out keys.
-            pub fn get<Q: Into<IndexKey>>(&self, key: Q) -> Option<$value> {
-                self.storage.get(&key.into())
+            pub fn get(&self, key: impl LookupKey) -> Option<$value> {
+                key.with_key(|key| self.storage.get(key))
             }
         }
 
         impl<K: FromIndexKey> $name<K> {
             /// Iterate typed keys and copied IDs in the original domain order.
             pub fn iter(&self) -> impl Iterator<Item = (K, $value)> + '_ {
-                self.storage.entries.iter().map(|(key, value)| (K::from_index_key(key), *value))
+                self.storage.entries().map(|(key, value)| (K::from_key_ref(key), value))
             }
         }
     };
@@ -120,35 +104,34 @@ impl<K, F, S> Clone for IndexedConstraint<K, F, S> {
 
 impl<K, F, S> std::fmt::Debug for IndexedConstraint<K, F, S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IndexedConstraint").field("entries", &self.storage.entries).finish()
+        f.debug_struct("IndexedConstraint").field("entries", &self.storage).finish()
     }
 }
 
 impl<K, F, S> IndexedConstraint<K, F, S> {
     pub(crate) fn new(
-        keys: Vec<IndexKey>,
-        axes: Option<&[Axis]>,
+        set: &Arc<SetData>,
         values: impl IntoIterator<Item = ConstraintHandle<F, S>>,
     ) -> Self {
-        Self { storage: ConstraintFamilyStorage::new(keys, axes, values), _marker: PhantomData }
+        Self { storage: ConstraintFamilyStorage::new(set, values), _marker: PhantomData }
     }
 
     pub fn len(&self) -> usize {
-        self.storage.entries.len()
+        self.storage.values.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.storage.entries.is_empty()
+        self.storage.values.is_empty()
     }
 
-    pub fn get<Q: Into<IndexKey>>(&self, key: Q) -> Option<ConstraintHandle<F, S>> {
-        self.storage.get(&key.into())
+    pub fn get(&self, key: impl LookupKey) -> Option<ConstraintHandle<F, S>> {
+        key.with_key(|key| self.storage.get(key))
     }
 }
 
 impl<K: FromIndexKey, F, S> IndexedConstraint<K, F, S> {
     pub fn iter(&self) -> impl Iterator<Item = (K, ConstraintHandle<F, S>)> + '_ {
-        self.storage.entries.iter().map(|(key, value)| (K::from_index_key(key), *value))
+        self.storage.entries().map(|(key, value)| (K::from_key_ref(key), value))
     }
 }
 
@@ -160,28 +143,24 @@ pub struct IndexedIndicatorConstraint<K = IndexKey> {
 }
 
 impl<K> IndexedIndicatorConstraint<K> {
-    pub(crate) fn new(
-        keys: Vec<IndexKey>,
-        axes: Option<&[Axis]>,
-        values: Vec<IndicatorConstraintHandle>,
-    ) -> Self {
-        Self { storage: ConstraintFamilyStorage::new(keys, axes, values), _marker: PhantomData }
+    pub(crate) fn new(set: &Arc<SetData>, values: Vec<IndicatorConstraintHandle>) -> Self {
+        Self { storage: ConstraintFamilyStorage::new(set, values), _marker: PhantomData }
     }
     pub fn len(&self) -> usize {
-        self.storage.entries.len()
+        self.storage.values.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.storage.entries.is_empty()
+        self.storage.values.is_empty()
     }
 
-    pub fn get<Q: Into<IndexKey>>(&self, key: Q) -> Option<IndicatorConstraintHandle> {
-        self.storage.get(&key.into())
+    pub fn get(&self, key: impl LookupKey) -> Option<IndicatorConstraintHandle> {
+        key.with_key(|key| self.storage.get(key))
     }
 }
 
 impl<K: FromIndexKey> IndexedIndicatorConstraint<K> {
     pub fn iter(&self) -> impl Iterator<Item = (K, IndicatorConstraintHandle)> + '_ {
-        self.storage.entries.iter().map(|(key, value)| (K::from_index_key(key), *value))
+        self.storage.entries().map(|(key, value)| (K::from_key_ref(key), value))
     }
 }
 
@@ -193,28 +172,24 @@ pub struct IndexedRangeIndicatorConstraint<K = IndexKey> {
 }
 
 impl<K> IndexedRangeIndicatorConstraint<K> {
-    pub(crate) fn new(
-        keys: Vec<IndexKey>,
-        axes: Option<&[Axis]>,
-        values: Vec<RangeIndicatorConstraintHandles>,
-    ) -> Self {
-        Self { storage: ConstraintFamilyStorage::new(keys, axes, values), _marker: PhantomData }
+    pub(crate) fn new(set: &Arc<SetData>, values: Vec<RangeIndicatorConstraintHandles>) -> Self {
+        Self { storage: ConstraintFamilyStorage::new(set, values), _marker: PhantomData }
     }
     pub fn len(&self) -> usize {
-        self.storage.entries.len()
+        self.storage.values.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.storage.entries.is_empty()
+        self.storage.values.is_empty()
     }
 
-    pub fn get<Q: Into<IndexKey>>(&self, key: Q) -> Option<RangeIndicatorConstraintHandles> {
-        self.storage.get(&key.into())
+    pub fn get(&self, key: impl LookupKey) -> Option<RangeIndicatorConstraintHandles> {
+        key.with_key(|key| self.storage.get(key))
     }
 }
 
 impl<K: FromIndexKey> IndexedRangeIndicatorConstraint<K> {
     pub fn iter(&self) -> impl Iterator<Item = (K, RangeIndicatorConstraintHandles)> + '_ {
-        self.storage.entries.iter().map(|(key, value)| (K::from_index_key(key), *value))
+        self.storage.entries().map(|(key, value)| (K::from_key_ref(key), value))
     }
 }
 
@@ -226,17 +201,6 @@ constraint_family!(
     IndexedRangeConstraint,
     RangeConstraintHandles
 );
-
-/// Backing storage for an [`IndexedFamily`].
-///
-/// `Dense` is used when the domain is a contiguous integer grid (a range, or a
-/// product of ranges). `Sparse` (string sets, sparse `from_ints`, or any
-/// `filter`ed family) keeps the original hash map.
-#[derive(Clone)]
-pub(crate) enum Storage<'a, D: oximo_expr::Degree> {
-    Dense { data: Vec<Expr<'a, D>>, keys: Vec<IndexKey>, axes: Box<[Axis]> },
-    Sparse(FxHashMap<IndexKey, Expr<'a, D>>),
-}
 
 mod sealed {
     pub trait Sealed {}
@@ -283,11 +247,14 @@ impl Family for ParamFamily {
 /// You normally name this through the [`IndexedVar`]/[`IndexedParam`] aliases,
 /// constructed by the indexed form of the `variable!`/`param!` macros.
 ///
-/// When the domain is a contiguous integer range (or a Cartesian product of
-/// ranges) the family is stored densely (see the internal `Storage`).
-/// String, sparse, and `filter`ed families fall back to a hash map.
+/// The family stores only its values, in domain order, and shares its keys and
+/// key lookup with the [`Set`](crate::Set) it was built over.
 pub struct IndexedFamily<'a, K = IndexKey, F: Family = VarFamily> {
-    pub(crate) storage: Storage<'a, F::Degree>,
+    pub(crate) data: Vec<Expr<'a, F::Degree>>,
+    /// Copy of the set's grid axes, so dense indexing (`x[i]`, `x.at([i, j])`)
+    /// reads them without first going through the shared set.
+    axes: Option<Box<[Axis]>>,
+    pub(crate) set: Arc<SetData>,
     pub(crate) model_id: ModelId,
     pub(crate) _marker: PhantomData<fn() -> (K, F)>,
 }
@@ -302,7 +269,13 @@ pub type IndexedParam<'a, K = IndexKey> = IndexedFamily<'a, K, ParamFamily>;
 
 impl<'a, K, F: Family> Clone for IndexedFamily<'a, K, F> {
     fn clone(&self) -> Self {
-        Self { storage: self.storage.clone(), model_id: self.model_id, _marker: PhantomData }
+        Self {
+            data: self.data.clone(),
+            axes: self.axes.clone(),
+            set: Arc::clone(&self.set),
+            model_id: self.model_id,
+            _marker: PhantomData,
+        }
     }
 }
 
@@ -313,6 +286,23 @@ impl<'a, K, F: Family> std::fmt::Debug for IndexedFamily<'a, K, F> {
 }
 
 impl<'a, K, F: Family> IndexedFamily<'a, K, F> {
+    /// Family over `set` with one value per key, in set order.
+    pub(crate) fn new(
+        set: &Arc<SetData>,
+        data: Vec<Expr<'a, F::Degree>>,
+        model_id: ModelId,
+    ) -> Self {
+        assert_eq!(data.len(), set.len(), "indexed family value count must match its set");
+        set.assert_distinct_keys();
+        Self {
+            data,
+            axes: set.axes().map(Box::from),
+            set: Arc::clone(set),
+            model_id,
+            _marker: PhantomData,
+        }
+    }
+
     /// Identity of the model that created this indexed family.
     #[must_use]
     pub const fn model_id(&self) -> ModelId {
@@ -320,44 +310,47 @@ impl<'a, K, F: Family> IndexedFamily<'a, K, F> {
     }
 
     pub fn len(&self) -> usize {
-        match &self.storage {
-            Storage::Dense { data, .. } => data.len(),
-            Storage::Sparse(m) => m.len(),
-        }
+        self.data.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Whether this family is stored densely (domain was a range or product of
-    /// ranges).
+    /// Whether the domain is a dense integer grid (a contiguous range, or a
+    /// product of those), so keys map to offsets arithmetically.
     pub fn is_dense(&self) -> bool {
-        matches!(self.storage, Storage::Dense { .. })
+        self.axes.is_some()
     }
 
     /// Per-axis lengths when stored densely, else `None`.
     pub fn shape(&self) -> Option<Box<[usize]>> {
-        match &self.storage {
-            Storage::Dense { axes, .. } => Some(axes.iter().map(|a| a.len).collect()),
-            Storage::Sparse(_) => None,
-        }
+        self.axes.as_deref().map(|axes| axes.iter().map(|a| a.len).collect())
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (&IndexKey, &Expr<'a, F::Degree>)> + '_ {
-        let it: Box<dyn Iterator<Item = (&IndexKey, &Expr<'a, F::Degree>)>> = match &self.storage {
-            Storage::Dense { data, keys, .. } => Box::new(keys.iter().zip(data.iter())),
-            Storage::Sparse(m) => Box::new(m.iter()),
-        };
-        it
+    /// Iterate `(key, value)` pairs in domain order. Keys are borrowed from the
+    /// set.
+    pub fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (IndexKeyRef<'_>, &Expr<'a, F::Degree>)> + DoubleEndedIterator + '_
+    {
+        self.set.key_refs().zip(self.data.iter())
     }
 
-    pub fn get<Q: Into<IndexKey>>(&self, key: Q) -> Option<Expr<'a, F::Degree>> {
-        match &self.storage {
-            Storage::Sparse(m) => m.get(&key.into()).copied(),
-            Storage::Dense { data, axes, .. } => {
-                grid_offset(axes, &key.into()).map(|off| data[off])
-            }
+    /// Look up an entry by any [`LookupKey`].
+    pub fn get(&self, key: impl LookupKey) -> Option<Expr<'a, F::Degree>> {
+        key.with_key(|key| self.position(key)).map(|position| self.data[position])
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "dense `x[i]` hot path; the lookup case is out of line"
+    )]
+    #[inline(always)]
+    fn position(&self, key: IndexKeyRef<'_>) -> Option<usize> {
+        match &self.axes {
+            Some(axes) => grid_offset(axes, key),
+            None => self.set.position_by_lookup(key),
         }
     }
 
@@ -377,45 +370,40 @@ impl<'a, K, F: Family> IndexedFamily<'a, K, F> {
     }
 
     fn get_ref(&self, coords: &[usize]) -> Option<&Expr<'a, F::Degree>> {
-        match &self.storage {
-            Storage::Dense { data, axes, .. } => {
-                grid_offset_coords(axes, coords).map(|off| &data[off])
-            }
-            Storage::Sparse(m) => m.get(&coords_to_key(coords)),
+        let position = match &self.axes {
+            Some(axes) => grid_offset_coords(axes, coords),
+            None => self.set.position_coords_by_lookup(coords),
+        };
+        position.map(|position| &self.data[position])
+    }
+
+    #[inline]
+    fn entry(&self, key: impl LookupKey) -> &Expr<'a, F::Degree> {
+        match key.with_key(|key| self.position(key)) {
+            Some(position) => &self.data[position],
+            None => key_not_present(),
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn key_not_present() -> ! {
+    panic!("indexed family: key not present")
 }
 
 impl<'a, K: FromIndexKey, F: Family> IndexedFamily<'a, K, F> {
     /// Iterate the family's entries with each key decoded to the typed `K`.
     pub fn keys(&self) -> impl Iterator<Item = (K, Expr<'a, F::Degree>)> + '_ {
-        self.iter().map(|(k, e)| (K::from_index_key(k), *e))
+        self.iter().map(|(k, e)| (K::from_key_ref(k), *e))
     }
 }
 
-impl<'a, K, F: Family, Q: Into<IndexKey>> Index<Q> for IndexedFamily<'a, K, F> {
+impl<'a, K, F: Family, Q: LookupKey> Index<Q> for IndexedFamily<'a, K, F> {
     type Output = Expr<'a, F::Degree>;
+    #[inline]
     fn index(&self, key: Q) -> &Self::Output {
-        match &self.storage {
-            Storage::Sparse(m) => m.get(&key.into()).expect("indexed family: key not present"),
-            Storage::Dense { data, axes, .. } => {
-                let off = grid_offset(axes, &key.into()).expect("indexed family: key not present");
-                &data[off]
-            }
-        }
-    }
-}
-
-impl<'a, K, F: Family> Index<&IndexKey> for IndexedFamily<'a, K, F> {
-    type Output = Expr<'a, F::Degree>;
-    fn index(&self, key: &IndexKey) -> &Self::Output {
-        match &self.storage {
-            Storage::Sparse(m) => m.get(key).expect("indexed family: key not present"),
-            Storage::Dense { data, axes, .. } => {
-                let off = grid_offset(axes, key).expect("indexed family: key not present");
-                &data[off]
-            }
-        }
+        self.entry(key)
     }
 }
 
@@ -426,99 +414,38 @@ impl<'a, K, F: Family, const N: usize> Index<[usize; N]> for IndexedFamily<'a, K
     }
 }
 
-/// Build [`Storage`] from ordered keys and their already-registered handles.
-pub(crate) fn build_storage<'a, D: oximo_expr::Degree>(
-    keys: Vec<IndexKey>,
-    axes: Option<Box<[Axis]>>,
-    values: Vec<Expr<'a, D>>,
-) -> Storage<'a, D> {
-    assert_eq!(keys.len(), values.len(), "indexed storage key/value length mismatch");
-    if let Some(axes) = axes {
-        if keys.iter().enumerate().all(|(i, key)| grid_offset(&axes, key) == Some(i)) {
-            return Storage::Dense { data: values, keys, axes };
-        }
-        let total = keys.len();
-        let mut data: Vec<Option<Expr<'a, D>>> = vec![None; total];
-        let mut kept: Vec<Option<IndexKey>> = vec![None; total];
-        for (key, expr) in keys.into_iter().zip(values) {
-            let off = grid_offset(&axes, &key).expect("dense grid key out of range");
-            data[off] = Some(expr);
-            kept[off] = Some(key);
-        }
-        let data = data.into_iter().map(|o| o.expect("dense grid had a gap")).collect();
-        let kept = kept.into_iter().map(|o| o.expect("dense grid had a gap")).collect();
-        Storage::Dense { data, keys: kept, axes }
-    } else {
-        let entries = keys.into_iter().zip(values).collect::<FxHashMap<_, _>>();
-        Storage::Sparse(entries)
-    }
-}
-
-/// Position of a key value along one axis, or `None` if out of `[start, start+len)`.
-fn axis_index(a: &Axis, v: i64) -> Option<usize> {
-    let d = v.checked_sub(a.start)?;
-    let u = usize::try_from(d).ok()?;
-    (u < a.len).then_some(u)
-}
-
-/// Row-major flat offset (axis 0 outermost) of an `IndexKey` in a dense grid, or
-/// `None` if the key's shape does not match the axes or is out of range.
-pub(crate) fn grid_offset(axes: &[Axis], key: &IndexKey) -> Option<usize> {
-    match (axes, key) {
-        ([a], IndexKey::Int(v)) => axis_index(a, *v),
-        (axes, IndexKey::Tuple(parts)) if parts.len() == axes.len() => {
-            let mut off = 0usize;
-            for (a, p) in axes.iter().zip(parts.iter()) {
-                off = off.checked_mul(a.len)?.checked_add(axis_index(a, p.as_i64()?)?)?;
-            }
-            Some(off)
-        }
-        _ => None,
-    }
-}
-
-/// Row-major flat offset from raw integer coordinates (key values).
-fn grid_offset_coords(axes: &[Axis], coords: &[usize]) -> Option<usize> {
-    if coords.len() != axes.len() {
-        return None;
-    }
-    let mut off = 0usize;
-    for (a, &c) in axes.iter().zip(coords) {
-        off = off * a.len + axis_index(a, i64::try_from(c).ok()?)?;
-    }
-    Some(off)
-}
-
-/// Build the `IndexKey` a coordinate array would hash to (sparse fallback for
-/// [`IndexedFamily::get_ref`]).
-fn coords_to_key(coords: &[usize]) -> IndexKey {
-    if let [single] = coords {
-        IndexKey::from(*single)
-    } else {
-        IndexKey::Tuple(coords.iter().map(|&c| IndexKey::from(c)).collect())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::Model;
+    use crate::constraint::Relate;
+    use crate::set::{IndexKey, IndexKeyRef, Set};
+    use std::sync::Arc;
 
     #[test]
-    fn dense_storage_keeps_key_value_pairs_when_ordered_or_shuffled() {
-        let model = Model::new("storage_order");
-        let x = model.__var("x").build();
-        let y = model.__var("y").build();
-        for (keys, values) in [
-            (vec![IndexKey::Int(-1), IndexKey::Int(0)], vec![x, y]),
-            (vec![IndexKey::Int(0), IndexKey::Int(-1)], vec![y, x]),
-        ] {
-            let storage = build_storage(keys, Some(Box::new([Axis { start: -1, len: 2 }])), values);
-            let Storage::Dense { data, keys, .. } = storage else {
-                panic!("expected dense storage")
-            };
-            assert_eq!(data.iter().map(Expr::id).collect::<Vec<_>>(), [x.id(), y.id()]);
-            assert_eq!(keys, [IndexKey::Int(-1), IndexKey::Int(0)]);
-        }
+    fn families_over_one_set_share_its_keys_and_lookup() {
+        let model = Model::new("shared_set");
+        let set = Set::strings(["a", "b", "c"]);
+        let x = model.__indexed_var("x", &set).build();
+        let p = model.__indexed_param("p", &set, |_: String| 1.0);
+        assert!(Arc::ptr_eq(&x.set, &p.set));
+        assert_eq!(
+            x.iter().map(|(k, _)| k.into_owned()).collect::<Vec<_>>(),
+            [IndexKey::from("a"), IndexKey::from("b"), IndexKey::from("c")]
+        );
+        assert_eq!(p.keys().map(|(k, _)| k).collect::<Vec<String>>(), ["a", "b", "c"]);
+        assert!(x.set.lookup_built_for_test().is_some());
+        assert!(p.get("b").is_some());
+
+        let rows = model.__add_constraints_over("r", &set, |s: String| x[s].le(1.0));
+        assert!(Arc::ptr_eq(&x.set, &rows.storage.set));
+        assert_eq!(rows.get("b"), rows.iter().nth(1).map(|(_, id)| id));
+        assert_eq!(
+            x.get(IndexKey::from("c")).map(|e| e.id()),
+            x.iter().last().map(|(_, e)| e.id())
+        );
+        assert_eq!(
+            p.get(IndexKeyRef::from(&IndexKey::from("a"))).map(|e| e.id()),
+            p.get("a").map(|e| e.id())
+        );
     }
 }

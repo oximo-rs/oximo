@@ -2413,6 +2413,7 @@ name = "oximo-core"
 version = "0.8.0"
 dependencies = [
  "criterion",
+ "hashbrown",
  "num-traits",
  "oximo-expr",
  "oximo-macros",
