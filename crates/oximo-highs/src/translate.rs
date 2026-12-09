@@ -40,7 +40,24 @@ use crate::options::apply as apply_options;
 ///
 /// Panics if model variable IDs overflow `u32`.
 pub fn solve(model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
-    oximo_solver::Solver::profile(&crate::Highs, opts).check_model(model).into_result()?;
+    let (prob, meta) = check_and_build(model, opts)?;
+    let live = make_live(prob, opts)?;
+    let started = Instant::now();
+    let solved =
+        live.try_solve().map_err(|e| SolverError::Backend(format!("HiGHS solve failed: {e:?}")))?;
+    let elapsed = started.elapsed();
+    Ok(extract_result(&solved, &meta, model, elapsed))
+}
+
+/// Check solver compatibility and translate `model` into a HiGHS problem.
+fn check_and_build(model: &Model, opts: &HighsOptions) -> Result<(Prob, Meta), SolverError> {
+    let profile = oximo_solver::Solver::profile(&crate::Highs, opts);
+    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
+        profile.check_model(model).into_result()?;
+    }
+
+    let prepared = LoweringContext::new(model)?;
+    profile.check_prepared(model, &prepared)?.into_result()?;
 
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
@@ -51,13 +68,8 @@ pub fn solve(model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverE
     if model.has_active_indicator_constraints() {
         return Err(SolverError::UnsupportedIndicator);
     }
-    let (prob, meta) = build_problem(model)?;
-    let live = make_live(prob, opts)?;
-    let started = Instant::now();
-    let solved =
-        live.try_solve().map_err(|e| SolverError::Backend(format!("HiGHS solve failed: {e:?}")))?;
-    let elapsed = started.elapsed();
-    Ok(extract_result(&solved, &meta, model, elapsed))
+
+    build_problem_prepared(model, &prepared)
 }
 
 /// The HiGHS [`RowProblem`] plus the inputs needed to build and configure a live
@@ -94,6 +106,7 @@ pub(crate) struct Meta {
 ///
 /// Returns a [`SolverError`] if the model kind is unsupported, a domain cannot be
 /// represented, or an expression is not linear/quadratic as required.
+#[cfg(any(test, feature = "benchmark-support"))]
 pub(crate) fn build_problem(model: &Model) -> Result<(Prob, Meta), SolverError> {
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
