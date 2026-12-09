@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use clarabel::solver::{DefaultSolver, IPSolver};
 use oximo_core::Model;
+use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Solver, SolverError, SolverResult};
 
@@ -78,6 +79,7 @@ impl ClarabelPersistent {
     fn solve_resident(
         &mut self,
         model: &Model,
+        prepared: &LoweringContext<'_>,
         opts: &ClarabelOptions,
     ) -> Result<SolverResult, SolverError> {
         if model.has_active_sos_constraints() {
@@ -86,11 +88,10 @@ impl ClarabelPersistent {
         if model.has_active_indicator_constraints() {
             return Err(SolverError::UnsupportedIndicator);
         }
-        let prepared = self.preparation.prepare(model)?;
         let settings = build_settings(opts);
 
         if let Some(state) = self.state.as_mut()
-            && let Some(delta) = state.problem.refresh(&prepared, self.preparation.change())?
+            && let Some(delta) = state.problem.refresh(prepared, self.preparation.change())?
             && state.solver.update_settings(settings.clone()).is_ok()
             && (delta.p.0.is_empty() || state.solver.update_P(&delta.p).is_ok())
             && (delta.q.0.is_empty() || state.solver.update_q(&delta.q).is_ok())
@@ -105,7 +106,7 @@ impl ClarabelPersistent {
             state.solver.solve();
             return Ok(read_result(&state.solver, &state.problem.meta, model, started.elapsed()));
         }
-        let new = build_problem_prepared(model, &prepared)?;
+        let new = build_problem_prepared(model, prepared)?;
 
         // Fast path: same structure, and Clarabel accepts both the settings
         // update (no immutable setting changed) and the data update (structure
@@ -164,9 +165,9 @@ impl Solver for ClarabelPersistent {
         model: &Model,
         opts: &ClarabelOptions,
     ) -> Result<SolverResult, SolverError> {
-        crate::PROFILE.check_model(model).into_result()?;
+        let prepared = self.preparation.prepare_checked(model, &crate::PROFILE, || Ok(()))?;
 
-        match self.solve_resident(model, opts) {
+        match self.solve_resident(model, &prepared, opts) {
             Ok(result) => {
                 self.preparation.commit();
                 Ok(result)

@@ -91,6 +91,36 @@ impl PersistentPreparation {
         self.baseline = self.pending.take();
     }
 
+    /// Check `model` against `profile`, run `validate`, and prepare it while
+    /// reusing the model analysis when possible.
+    ///
+    /// Without a committed baseline, reuse the new preparation's analysis.
+    /// Otherwise, check before preparing.
+    ///
+    /// # Errors
+    /// Returns compatibility, validation, or declaration errors from
+    /// [`Self::prepare`]. Leaves the preparation unchanged on error.
+    pub fn prepare_checked<'a>(
+        &mut self,
+        model: &'a Model,
+        profile: &crate::SolverProfile,
+        validate: impl FnOnce() -> Result<(), SolverError>,
+    ) -> Result<LoweringContext<'a>, SolverError> {
+        if self.baseline.is_some() {
+            profile.check_model(model).into_result()?;
+            validate()?;
+            return self.prepare(model);
+        }
+
+        let checked = profile.check_preparation(model, || self.prepare(model));
+        let checked = checked.and_then(|prepared| validate().map(|()| prepared));
+        if checked.is_err() {
+            self.clear();
+        }
+
+        checked
+    }
+
     /// Capture a fresh view while sharing only unaffected owned decompositions.
     ///
     /// # Errors

@@ -490,12 +490,7 @@ pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, Solv
 ///
 /// Panics if variable or constraint indices overflow `u32`.
 fn check_and_build(model: &Model) -> Result<Problem, SolverError> {
-    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
-        crate::PROFILE.check_model(model).into_result()?;
-    }
-
-    let prepared = LoweringContext::new(model)?;
-    crate::PROFILE.check_prepared(model, &prepared)?.into_result()?;
+    let prepared = crate::PROFILE.prepare_checked(model)?;
 
     if model.has_active_sos_constraints() {
         return Err(SolverError::UnsupportedSos);

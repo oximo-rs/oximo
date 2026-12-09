@@ -5,6 +5,7 @@ use crate::{
 };
 use oximo_core::{Model, ModelKind, VarId};
 use oximo_solver::SolutionValues;
+use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Solver, SolverError, SolverResult};
 use russcip::{Model as Native, ProblemCreated, ProblemOrSolving, Solved};
@@ -64,17 +65,20 @@ impl ScipPersistent {
     ///
     /// Returns translation, registration, options, or solve errors. Any error
     /// clears the resident state so the next solve starts from a fresh problem.
-    /// Preflight incompatibility preserves the resident state.
+    /// Preflight errors (incompatibility, or a missing objective or pending GDP)
+    /// preserve the resident state.
     pub fn solve_detailed(
         &mut self,
         model: &Model,
         opts: &ScipOptions,
     ) -> Result<ScipSolveOutput, SolverError> {
-        self.profile(opts).check_model(model).into_result()?;
+        let profile = oximo_solver::Solver::profile(&self.solver, opts);
+        let prepared = self.preparation.prepare_checked(model, &profile, || Ok(()))?;
+        drop(profile);
 
         // Translation is also local data validation. Reuse its result rather
         // than preparing a second snapshot just for preflight.
-        let result = crate::boundary(|| self.run(model, opts));
+        let result = crate::boundary(|| self.run(model, &prepared, opts));
         if result.is_err() {
             if !matches!(&result, Err(SolverError::IncompatibleModel(_))) {
                 self.state = None;
@@ -85,7 +89,12 @@ impl ScipPersistent {
         }
         result
     }
-    fn run(&mut self, model: &Model, opts: &ScipOptions) -> Result<ScipSolveOutput, SolverError> {
+    fn run(
+        &mut self,
+        model: &Model,
+        prepared: &LoweringContext<'_>,
+        opts: &ScipOptions,
+    ) -> Result<ScipSolveOutput, SolverError> {
         if opts.concurrent && self.solver.factory.is_some() {
             return Err(crate::backend("concurrent solving cannot copy custom Rust plugins"));
         }
@@ -93,10 +102,9 @@ impl ScipPersistent {
         if model.has_active_psd_constraints() {
             return Err(SolverError::UnsupportedConstraint("PSD"));
         }
-        let prepared = self.preparation.prepare(model)?;
         let snapshot = match &self.state {
-            Some(state) => state.snapshot.refresh(model, &prepared, self.preparation.change()),
-            None => Snapshot::prepare_view(model, &prepared).map(Arc::new),
+            Some(state) => state.snapshot.refresh(model, prepared, self.preparation.change()),
+            None => Snapshot::prepare_view(model, prepared).map(Arc::new),
         }
         .map_err(crate::translation_rejection)?;
         let mut old = self.state.take();

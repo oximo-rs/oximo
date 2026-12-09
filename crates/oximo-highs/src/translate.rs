@@ -52,13 +52,13 @@ pub fn solve(model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverE
 /// Check solver compatibility and translate `model` into a HiGHS problem.
 fn check_and_build(model: &Model, opts: &HighsOptions) -> Result<(Prob, Meta), SolverError> {
     let profile = oximo_solver::Solver::profile(&crate::Highs, opts);
-    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
-        profile.check_model(model).into_result()?;
-    }
+    let prepared = profile.prepare_checked(model)?;
+    reject_unsupported(model)?;
+    build_problem_prepared(model, &prepared)
+}
 
-    let prepared = LoweringContext::new(model)?;
-    profile.check_prepared(model, &prepared)?.into_result()?;
-
+/// Reject the constraint families HiGHS cannot lower.
+pub(crate) fn reject_unsupported(model: &Model) -> Result<(), SolverError> {
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
@@ -69,7 +69,7 @@ fn check_and_build(model: &Model, opts: &HighsOptions) -> Result<(Prob, Meta), S
         return Err(SolverError::UnsupportedIndicator);
     }
 
-    build_problem_prepared(model, &prepared)
+    Ok(())
 }
 
 /// The HiGHS [`RowProblem`] plus the inputs needed to build and configure a live

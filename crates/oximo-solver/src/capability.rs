@@ -396,6 +396,39 @@ impl SolverProfile {
         self.check_with_origins(model, &requirements)
     }
 
+    /// Create a lowering context for `model` and check compatibility using the
+    /// same analysis that will be used for lowering.
+    ///
+    /// # Errors
+    /// Returns [`crate::SolverError::IncompatibleModel`] if the model is
+    /// incompatible, or propagates errors from
+    /// [`crate::prepare::LoweringContext::new`].
+    #[doc(hidden)]
+    pub fn prepare_checked<'a>(
+        &self,
+        model: &'a oximo_core::Model,
+    ) -> Result<crate::prepare::LoweringContext<'a>, crate::SolverError> {
+        self.check_preparation(model, || crate::prepare::LoweringContext::new(model))
+    }
+
+    /// Check `model` using the context captured by `prepare`.
+    ///
+    /// If no context can capture the model, return the full report
+    /// from [`Self::check_model`] instead.
+    pub(crate) fn check_preparation<'a>(
+        &self,
+        model: &'a oximo_core::Model,
+        prepare: impl FnOnce() -> Result<crate::prepare::LoweringContext<'a>, crate::SolverError>,
+    ) -> Result<crate::prepare::LoweringContext<'a>, crate::SolverError> {
+        if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
+            self.check_model(model).into_result()?;
+        }
+        let prepared = prepare()?;
+        self.check_prepared(model, &prepared)?.into_result()?;
+
+        Ok(prepared)
+    }
+
     /// Match the same requirements and retain the same diagnostic origins using
     /// a preparation's captured numeric analysis. Reject stale or foreign views.
     ///

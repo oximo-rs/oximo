@@ -49,11 +49,7 @@ struct TaskScratch {
 /// expressions, and native MOSEK setup, optimization, or solution-query errors.
 pub fn solve(model: &Model, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
     let profile = oximo_solver::Solver::profile(&crate::Mosek, opts);
-    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
-        profile.check_model(model).into_result()?;
-    }
-    let prepared = LoweringContext::new(model)?;
-    profile.check_prepared(model, &prepared)?.into_result()?;
+    let prepared = profile.prepare_checked(model)?;
 
     if model.has_active_sos_constraints() {
         return Err(SolverError::UnsupportedSos);

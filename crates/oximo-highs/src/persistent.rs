@@ -8,7 +8,9 @@ use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Snapshot, Solver, SolverError, SolverResult};
 
 use crate::options::apply as apply_options;
-use crate::translate::{Meta, build_problem_prepared, extract_result, make_live, objective_terms};
+use crate::translate::{
+    Meta, build_problem_prepared, extract_result, make_live, objective_terms, reject_unsupported,
+};
 use crate::{HighsOptions, NAME};
 
 /// The resident HiGHS instance plus the [`Meta`] needed to read results and to drive
@@ -100,20 +102,19 @@ impl HighsPersistent {
     fn solve_resident(
         &mut self,
         model: &Model,
+        prepared: &LoweringContext<'_>,
         opts: &HighsOptions,
     ) -> Result<SolverResult, SolverError> {
-        let prepared = self.preparation.prepare(model)?;
         let mut updated = false;
         if matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP | ModelKind::QP)
             && let Some(st) = self.state.as_mut()
             && let Some(base) = st.snap.as_ref()
         {
-            let snap = refresh_snapshot(model, &prepared, self.preparation.change(), base)?;
+            let snap = refresh_snapshot(model, prepared, self.preparation.change(), base)?;
             let hessian = if self.preparation.change().contains(ParameterTarget::Objective) {
                 match prepared.objective() {
                     Some(o) => Cow::Owned(
-                        objective_terms(prepared.kind(), &prepared, o.expr, prepared.variables())?
-                            .2,
+                        objective_terms(prepared.kind(), prepared, o.expr, prepared.variables())?.2,
                     ),
                     None => Cow::Owned(Vec::new()),
                 }
@@ -160,7 +161,7 @@ impl HighsPersistent {
             }
         }
         if !updated {
-            self.rebuild(model, &prepared, opts)?;
+            self.rebuild(model, prepared, opts)?;
         }
         #[cfg(test)]
         if updated {
@@ -201,18 +202,10 @@ impl Solver for HighsPersistent {
     }
 
     fn solve(&mut self, model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
-        self.profile(opts).check_model(model).into_result()?;
-
-        if model.has_active_psd_constraints() {
-            return Err(SolverError::UnsupportedConstraint("PSD"));
-        }
-        if model.has_active_sos_constraints() {
-            return Err(SolverError::UnsupportedSos);
-        }
-        if model.has_active_indicator_constraints() {
-            return Err(SolverError::UnsupportedIndicator);
-        }
-        match self.solve_resident(model, opts) {
+        let profile = oximo_solver::Solver::profile(&crate::Highs, opts);
+        let prepared =
+            self.preparation.prepare_checked(model, &profile, || reject_unsupported(model))?;
+        match self.solve_resident(model, &prepared, opts) {
             Ok(result) => {
                 self.preparation.commit();
                 Ok(result)
@@ -250,6 +243,30 @@ mod tests {
             assert!((resident.objective().unwrap() - cold.objective().unwrap()).abs() < 1e-6);
         }
         assert_eq!(solver.updates, 3, "empty Hessian requires exactly one rebuild");
+    }
+
+    #[test]
+    fn rejected_models_keep_the_resident_instance() {
+        let rejected = Model::new("unsupported");
+        variable!(rejected, z);
+        objective!(rejected, Min, z.tan());
+        let opts = HighsOptions::default();
+        let mut solver = Highs.persistent();
+
+        let error = solver.solve(&rejected, &opts).unwrap_err();
+        assert!(matches!(error, oximo_solver::SolverError::IncompatibleModel(_)));
+        assert!(solver.state.is_none());
+
+        let model = Model::new("retained");
+        variable!(model, 1.0 <= x <= 3.0);
+        objective!(model, Min, x);
+        assert!(solver.solve(&model, &opts).unwrap().has_solution());
+        assert_eq!(solver.updates, 0);
+
+        let error = solver.solve(&rejected, &opts).unwrap_err();
+        assert!(matches!(error, oximo_solver::SolverError::IncompatibleModel(_)));
+        assert!(solver.solve(&model, &opts).unwrap().has_solution());
+        assert_eq!(solver.updates, 1, "the unchanged model must reuse the resident instance");
     }
 
     #[test]
