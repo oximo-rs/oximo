@@ -49,21 +49,10 @@ pub fn solve(
     opts: &BaronOptions,
     exec: Option<&str>,
 ) -> Result<SolverResult, SolverError> {
-    oximo_solver::Solver::profile(&crate::Baron::default(), opts)
-        .check_model(model)
-        .into_result()?;
-
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
+    let prepared =
+        oximo_solver::Solver::profile(&crate::Baron::default(), opts).prepare_checked(model)?;
+    reject_unsupported(model)?;
     let sense = model.objective().as_ref().map_or(ObjectiveSense::Minimize, |o| o.sense);
-    let prepared = LoweringContext::new(model)?;
     let parameters = prepared.arena().parameter_snapshot();
     let (bar, var_order, con_order, soc_order, soc_forms) =
         build_bar_prepared(model, &prepared, opts).map_err(translation_rejection)?;
@@ -114,13 +103,13 @@ pub fn compute_iis(
     opts: &BaronOptions,
     exec: Option<&str>,
 ) -> Result<Iis, SolverError> {
-    oximo_solver::Solver::profile(&crate::Baron::default(), opts)
-        .check_model(model)
-        .into_result()?;
+    let prepared =
+        oximo_solver::Solver::profile(&crate::Baron::default(), opts).prepare_checked(model)?;
+    reject_unsupported(model).map_err(translation_rejection)?;
 
     let iis_opts = if opts.has_comp_iis() { opts.clone() } else { opts.clone().comp_iis(1) };
     let (bar, _var_order, _con_order, _soc_order, _soc_bounds) =
-        build_bar(model, &iis_opts).map_err(translation_rejection)?;
+        build_bar_prepared(model, &prepared, &iis_opts).map_err(translation_rejection)?;
     let run = run_baron(&bar, &iis_opts, exec)?;
 
     let termination = map_status(&run.res, tim_model_status(&run.tim));
@@ -260,6 +249,13 @@ pub(crate) fn validate_model(model: &Model, opts: &BaronOptions) -> Result<(), S
 }
 
 fn build_bar(model: &Model, opts: &BaronOptions) -> Result<BarParts, SolverError> {
+    reject_unsupported(model)?;
+    let prepared = LoweringContext::new(model)?;
+    build_bar_prepared(model, &prepared, opts)
+}
+
+/// Reject the constraint families BARON cannot represent.
+fn reject_unsupported(model: &Model) -> Result<(), SolverError> {
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
@@ -269,8 +265,8 @@ fn build_bar(model: &Model, opts: &BaronOptions) -> Result<BarParts, SolverError
     if model.has_active_indicator_constraints() {
         return Err(SolverError::UnsupportedIndicator);
     }
-    let prepared = LoweringContext::new(model)?;
-    build_bar_prepared(model, &prepared, opts)
+
+    Ok(())
 }
 
 fn build_bar_prepared(

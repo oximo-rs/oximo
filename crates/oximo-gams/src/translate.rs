@@ -45,14 +45,11 @@ pub fn solve(
     opts: &GamsOptions,
     exec: Option<&str>,
 ) -> Result<SolverResult, SolverError> {
-    oximo_solver::Solver::profile(&crate::Gams::default(), opts)
-        .check_model(model)
-        .into_result()?;
-
+    let prepared =
+        oximo_solver::Solver::profile(&crate::Gams::default(), opts).prepare_checked(model)?;
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
-    let prepared = LoweringContext::new(model)?;
     let parameters = prepared.arena().parameter_snapshot();
     let kind = prepared.kind();
     let solve_type = validated_solve_type(&prepared, opts)?;
