@@ -48,23 +48,13 @@ struct TaskScratch {
 /// Returns an error for unsupported model kinds or variable domains, invalid
 /// expressions, and native MOSEK setup, optimization, or solution-query errors.
 pub fn solve(model: &Model, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
-    oximo_solver::Solver::profile(&crate::Mosek, opts).check_model(model).into_result()?;
-
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
+    let profile = oximo_solver::Solver::profile(&crate::Mosek, opts);
+    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
+        profile.check_model(model).into_result()?;
     }
-    let (mut task, meta) = build_task(model, opts)?;
-    solve_task(model, &mut task, &meta)
-}
+    let prepared = LoweringContext::new(model)?;
+    profile.check_prepared(model, &prepared)?.into_result()?;
 
-/// Build a callback-capable MOSEK task from an oximo model.
-///
-/// This is shared by one-shot and persistent solves. A persistent handle retains
-/// the returned task only when its model snapshot remains compatible.
-pub(crate) fn build_task(
-    model: &Model,
-    opts: &MosekOptions,
-) -> Result<(TaskCB, Meta), SolverError> {
     if model.has_active_sos_constraints() {
         return Err(SolverError::UnsupportedSos);
     }
@@ -73,10 +63,11 @@ pub(crate) fn build_task(
             "MOSEK PSD requires a continuous affine objective and linear/SOC rows",
         ));
     }
-    let prepared = LoweringContext::new(model)?;
-    build_task_prepared(model, opts, &prepared)
+    let (mut task, meta) = build_task_prepared(model, opts, &prepared)?;
+    solve_task(model, &mut task, &meta)
 }
 
+/// Build a callback-capable MOSEK task from a lowering context.
 pub(crate) fn build_task_prepared(
     model: &Model,
     opts: &MosekOptions,
@@ -981,7 +972,8 @@ pub mod benchmark_support {
 
     /// Build and destroy a complete native task, without optimization.
     pub fn translate(model: &Model) -> Result<usize, SolverError> {
-        let built = build_task(model, &MosekOptions::default())?;
+        let prepared = LoweringContext::new(model)?;
+        let built = build_task_prepared(model, &MosekOptions::default(), &prepared)?;
         std::hint::black_box(&built);
         Ok(model.num_variables())
     }
