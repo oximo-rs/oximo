@@ -516,6 +516,30 @@ impl Clone for ExprArena {
 }
 
 impl ExprArena {
+    /// Update an owned affine root in place, returning whether it remains
+    /// `Linear`. Leaves the node unchanged if `update` returns `None`.
+    fn update_owned_linear(
+        &mut self,
+        id: ExprId,
+        update: impl FnOnce(&mut ExprNode) -> Option<bool>,
+    ) -> Option<ExprId> {
+        if !ArenaAccess::linear_root(self, id) {
+            return None;
+        }
+
+        let nodes = Arc::get_mut(&mut self.nodes)?;
+        let linear = update(&mut nodes[id.index()])?;
+        self.ownership
+            .get_mut()
+            .expect("an owned affine root implies root ownership")
+            .get_mut()
+            .finish_affine_merge(id, id, id, linear);
+        *self.classifications.get_mut() = None;
+        self.analysis.take();
+
+        Some(id)
+    }
+
     /// Retain exact symbolic degrees for at most 131,072 roots in this arena.
     #[doc(hidden)]
     pub fn __enable_preparation_classifications(&self) {
@@ -1041,6 +1065,8 @@ pub(crate) trait ArenaAccess {
     ) -> Option<ExprId> {
         None
     }
+    /// Add `value` to an owned affine root without creating a constant node.
+    fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId>;
     /// Opt a normalized, small numeric Linear node into consuming addition reuse.
     fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
         self.push(node)
@@ -1135,6 +1161,12 @@ impl ArenaAccess for ExprArena {
         self.analysis.take();
 
         Some(destination)
+    }
+
+    fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId> {
+        self.update_owned_linear(destination, |node| {
+            crate::linear::accumulate_constant_in_place(node, value)
+        })
     }
 
     fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
@@ -1304,6 +1336,29 @@ struct ForkedExprArena {
 }
 
 impl ForkedExprArena {
+    /// Update a fork-local affine root in place, returning whether it remains
+    /// `Linear`. Leaves the node unchanged on `None`.
+    fn update_owned_linear(
+        &mut self,
+        id: ExprId,
+        update: impl FnOnce(&mut ExprNode) -> Option<bool>,
+    ) -> Option<ExprId> {
+        let index = id.index().checked_sub(self.base.len())?;
+        if !ArenaAccess::linear_root(self, id) {
+            return None;
+        }
+
+        let linear = update(&mut self.nodes[index])?;
+        self.ownership
+            .get_mut()
+            .expect("an owned affine root implies root ownership")
+            .get_mut()
+            .finish_affine_merge(id, id, id, linear);
+        *self.classifications.get_mut() = ExprClassCache::default();
+
+        Some(id)
+    }
+
     fn new(base: FrozenExprArena) -> Self {
         let classifications = RefCell::new(base.classifications.clone());
         Self { ownership: OnceLock::new(), base, nodes: Vec::new(), classifications }
@@ -1410,6 +1465,12 @@ impl ArenaAccess for ForkedExprArena {
         *self.classifications.get_mut() = ExprClassCache::default();
 
         Some(destination)
+    }
+
+    fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId> {
+        self.update_owned_linear(destination, |node| {
+            crate::linear::accumulate_constant_in_place(node, value)
+        })
     }
 
     fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {

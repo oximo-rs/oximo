@@ -216,6 +216,13 @@ impl<'a> NormalizedLinearMut<'a> {
     }
 }
 
+/// Accumulate `value` into an owned affine root, returning whether it remains
+/// `Linear`.
+pub(crate) fn accumulate_constant_in_place(node: &mut ExprNode, value: f64) -> Option<bool> {
+    NormalizedLinearMut::from_owned_root(&mut *node)?.accumulate(&ExprNode::Const(value), true)?;
+    Some(matches!(node, ExprNode::Linear { .. }))
+}
+
 /// Merge a small left operand while preserving the right buffer's allocation.
 #[inline]
 fn accumulate_small_right(
@@ -579,20 +586,14 @@ fn affine_power(terms: LinearTerms<'_>, exponent: f64) -> Option<LinearTerms<'_>
 /// Multiply affine terms only when one side has no decision variables.
 /// Parameter-dependent constants are resolved by the caller at extraction time.
 fn multiply_linear<'a>(left: LinearTerms<'a>, right: LinearTerms<'a>) -> Option<LinearTerms<'a>> {
-    let (mut terms, scalar) = if left.coeffs.is_empty() {
+    let (terms, scalar) = if left.coeffs.is_empty() {
         (right, left.constant)
     } else if right.coeffs.is_empty() {
         (left, right.constant)
     } else {
         return None;
     };
-    if !terms.coeffs.is_empty() {
-        for (_, coefficient) in terms.coeffs.to_mut() {
-            *coefficient *= scalar;
-        }
-    }
-    terms.constant *= scalar;
-    Some(terms)
+    Some(scale_linear_terms(terms, scalar))
 }
 
 impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A> {
@@ -742,14 +743,14 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                     return Continue(child);
                 }
                 Break(value.take().map(|t| {
+                    if !*negate {
+                        return scale_linear_terms(t, *scalar);
+                    }
                     let mut coeffs = t.coeffs.into_owned();
                     for (_, c) in &mut coeffs {
-                        *c = if *negate { -*c } else { *c * *scalar };
+                        *c = -*c;
                     }
-                    LinearTerms::owned(
-                        coeffs,
-                        if *negate { -t.constant } else { t.constant * *scalar },
-                    )
+                    LinearTerms::owned(coeffs, -t.constant)
                 }))
             }
             LinearState::Product { rest, value } => {
@@ -931,6 +932,60 @@ pub(crate) fn push_linear(arena: &mut (impl ArenaAccess + ?Sized), t: LinearTerm
         return arena.constant(t.constant);
     }
     arena.push_immutable(ExprNode::Linear { coeffs, constant: t.constant })
+}
+
+/// Compute `lhs + value` for a variable or small `Linear` leaf without
+/// creating a constant node. Returns `None` for unsupported operands.
+pub(crate) fn add_scalar_leaf_into(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    lhs: ExprId,
+    value: f64,
+) -> Option<ExprId> {
+    let node = arena.get(lhs);
+    let small = match node {
+        ExprNode::Const(_) | ExprNode::Var(_) => true,
+        ExprNode::Linear { coeffs, .. } => coeffs.len() <= MAX_EAGER_COEFFICIENTS,
+        _ => false,
+    };
+
+    let mut left = SmallLinear::new();
+    if !small || !left.operand(arena, node) {
+        return None;
+    }
+
+    left.constant += value;
+    Some(left.push(arena).id)
+}
+
+/// Scale affine terms by `scale` using `value * scale` consistently across
+/// all operations.
+fn scale_linear_terms(t: LinearTerms<'_>, scale: f64) -> LinearTerms<'static> {
+    let constant = t.constant * scale;
+    let mut coeffs = t.coeffs.into_owned();
+    for (_, co) in &mut coeffs {
+        *co *= scale;
+    }
+
+    LinearTerms::owned(coeffs, constant)
+}
+
+/// Build `lhs * scale` for a variable or small `Linear` leaf without
+/// creating a constant node. Returns `None` for unsupported operands.
+pub(crate) fn scale_leaf_into(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    lhs: ExprId,
+    scale: f64,
+) -> Option<ExprId> {
+    let terms = match arena.get(lhs) {
+        ExprNode::Var(var) => LinearTerms::owned(vec![(*var, 1.0)], 0.0),
+        ExprNode::Linear { coeffs, constant } if coeffs.len() <= MAX_EAGER_COEFFICIENTS => {
+            LinearTerms::borrowed(coeffs, *constant)
+        }
+        _ => return None,
+    };
+
+    let terms = scale_linear_terms(terms, scale);
+    Some(push_linear(arena, terms))
 }
 
 /// Build `lhs + rhs`, eagerly merging small numeric affine operands.
@@ -1158,9 +1213,7 @@ fn multiply_into(
     {
         // A variable already has the affine coefficients [(var, 1)] and a zero
         // constant.
-        // We keep the same arithmetic, without probing or extracting that single
-        // leaf through the general folder.
-        let terms = LinearTerms::owned(vec![(*var, 1.0 * scalar)], 0.0 * scalar);
+        let terms = scale_linear_terms(LinearTerms::owned(vec![(*var, 1.0)], 0.0), *scalar);
         return push_linear(arena, terms);
     }
     let quadratic_candidate = expand_quadratic
@@ -1189,24 +1242,16 @@ fn multiply_into(
         && small_affine(arena, &[rhs])
         && let Some(t) = as_linear(arena, rhs, false)
     {
-        let constant = t.constant * c;
-        let mut coeffs = t.coeffs.into_owned();
-        for (_, co) in &mut coeffs {
-            *co *= c;
-        }
-        return push_linear(arena, LinearTerms { coeffs: Cow::Owned(coeffs), constant });
+        let terms = scale_linear_terms(t, c);
+        return push_linear(arena, terms);
     }
 
     if let Some(c) = right_constant
         && small_affine(arena, &[lhs])
         && let Some(t) = as_linear(arena, lhs, false)
     {
-        let constant = t.constant * c;
-        let mut coeffs = t.coeffs.into_owned();
-        for (_, co) in &mut coeffs {
-            *co *= c;
-        }
-        return push_linear(arena, LinearTerms { coeffs: Cow::Owned(coeffs), constant });
+        let terms = scale_linear_terms(t, c);
+        return push_linear(arena, terms);
     }
     // Normalize at the boundary from affine arithmetic to a product of
     // expressions.
@@ -1448,13 +1493,8 @@ pub(crate) fn div_into(
         if small_affine(arena, &[num])
             && let Some(t) = as_linear(arena, num, false)
         {
-            let inv = 1.0 / c;
-            let constant = t.constant * inv;
-            let mut coeffs = t.coeffs.into_owned();
-            for (_, co) in &mut coeffs {
-                *co *= inv;
-            }
-            return push_linear(arena, LinearTerms { coeffs: Cow::Owned(coeffs), constant });
+            let terms = scale_linear_terms(t, 1.0 / c);
+            return push_linear(arena, terms);
         }
         let inv = arena.push(ExprNode::Const(1.0 / c));
         return mul_into(arena, num, inv);
@@ -1885,6 +1925,14 @@ mod tests {
             destination: ExprId,
         ) -> Option<ExprId> {
             ArenaAccess::accumulate_linear(&mut self.arena, lhs, rhs, destination)
+        }
+
+        fn accumulate_linear_constant(
+            &mut self,
+            destination: ExprId,
+            value: f64,
+        ) -> Option<ExprId> {
+            ArenaAccess::accumulate_linear_constant(&mut self.arena, destination, value)
         }
 
         fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {

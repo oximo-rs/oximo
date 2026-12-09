@@ -4,7 +4,8 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 use crate::arena::{Children, ExprArenaCell, ExprId, ExprNode};
 use crate::handle::Expr;
 use crate::linear::{
-    add_into, add_n, add_with_ownership, div_into, mul_affine_into, mul_into, neg_into, sub_into,
+    add_into, add_n, add_scalar_leaf_into, add_with_ownership, div_into, mul_affine_into, mul_into,
+    neg_into, scale_leaf_into, sub_into,
 };
 
 /// Construction-local ownership view.
@@ -306,13 +307,17 @@ macro_rules! impl_scalar_ops {
             fn add(self, rhs: $scalar) -> Self::Output {
                 let may_be_affine = crate::degree::may_be_affine::<D>();
                 build_unary(Operand::owned(self), |arena, input| {
-                    let rhs_id = arena.constant($to_f64(rhs));
+                    let value = $to_f64(rhs);
                     if may_be_affine
                         && input.owned
-                        && let Some(id) = arena.accumulate_linear(input.id, rhs_id, input.id)
+                        && let Some(id) = arena.accumulate_linear_constant(input.id, value)
                     {
                         return id;
                     }
+                    if let Some(id) = add_scalar_leaf_into(arena, input.id, value) {
+                        return id;
+                    }
+                    let rhs_id = arena.constant(value);
                     if input.owned
                         && let Some(id) = arena.accumulate_quadratic(input.id, rhs_id, 1.0)
                     {
@@ -333,8 +338,19 @@ macro_rules! impl_scalar_ops {
         impl<'a, D: Degree> Sub<$scalar> for Expr<'a, D> {
             type Output = Expr<'a, D::Computed>;
             fn sub(self, rhs: $scalar) -> Self::Output {
+                let may_be_affine = crate::degree::may_be_affine::<D>();
                 build_unary(Operand::owned(self), |arena, input| {
-                    let rhs_id = arena.constant($to_f64(rhs));
+                    let value = $to_f64(rhs);
+                    if may_be_affine
+                        && input.owned
+                        && let Some(id) = arena.accumulate_linear_constant(input.id, -value)
+                    {
+                        return id;
+                    }
+                    if let Some(id) = add_scalar_leaf_into(arena, input.id, -value) {
+                        return id;
+                    }
+                    let rhs_id = arena.constant(value);
                     if input.owned
                         && let Some(id) = arena.accumulate_quadratic(input.id, rhs_id, -1.0)
                     {
@@ -370,6 +386,9 @@ macro_rules! impl_scalar_ops {
                     {
                         return id;
                     }
+                    if let Some(id) = scale_leaf_into(arena, input.id, $to_f64(rhs)) {
+                        return id;
+                    }
                     let rhs_id = arena.constant($to_f64(rhs));
                     if crate::degree::may_be_quadratic::<D>() {
                         mul_into(arena, input.id, rhs_id)
@@ -392,6 +411,9 @@ macro_rules! impl_scalar_ops {
             fn div(self, rhs: $scalar) -> Self::Output {
                 assert!($to_f64(rhs) != 0.0, "expression division by zero");
                 build_unary(Operand::owned(self), |arena, input| {
+                    if let Some(id) = scale_leaf_into(arena, input.id, 1.0 / $to_f64(rhs)) {
+                        return id;
+                    }
                     let rhs_id = arena.constant($to_f64(rhs));
                     div_into(arena, input.id, rhs_id)
                 })
@@ -416,6 +438,9 @@ macro_rules! borrowed_scalar {
             type Output = Expr<'a, D::Computed>;
             fn add(self, c: $scalar) -> Self::Output {
                 build_unary(Operand::borrowed(self), |arena, input| {
+                    if let Some(id) = add_scalar_leaf_into(arena, input.id, c.into()) {
+                        return id;
+                    }
                     let constant = arena.constant(c.into());
                     add_into(arena, input.id, constant)
                 })
@@ -425,6 +450,10 @@ macro_rules! borrowed_scalar {
             type Output = Expr<'a, D::Computed>;
             fn sub(self, c: $scalar) -> Self::Output {
                 build_unary(Operand::borrowed(self), |arena, input| {
+                    let value: f64 = c.into();
+                    if let Some(id) = add_scalar_leaf_into(arena, input.id, -value) {
+                        return id;
+                    }
                     let constant = arena.constant(c.into());
                     sub_into(arena, input.id, constant)
                 })
@@ -434,6 +463,9 @@ macro_rules! borrowed_scalar {
             type Output = Expr<'a, D::Computed>;
             fn mul(self, c: $scalar) -> Self::Output {
                 build_unary(Operand::borrowed(self), |arena, input| {
+                    if let Some(id) = scale_leaf_into(arena, input.id, c.into()) {
+                        return id;
+                    }
                     let constant = arena.constant(c.into());
                     if crate::degree::may_be_quadratic::<D>() {
                         mul_into(arena, input.id, constant)
@@ -448,6 +480,9 @@ macro_rules! borrowed_scalar {
             fn div(self, c: $scalar) -> Self::Output {
                 assert!(f64::from(c) != 0.0, "expression division by zero");
                 build_unary(Operand::borrowed(self), |arena, input| {
+                    if let Some(id) = scale_leaf_into(arena, input.id, 1.0 / f64::from(c)) {
+                        return id;
+                    }
                     let constant = arena.constant(c.into());
                     div_into(arena, input.id, constant)
                 })
@@ -1056,5 +1091,202 @@ mod tests {
         let root = remaps[0].apply(forks[0].value);
         drop(batch);
         assert_eq!(evaluate(&arena.borrow(), root, &&[3.0][..]).unwrap(), 21.0);
+    }
+
+    #[test]
+    fn scalar_subtraction_updates_owned_roots_in_place_and_scaling_copies() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let y = Expr::from_var(&arena, VarId(1));
+        let e = 2.0 * x + y;
+        assert!(e.owned);
+
+        let root = e.id;
+        let nodes = arena.__node_count();
+        arena.reset_access_count();
+        let difference = e - 3.0;
+        assert_eq!(arena.access_count(), 1);
+        assert_eq!(difference.id, root);
+        assert!(difference.owned);
+        assert_eq!(arena.__node_count(), nodes);
+
+        let sum = difference + x;
+        assert_eq!(sum.id, root);
+        assert!(sum.owned);
+        assert_eq!(arena.__node_count(), nodes);
+
+        let scaled = sum * 3.0;
+        assert_ne!(scaled.id, root);
+        assert!(!scaled.owned);
+        assert_eq!(arena.__node_count(), nodes + 1);
+
+        let quotient = scaled / 2.0;
+        assert!(!quotient.owned);
+        assert_eq!(arena.__node_count(), nodes + 2);
+
+        let value = evaluate(&arena.borrow(), quotient.id, &&[2.0, 5.0][..]).unwrap();
+        assert_eq!(value.to_bits(), 12.0_f64.to_bits());
+    }
+
+    #[test]
+    fn scalar_operators_leave_snapshots_of_owned_roots_unchanged() {
+        macro_rules! check {
+            ($e:ident, $expression:expr, $expected:expr) => {{
+                let arena = ExprArenaCell::new(ExprArena::new());
+                let x = Expr::from_var(&arena, VarId(0));
+                let y = Expr::from_var(&arena, VarId(1));
+                let $e = 2.0 * x + y;
+                assert!($e.owned);
+
+                let root = $e.id;
+                let snapshot = arena.borrow();
+                let result = $expression;
+                assert_ne!(result.id, root);
+
+                let point = &&[2.0, 5.0][..];
+                let expected: f64 = $expected;
+                assert_eq!(evaluate(&snapshot, root, point).unwrap().to_bits(), 9.0_f64.to_bits());
+                let current = arena.borrow();
+                assert_eq!(evaluate(&current, root, point).unwrap().to_bits(), 9.0_f64.to_bits());
+                assert_eq!(
+                    evaluate(&current, result.id, point).unwrap().to_bits(),
+                    expected.to_bits()
+                );
+            }};
+        }
+
+        check!(e, e + 3.0, 12.0);
+        check!(e, e - 3.0, 6.0);
+        check!(e, e * 3.0, 27.0);
+        check!(e, e / 2.0, 4.5);
+    }
+
+    #[test]
+    fn scalar_operators_update_owned_roots_inside_worker_forks() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let y = Expr::from_var(&arena, VarId(1));
+        let mut batch = arena.__begin_batch();
+        let snapshot = batch.snapshot();
+        let mut forks = vec![arena.__with_fork(snapshot.clone(), || {
+            let e = 2.0 * x + y;
+            assert!(e.owned);
+
+            let root = e.id;
+            let e = e + 1.0;
+            assert_eq!(e.id, root);
+
+            let e = e - 2.0;
+            assert_eq!(e.id, root);
+            assert!(e.owned);
+
+            let e = (e * 3.0) / 2.0;
+            assert_ne!(e.id, root);
+
+            e.id
+        })];
+
+        drop(snapshot);
+        let remaps = batch.merge(&mut forks);
+        let root = remaps[0].apply(forks[0].value);
+        drop(batch);
+        let value = evaluate(&arena.borrow(), root, &&[3.0, 1.0][..]).unwrap();
+        assert_eq!(value.to_bits(), 9.0_f64.to_bits());
+    }
+
+    #[test]
+    fn scalar_operators_keep_ieee_signed_zero_and_nan_bits() {
+        use std::hint::black_box;
+
+        // Coefficient and constant bits of a numeric affine node. Reading through
+        // `with_ref` avoids a snapshot, which would seal the root.
+        fn bits(arena: &ExprArenaCell, id: ExprId) -> (Vec<u64>, u64) {
+            arena.with_ref(|arena| match arena.get(id) {
+                ExprNode::Linear { coeffs, constant } => {
+                    (coeffs.iter().map(|(_, c)| c.to_bits()).collect(), constant.to_bits())
+                }
+                ExprNode::Const(constant) => (Vec::new(), constant.to_bits()),
+                node => panic!("expected a numeric affine node, found {node:?}"),
+            })
+        }
+
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let y = Expr::from_var(&arena, VarId(1));
+        let (zero, nan) = (black_box(0.0_f64), black_box(f64::NAN));
+
+        let minus = (-2.0 * x) - 0.0;
+        assert_eq!(bits(&arena, minus.id), (vec![(-2.0_f64).to_bits()], (-0.0_f64).to_bits()));
+
+        let plus = (-2.0 * x) - -0.0;
+        assert_eq!(bits(&arena, plus.id), (vec![(-2.0_f64).to_bits()], 0.0_f64.to_bits()));
+
+        let owned = (-2.0 * x) + (-1.0 * y);
+        assert!(owned.owned);
+
+        let root = owned.id;
+        assert_eq!(
+            bits(&arena, root),
+            (vec![(-2.0_f64).to_bits(), (-1.0_f64).to_bits()], (-0.0_f64).to_bits())
+        );
+
+        let owned = owned - 0.0;
+        assert_eq!(owned.id, root);
+        assert_eq!(bits(&arena, root).1, (-0.0_f64).to_bits());
+
+        let owned = owned - -0.0;
+        assert_eq!(owned.id, root);
+        assert_eq!(bits(&arena, root).1, 0.0_f64.to_bits());
+
+        let zeroed = x * -0.0;
+        assert_eq!(bits(&arena, zeroed.id), (Vec::new(), (zero * -0.0).to_bits()));
+        assert_eq!(bits(&arena, zeroed.id).1, (-0.0_f64).to_bits());
+
+        let leaf = x * nan;
+        assert_eq!(bits(&arena, leaf.id), (vec![(1.0 * nan).to_bits()], (zero * nan).to_bits()));
+
+        let owned = 2.0 * x + y;
+        assert!(owned.owned);
+
+        let scaled = owned * nan;
+        assert_eq!(
+            bits(&arena, scaled.id),
+            (vec![(2.0 * nan).to_bits(), (1.0 * nan).to_bits()], (zero * nan).to_bits())
+        );
+
+        let inverse = 1.0 / nan;
+        let quotient = x / nan;
+        assert_eq!(
+            bits(&arena, quotient.id),
+            (vec![(1.0 * inverse).to_bits()], (zero * inverse).to_bits())
+        );
+
+        let reference = (-2.0 * x) - Expr::constant(&arena, nan);
+        let leaf = (-2.0 * x) - nan;
+        assert_eq!(bits(&arena, leaf.id), bits(&arena, reference.id));
+
+        let reference = (2.0 * x + y) - Expr::constant(&arena, nan);
+        let owned = 2.0 * x + y;
+        assert!(owned.owned);
+
+        let root = owned.id;
+        let owned = owned - nan;
+        assert_eq!(owned.id, root);
+        assert_eq!(bits(&arena, root), bits(&arena, reference.id));
+
+        // A constant operand takes the same shortcut and folds to one constant.
+        for (value, scalar) in [(-0.0, 0.0), (-0.0, -0.0), (0.0, -0.0), (1.0, nan)] {
+            let nodes = arena.__node_count();
+            let sum = Expr::constant(&arena, value) + scalar;
+            let difference = Expr::constant(&arena, value) - scalar;
+            assert_eq!(arena.__node_count(), nodes + 4);
+
+            let sum_reference = Expr::constant(&arena, value) + Expr::constant(&arena, scalar);
+            let difference_reference =
+                Expr::constant(&arena, value) - Expr::constant(&arena, scalar);
+            assert_eq!(bits(&arena, sum.id), (Vec::new(), (value + scalar).to_bits()));
+            assert_eq!(bits(&arena, sum.id), bits(&arena, sum_reference.id));
+            assert_eq!(bits(&arena, difference.id), bits(&arena, difference_reference.id));
+        }
     }
 }

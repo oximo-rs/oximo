@@ -432,7 +432,7 @@ fn multiple_indices_share_one_accumulator_and_skip_empty_inner_domains() {
     let before = m.__sum_context().__node_count();
     let nested = sum!(m, unfused: 2.0 * x[j] for _i in 0..4, j in 0..3);
     let arena = m.arena();
-    assert_eq!(arena.len(), before + 29);
+    assert_eq!(arena.len(), before + 17);
     assert_eq!(
         arena.nodes()[before..].iter().filter(|node| matches!(node, ExprNode::Add(_))).count(),
         5
@@ -547,7 +547,7 @@ fn unfused_retains_product_nodes_and_nested_sum_grouping() {
     let weights = [1e16, 1.0, -1e16];
     let before = m.arena().len();
     let preserved = sum!(m, unfused: weights[i] * x for i in 0..3);
-    assert_eq!(m.arena().len(), before + 7);
+    assert_eq!(m.arena().len(), before + 4);
 
     let ordinary = oximo_core::sum::__sum_over(&(0..3_usize), |i| weights[i] * x);
     assert_eq!(value(&preserved, &[1.0]).to_bits(), value(&ordinary, &[1.0]).to_bits());
@@ -555,7 +555,7 @@ fn unfused_retains_product_nodes_and_nested_sum_grouping() {
 
     let before = m.arena().len();
     let nested = sum!(m, unfused: sum!(2.0 * x for _j in 0..3) for _i in 0..2);
-    assert_eq!(m.arena().len(), before + 15);
+    assert_eq!(m.arena().len(), before + 9);
     assert_eq!(value(&nested, &[1.0]), 12.0);
 
     let unanchored = sum!(unfused: 2 * x for _i in 0..2);
@@ -773,7 +773,7 @@ fn unfused_is_scoped_and_reaches_nested_domains() {
     objective!(m, Min, {
         let before = m.arena().len();
         let preserved = sum!(unfused: 2.0 * x for _j in 0..3);
-        assert_eq!(m.arena().len(), before + 7);
+        assert_eq!(m.arena().len(), before + 4);
         let before = m.arena().len();
         let fused = sum!(2.0 * x for _j in 0..3);
         assert_eq!(m.arena().len(), before + 1);
@@ -786,12 +786,12 @@ fn unfused_is_scoped_and_reaches_nested_domains() {
         assert_eq!(value(&inner, &[1.0]), 6.0);
         1
     });
-    assert_eq!(m.arena().len(), before + 9);
+    assert_eq!(m.arena().len(), before + 5);
     assert_eq!(value(&total, &[1.0]), 2.0);
 
     let before = m.__sum_context().__node_count();
     let nested = sum!(m, unfused: sum!(2.0 * x for _i in 0..2, _j in 0..2) for _k in 0..1);
-    assert_eq!(m.__sum_context().__node_count(), before + 11);
+    assert_eq!(m.__sum_context().__node_count(), before + 7);
     assert_eq!(value(&nested, &[1.0]), 8.0);
 }
 
