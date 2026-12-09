@@ -457,15 +457,7 @@ impl Problem {
 /// domains or a Clarabel setup failure, and [`SolverError::Nonlinear`] if an
 /// expression defeats extraction.
 pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, SolverError> {
-    crate::PROFILE.check_model(model).into_result()?;
-
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-    let problem = build_problem(model)?;
+    let problem = check_and_build(model)?;
     let settings = build_settings(opts);
     let mut solver = DefaultSolver::new(
         &problem.p_mat,
@@ -482,11 +474,53 @@ pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, Solv
     Ok(read_result(&solver, &problem.meta, model, elapsed))
 }
 
-/// Translate `model` into Clarabel's conic form without solving.
+/// Check `model` against the Clarabel profile, then translate it into
+/// Clarabel's conic form without solving.
 ///
 /// # Errors
 ///
-/// Returns [`SolverError::UnsupportedKind`] for anything but continuous
+/// Returns [`SolverError::IncompatibleModel`] when the compatibility check
+/// fails, the lowering-context error for a missing objective or unreformulated
+/// GDP, [`SolverError::UnsupportedSos`] or [`SolverError::UnsupportedIndicator`]
+/// for SOS or indicator constraints, [`SolverError::UnsupportedConstraint`] for
+/// PSD constraints without the `sdp` feature, and otherwise the translation
+/// errors of [`build_problem`].
+///
+/// # Panics
+///
+/// Panics if variable or constraint indices overflow `u32`.
+fn check_and_build(model: &Model) -> Result<Problem, SolverError> {
+    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
+        crate::PROFILE.check_model(model).into_result()?;
+    }
+
+    let prepared = LoweringContext::new(model)?;
+    crate::PROFILE.check_prepared(model, &prepared)?.into_result()?;
+
+    if model.has_active_sos_constraints() {
+        return Err(SolverError::UnsupportedSos);
+    }
+    if model.has_active_indicator_constraints() {
+        return Err(SolverError::UnsupportedIndicator);
+    }
+    if model.has_active_psd_constraints() && !cfg!(feature = "sdp") {
+        return Err(SolverError::UnsupportedConstraint(
+            "PSD (enable a clarabel-sdp BLAS provider feature)",
+        ));
+    }
+
+    build_problem_prepared_with(model, &prepared, None, false)
+}
+
+/// Translate `model` into Clarabel's conic form without solving or checking
+/// solver compatibility.
+///
+/// # Errors
+///
+/// Returns [`SolverError::UnsupportedSos`] or
+/// [`SolverError::UnsupportedIndicator`] for SOS or indicator constraints,
+/// [`SolverError::UnsupportedConstraint`] for PSD constraints without the `sdp`
+/// feature, [`SolverError::UnsupportedKind`] for anything but continuous
 /// LP/QP/SOCP/SDP, [`SolverError::Backend`] for a semicontinuous/semi-integer
 /// domain or an out-of-arena SOC member, and [`SolverError::Nonlinear`] if an
 /// expression defeats extraction.
@@ -494,6 +528,7 @@ pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, Solv
 /// # Panics
 ///
 /// Panics if variable or constraint indices overflow `u32`.
+#[cfg(any(test, feature = "benchmark-support"))]
 pub(crate) fn build_problem(model: &Model) -> Result<Problem, SolverError> {
     if model.has_active_sos_constraints() {
         return Err(SolverError::UnsupportedSos);
@@ -504,6 +539,7 @@ pub(crate) fn build_problem(model: &Model) -> Result<Problem, SolverError> {
     build_problem_with(model, None)
 }
 
+#[cfg(any(test, feature = "benchmark-support"))]
 fn build_problem_with(model: &Model, parallel: Option<bool>) -> Result<Problem, SolverError> {
     if model.has_active_psd_constraints() && !cfg!(feature = "sdp") {
         return Err(SolverError::UnsupportedConstraint(
