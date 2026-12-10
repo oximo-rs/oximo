@@ -292,8 +292,13 @@ fn deep_left_and_right_sums_store_linear_space_and_extract_in_order() {
             vars.iter().cloned().reduce(|a, b| a + b).unwrap()
         };
         let snapshot = arena.borrow();
-        let reused_nodes = 30;
-        assert_eq!(snapshot.len(), vars.len() * 2 - 1 - reused_nodes);
+        let expected_nodes = if right {
+            let reused_nodes = 30;
+            vars.len() * 2 - 1 - reused_nodes
+        } else {
+            vars.len() + 2
+        };
+        assert_eq!(snapshot.len(), expected_nodes);
         let stored: usize = (0..snapshot.len())
             .map(|i| match snapshot.get(oximo_expr::ExprId(u32::try_from(i).unwrap())) {
                 ExprNode::Linear { coeffs, .. } => coeffs.len(),

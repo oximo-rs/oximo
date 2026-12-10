@@ -316,18 +316,18 @@ pub enum ExprNode {
 }
 
 #[derive(Debug)]
-enum AffineOwnedIds {
+enum OwnedIds {
     Inline(SmallVec<[ExprId; 4]>),
     Hashed(FxHashSet<ExprId>),
 }
 
-impl Default for AffineOwnedIds {
+impl Default for OwnedIds {
     fn default() -> Self {
         Self::Inline(SmallVec::new())
     }
 }
 
-impl AffineOwnedIds {
+impl OwnedIds {
     fn contains(&self, id: ExprId) -> bool {
         match self {
             Self::Inline(ids) => ids.contains(&id),
@@ -398,7 +398,8 @@ impl AffineOwnedIds {
 
 #[derive(Debug, Default)]
 struct RootOwnership {
-    affine_owned: AffineOwnedIds,
+    affine_owned: OwnedIds,
+    sum_owned: OwnedIds,
     quadratic_pending: bool,
     oversized_affine: FxHashSet<ExprId>,
     #[cfg(test)]
@@ -409,10 +410,47 @@ struct RootOwnership {
 }
 
 const MAX_OVERSIZED_AFFINE_ROOTS: usize = 64;
+const MAX_OWNED_SUMS: usize = 64;
 
 impl RootOwnership {
     fn needs_child_sealing(&self) -> bool {
-        self.quadratic_pending || !self.affine_owned.is_empty()
+        self.quadratic_pending || !self.affine_owned.is_empty() || !self.sum_owned.is_empty()
+    }
+
+    /// Give up unique ownership of `node`, which another node or handle now references.
+    fn release(&mut self, id: ExprId, node: &ExprNode) {
+        match node {
+            ExprNode::Linear { .. } => {
+                self.affine_owned.remove(id);
+            }
+            ExprNode::Add(_) => {
+                self.sum_owned.remove(id);
+            }
+            ExprNode::Quadratic(_) => self.seal(id),
+            _ => {}
+        }
+    }
+
+    /// Create a fresh oversized sum root.
+    /// Dropped sums remain listed until the next snapshot, so all listed
+    /// sums are released past the cap, as in `mark_oversized_affine`.
+    fn own_sum(&mut self, id: ExprId) {
+        if self.sum_owned.len() == MAX_OWNED_SUMS {
+            self.sum_owned.clear();
+        }
+
+        self.sum_owned.insert(id);
+    }
+
+    /// Check whether `term` can be added to `sum`.
+    /// If so, release `term` after the sum takes ownership of it.
+    fn claim_append(&mut self, sum: ExprId, term: ExprId, term_node: &ExprNode) -> bool {
+        if sum == term || !self.sum_owned.contains(sum) {
+            return false;
+        }
+
+        self.release(term, term_node);
+        true
     }
 
     fn seal(&mut self, id: ExprId) {
@@ -458,6 +496,7 @@ impl RootOwnership {
 
     fn seal_all(&mut self, prefix: usize) {
         self.affine_owned.clear();
+        self.sum_owned.clear();
         self.quadratic_pending = false;
         self.oversized_affine.clear();
         self.prefix = prefix;
@@ -603,7 +642,7 @@ impl ExprArena {
     /// A raw [`Self::push`] publishes each quadratic root immediately, while a
     /// raw linear root is simply left untracked and therefore not reusable.
     /// Internal builder paths may retain ownership of fresh quadratic roots via
-    /// [`ArenaAccess::push`] and affine roots via `push_owned_linear`.
+    /// [`ArenaAccess::push`] and affine roots via `push_owned`.
     pub fn seal_all(&self) {
         if let Some(ownership) = self.ownership.get() {
             ownership.lock().seal_all(self.len());
@@ -712,7 +751,7 @@ impl ExprArena {
     /// Append a raw node. A raw quadratic root is immediately published and
     /// cannot be reused. Internal arithmetic uses `ArenaAccess::push` for fresh
     /// quadratic roots whose builders retain ownership, and
-    /// `ArenaAccess::push_owned_linear` for fresh affine roots.
+    /// `ArenaAccess::push_owned` for fresh affine roots.
     ///
     /// # Panics
     ///
@@ -727,10 +766,10 @@ impl ExprArena {
         id
     }
 
-    fn push_internal(&mut self, node: ExprNode, owned_linear: bool) -> ExprId {
-        if self.ownership.get_mut().is_none()
-            && !owned_linear
-            && !matches!(node, ExprNode::Quadratic(_))
+    fn push_internal(&mut self, node: ExprNode, owned: bool) -> ExprId {
+        if !owned
+            && (unowned_leaf(&node)
+                || (self.ownership.get_mut().is_none() && !matches!(node, ExprNode::Quadratic(_))))
         {
             let id = ExprId(u32::try_from(self.nodes.len()).expect("expression arena overflow"));
             Arc::make_mut(&mut self.nodes).push(node);
@@ -741,34 +780,19 @@ impl ExprArena {
             .get_mut()
             .is_some_and(|ownership| ownership.get_mut().needs_child_sealing());
         if needs_child_sealing {
+            let ownership = self.ownership.get_mut().expect("root ownership").get_mut();
             seal_children(&node, |id| {
                 #[cfg(test)]
                 {
-                    self.ownership
-                        .get_mut()
-                        .expect("root ownership")
-                        .get_mut()
-                        .child_inspections += 1;
+                    ownership.child_inspections += 1;
                 }
-                match self.nodes[id.index()] {
-                    ExprNode::Linear { .. } => {
-                        self.ownership
-                            .get_mut()
-                            .expect("root ownership")
-                            .get_mut()
-                            .affine_owned
-                            .remove(id);
-                    }
-                    ExprNode::Quadratic(_) => {
-                        self.ownership.get_mut().expect("root ownership").get_mut().seal(id);
-                    }
-                    _ => {}
-                }
+                ownership.release(id, &self.nodes[id.index()]);
             });
         }
-        let owned_linear = owned_linear && matches!(node, ExprNode::Linear { .. });
+        let owned_linear = owned && matches!(node, ExprNode::Linear { .. });
+        let owned_sum = owned && matches!(node, ExprNode::Add(_));
         let id = ExprId(u32::try_from(self.nodes.len()).expect("expression arena overflow"));
-        if matches!(node, ExprNode::Quadratic(_)) || owned_linear {
+        if matches!(node, ExprNode::Quadratic(_)) || owned_linear || owned_sum {
             let prefix = ArenaAccess::len(self);
             self.ownership.get_or_init(|| {
                 Box::new(Mutex::new(RootOwnership { prefix, ..RootOwnership::default() }))
@@ -776,6 +800,9 @@ impl ExprArena {
             let ownership = self.ownership.get_mut().expect("root ownership").get_mut();
             if owned_linear {
                 ownership.affine_owned.insert(id);
+            }
+            if owned_sum {
+                ownership.own_sum(id);
             }
             if matches!(node, ExprNode::Quadratic(_)) {
                 ownership.quadratic_pending = true;
@@ -1067,18 +1094,23 @@ pub(crate) trait ArenaAccess {
     }
     /// Add `value` to an owned affine root without creating a constant node.
     fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId>;
-    /// Opt a normalized, small numeric Linear node into consuming addition reuse.
-    fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
-        self.push(node)
-    }
+    /// Push a root owned by its result handle:
+    /// - a small normalized `Linear` node,
+    /// - an oversized `Add` node for consuming `+` and `-` to extend via [`Self::append_sum`].
+    fn push_owned(&mut self, node: ExprNode) -> ExprId;
+    /// Append `term` to the owned sum `sum`, or return `None` if `sum` is not
+    /// an owned sum.
+    ///
+    /// Rejects `sum == term` to prevent cycles.
+    fn append_sum(&mut self, sum: ExprId, term: ExprId) -> Option<ExprId>;
     /// Whether this Add root already failed the bounded affine probe.
     fn oversized_affine(&self, _id: ExprId) -> bool {
         false
     }
     /// Record an immutable Add root that can never become a small affine root.
     fn mark_oversized_affine(&mut self, _id: ExprId) {}
-    /// Retire a consumed affine root copied into a fresh result.
-    fn retire_affine_root(&mut self, _id: ExprId) {}
+    /// Retire a consumed owned root copied into a fresh result.
+    fn retire_owned_root(&mut self, _id: ExprId) {}
     fn seal(&self, id: ExprId);
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId>;
     fn scale_quadratic(&mut self, id: ExprId, scale: f64) -> Option<ExprId>;
@@ -1132,6 +1164,7 @@ impl ArenaAccess for ExprArena {
         let ownership = ownership.get_mut();
         match self.nodes[id.index()] {
             ExprNode::Linear { .. } => ownership.affine_owned.contains(id),
+            ExprNode::Add(_) => ownership.sum_owned.contains(id),
             ExprNode::Quadratic(_) => !ownership.contains(id),
             _ => false,
         }
@@ -1169,8 +1202,22 @@ impl ArenaAccess for ExprArena {
         })
     }
 
-    fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
+    fn push_owned(&mut self, node: ExprNode) -> ExprId {
         self.push_internal(node, true)
+    }
+
+    fn append_sum(&mut self, sum: ExprId, term: ExprId) -> Option<ExprId> {
+        let ownership = self.ownership.get_mut()?.get_mut();
+        let nodes = Arc::get_mut(&mut self.nodes)?;
+        if !ownership.claim_append(sum, term, &nodes[term.index()]) {
+            return None;
+        }
+        let ExprNode::Add(children) = &mut nodes[sum.index()] else { return None };
+        children.push(term);
+        *self.classifications.get_mut() = None;
+        self.analysis.take();
+
+        Some(sum)
     }
 
     fn oversized_affine(&self, id: ExprId) -> bool {
@@ -1187,9 +1234,11 @@ impl ArenaAccess for ExprArena {
         self.ownership.get_mut().expect("root ownership").get_mut().mark_oversized_affine(id);
     }
 
-    fn retire_affine_root(&mut self, id: ExprId) {
+    fn retire_owned_root(&mut self, id: ExprId) {
         if let Some(ownership) = self.ownership.get_mut() {
-            ownership.get_mut().affine_owned.remove(id);
+            let ownership = ownership.get_mut();
+            ownership.affine_owned.remove(id);
+            ownership.sum_owned.remove(id);
         }
     }
 
@@ -1236,13 +1285,7 @@ impl ArenaAccess for ExprArena {
 
     fn seal(&self, id: ExprId) {
         if let Some(ownership) = self.ownership.get() {
-            match self.nodes[id.index()] {
-                ExprNode::Linear { .. } => {
-                    ownership.lock().affine_owned.remove(id);
-                }
-                ExprNode::Quadratic(_) => ownership.lock().seal(id),
-                _ => {}
-            }
+            ownership.lock().release(id, &self.nodes[id.index()]);
         }
     }
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId> {
@@ -1364,43 +1407,36 @@ impl ForkedExprArena {
         Self { ownership: OnceLock::new(), base, nodes: Vec::new(), classifications }
     }
 
-    fn push_internal(&mut self, node: ExprNode, owned_linear: bool) -> ExprId {
+    fn push_internal(&mut self, node: ExprNode, owned: bool) -> ExprId {
+        if !owned && unowned_leaf(&node) {
+            let index =
+                self.base.len().checked_add(self.nodes.len()).expect("expression arena overflow");
+            let id = ExprId(u32::try_from(index).expect("expression arena overflow"));
+            self.nodes.push(node);
+            return id;
+        }
         let needs_child_sealing = self
             .ownership
             .get_mut()
             .is_some_and(|ownership| ownership.get_mut().needs_child_sealing());
         if needs_child_sealing {
+            let (base, nodes) = (&self.base, &self.nodes);
+            let ownership = self.ownership.get_mut().expect("root ownership").get_mut();
             seal_children(&node, |id| {
                 #[cfg(test)]
                 {
-                    self.ownership
-                        .get_mut()
-                        .expect("root ownership")
-                        .get_mut()
-                        .child_inspections += 1;
+                    ownership.child_inspections += 1;
                 }
-                match self.get(id) {
-                    ExprNode::Linear { .. } => {
-                        self.ownership
-                            .get_mut()
-                            .expect("root ownership")
-                            .get_mut()
-                            .affine_owned
-                            .remove(id);
-                    }
-                    ExprNode::Quadratic(_) => {
-                        self.ownership.get_mut().expect("root ownership").get_mut().seal(id);
-                    }
-                    _ => {}
-                }
+                ownership.release(id, fork_node(base, nodes, id));
             });
         }
 
-        let owned_linear = owned_linear && matches!(node, ExprNode::Linear { .. });
+        let owned_linear = owned && matches!(node, ExprNode::Linear { .. });
+        let owned_sum = owned && matches!(node, ExprNode::Add(_));
         let index =
             self.base.len().checked_add(self.nodes.len()).expect("expression arena overflow");
         let id = ExprId(u32::try_from(index).expect("expression arena overflow"));
-        if matches!(node, ExprNode::Quadratic(_)) || owned_linear {
+        if matches!(node, ExprNode::Quadratic(_)) || owned_linear || owned_sum {
             let prefix = ArenaAccess::len(self);
             self.ownership.get_or_init(|| {
                 Box::new(Mutex::new(RootOwnership { prefix, ..RootOwnership::default() }))
@@ -1408,6 +1444,9 @@ impl ForkedExprArena {
             let ownership = self.ownership.get_mut().expect("root ownership").get_mut();
             if owned_linear {
                 ownership.affine_owned.insert(id);
+            }
+            if owned_sum {
+                ownership.own_sum(id);
             }
             if matches!(node, ExprNode::Quadratic(_)) {
                 ownership.quadratic_pending = true;
@@ -1430,6 +1469,7 @@ impl ArenaAccess for ForkedExprArena {
         let ownership = ownership.get_mut();
         match self.nodes[index] {
             ExprNode::Linear { .. } => ownership.affine_owned.contains(id),
+            ExprNode::Add(_) => ownership.sum_owned.contains(id),
             ExprNode::Quadratic(_) => !ownership.contains(id),
             _ => false,
         }
@@ -1473,8 +1513,21 @@ impl ArenaAccess for ForkedExprArena {
         })
     }
 
-    fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
+    fn push_owned(&mut self, node: ExprNode) -> ExprId {
         self.push_internal(node, true)
+    }
+
+    fn append_sum(&mut self, sum: ExprId, term: ExprId) -> Option<ExprId> {
+        let index = sum.index().checked_sub(self.base.len())?;
+        let ownership = self.ownership.get_mut()?.get_mut();
+        if !ownership.claim_append(sum, term, fork_node(&self.base, &self.nodes, term)) {
+            return None;
+        }
+        let ExprNode::Add(children) = &mut self.nodes[index] else { return None };
+        children.push(term);
+        *self.classifications.get_mut() = ExprClassCache::default();
+
+        Some(sum)
     }
 
     fn oversized_affine(&self, id: ExprId) -> bool {
@@ -1492,9 +1545,11 @@ impl ArenaAccess for ForkedExprArena {
         self.ownership.get_mut().expect("root ownership").get_mut().mark_oversized_affine(id);
     }
 
-    fn retire_affine_root(&mut self, id: ExprId) {
+    fn retire_owned_root(&mut self, id: ExprId) {
         if let Some(ownership) = self.ownership.get_mut() {
-            ownership.get_mut().affine_owned.remove(id);
+            let ownership = ownership.get_mut();
+            ownership.affine_owned.remove(id);
+            ownership.sum_owned.remove(id);
         }
     }
 
@@ -1520,13 +1575,7 @@ impl ArenaAccess for ForkedExprArena {
     }
     fn seal(&self, id: ExprId) {
         if let Some(ownership) = self.ownership.get() {
-            match self.get(id) {
-                ExprNode::Linear { .. } => {
-                    ownership.lock().affine_owned.remove(id);
-                }
-                ExprNode::Quadratic(_) => ownership.lock().seal(id),
-                _ => {}
-            }
+            ownership.lock().release(id, self.get(id));
         }
     }
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId> {
@@ -1589,12 +1638,7 @@ impl ArenaAccess for ForkedExprArena {
     }
 
     fn get(&self, id: ExprId) -> &ExprNode {
-        let index = id.index();
-        if index < self.base.nodes.len() {
-            &self.base.nodes[index]
-        } else {
-            &self.nodes[index - self.base.nodes.len()]
-        }
+        fork_node(&self.base, &self.nodes, id)
     }
 
     fn param_value(&self, id: ParamId) -> f64 {
@@ -2194,6 +2238,22 @@ impl ExprArenaBatchGuard<'_> {
     }
 }
 
+/// Read a node of a fork, from its frozen base or its local nodes.
+fn fork_node<'n>(base: &'n FrozenExprArena, nodes: &'n [ExprNode], id: ExprId) -> &'n ExprNode {
+    match id.index().checked_sub(base.len()) {
+        Some(index) => &nodes[index],
+        None => &base.nodes[id.index()],
+    }
+}
+
+/// A node that requires no ownership bookkeeping when pushed.
+fn unowned_leaf(node: &ExprNode) -> bool {
+    matches!(
+        node,
+        ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Param(_) | ExprNode::Linear { .. }
+    )
+}
+
 fn seal_children(node: &ExprNode, mut seal: impl FnMut(ExprId)) {
     match node {
         ExprNode::Add(c) | ExprNode::Mul(c) | ExprNode::Min(c) | ExprNode::Max(c) => {
@@ -2276,7 +2336,7 @@ mod tests {
 
     #[test]
     fn affine_owned_ids_inline_capacity_dedup_remove_and_clear() {
-        let mut ids = AffineOwnedIds::default();
+        let mut ids = OwnedIds::default();
         assert!(ids.is_empty());
         assert!(!ids.spilled());
         assert!(!ids.contains(ExprId(0)));
@@ -2344,7 +2404,7 @@ mod tests {
 
     #[test]
     fn affine_owned_ids_spill_preserves_set_semantics_and_clear_resets_inline() {
-        let mut ids = AffineOwnedIds::default();
+        let mut ids = OwnedIds::default();
         for i in 0..256 {
             assert!(ids.insert(ExprId(i)));
             assert_eq!(ids.len(), i as usize + 1);
@@ -2393,7 +2453,7 @@ mod tests {
 
     fn check_linear_ownership(arena: &mut dyn ArenaAccess) {
         let before = arena.push(linear_node(1.0, 0.0));
-        let owned = arena.push_owned_linear(linear_node(2.0, 1.0));
+        let owned = arena.push_owned(linear_node(2.0, 1.0));
         let raw = arena.push(linear_node(3.0, 0.0));
         let immutable = arena.push_immutable(linear_node(4.0, 0.0));
         for sealed in [before, raw, immutable] {
@@ -2410,7 +2470,7 @@ mod tests {
         assert_eq!(*constant, 1.0);
 
         for immutable_parent in [false, true] {
-            let child = arena.push_owned_linear(linear_node(1.0, 0.0));
+            let child = arena.push_owned(linear_node(1.0, 0.0));
             let parent = ExprNode::Unary(UnaryOp::Sin, child);
             if immutable_parent {
                 arena.push_immutable(parent);
@@ -2431,7 +2491,7 @@ mod tests {
         check_linear_ownership(&mut ForkedExprArena::new(FrozenExprArena::default()));
 
         let mut arena = ExprArena::new();
-        let owned = ArenaAccess::push_owned_linear(&mut arena, linear_node(1.0, 0.0));
+        let owned = ArenaAccess::push_owned(&mut arena, linear_node(1.0, 0.0));
         let raw = arena.push(linear_node(2.0, 0.0));
         let builder = arena.linear(vec![(VarId(0), 3.0)], 0.0);
         for sealed in [raw, builder] {
@@ -2450,7 +2510,7 @@ mod tests {
         ArenaAccess::push_immutable(&mut arena, linear_node(1.0, 0.0));
         assert!(arena.ownership.get().is_none());
 
-        let owned = ArenaAccess::push_owned_linear(&mut arena, linear_node(1.0, 0.0));
+        let owned = ArenaAccess::push_owned(&mut arena, linear_node(1.0, 0.0));
         for _ in 0..64 {
             arena.push(linear_node(2.0, 0.0));
             ArenaAccess::push(&mut arena, linear_node(3.0, 0.0));
@@ -2474,7 +2534,7 @@ mod tests {
         fork.push_immutable(linear_node(1.0, 0.0));
         assert!(fork.ownership.get().is_none());
 
-        let owned = fork.push_owned_linear(linear_node(1.0, 0.0));
+        let owned = fork.push_owned(linear_node(1.0, 0.0));
         for _ in 0..64 {
             fork.push(linear_node(2.0, 0.0));
             fork.push_immutable(linear_node(3.0, 0.0));
@@ -2505,8 +2565,7 @@ mod tests {
         arena: &mut A,
         ownership: fn(&mut A) -> &mut RootOwnership,
     ) {
-        let roots: Vec<_> =
-            (0..256).map(|_| arena.push_owned_linear(linear_node(1.0, 0.0))).collect();
+        let roots: Vec<_> = (0..256).map(|_| arena.push_owned(linear_node(1.0, 0.0))).collect();
         assert_eq!(ownership(arena).affine_owned.len(), roots.len());
         assert!(ownership(arena).affine_owned.spilled());
 
@@ -2526,7 +2585,7 @@ mod tests {
         assert!(ownership(arena).affine_owned.is_empty());
         assert!(!ownership(arena).needs_child_sealing());
 
-        let fresh = arena.push_owned_linear(linear_node(3.0, 0.0));
+        let fresh = arena.push_owned(linear_node(3.0, 0.0));
         assert!(arena.linear_root(fresh));
 
         let prefix = arena.len();
@@ -2534,7 +2593,7 @@ mod tests {
         assert!(!arena.linear_root(fresh));
         assert!(!ownership(arena).affine_owned.spilled());
 
-        let fresh = arena.push_owned_linear(linear_node(4.0, 0.0));
+        let fresh = arena.push_owned(linear_node(4.0, 0.0));
         assert!(arena.linear_root(fresh));
         assert_eq!(ownership(arena).affine_owned.len(), 1);
         assert!(!ownership(arena).affine_owned.spilled());
@@ -2557,9 +2616,8 @@ mod tests {
     #[test]
     fn snapshot_resets_spilled_affine_ownership_and_forks_track_ids_independently() {
         let mut arena = ExprArena::new();
-        let roots: Vec<_> = (0..16)
-            .map(|_| ArenaAccess::push_owned_linear(&mut arena, linear_node(1.0, 0.0)))
-            .collect();
+        let roots: Vec<_> =
+            (0..16).map(|_| ArenaAccess::push_owned(&mut arena, linear_node(1.0, 0.0))).collect();
         assert!(canonical_ownership(&mut arena).affine_owned.spilled());
 
         let cell = ExprArenaCell::new(arena);
@@ -2576,8 +2634,8 @@ mod tests {
         let mut second = ForkedExprArena::new(snapshot);
         let mut first_roots = Vec::new();
         for i in 0..16 {
-            let left = first.push_owned_linear(linear_node(2.0, 0.0));
-            let right = second.push_owned_linear(linear_node(3.0, 0.0));
+            let left = first.push_owned(linear_node(2.0, 0.0));
+            let right = second.push_owned(linear_node(3.0, 0.0));
             assert_eq!(left, right);
             assert_eq!(fork_ownership(&mut first).affine_owned.spilled(), i >= 4);
             assert_eq!(fork_ownership(&mut second).affine_owned.spilled(), i >= 4);
@@ -2600,7 +2658,7 @@ mod tests {
 
         drop(first);
         drop(second);
-        let fresh = ArenaAccess::push_owned_linear(&mut *batch.arena, linear_node(4.0, 0.0));
+        let fresh = ArenaAccess::push_owned(&mut *batch.arena, linear_node(4.0, 0.0));
         assert!(ArenaAccess::linear_root(&mut *batch.arena, fresh));
         assert!(!canonical_ownership(&mut batch.arena).affine_owned.spilled());
     }
@@ -2609,30 +2667,42 @@ mod tests {
         arena: &mut A,
         ownership: fn(&mut A) -> &mut RootOwnership,
     ) {
-        let prefix = arena.push_owned_linear(ExprNode::Linear {
+        let prefix = arena.push_owned(ExprNode::Linear {
             coeffs: (0..32).map(|i| (VarId(i), 1.0)).collect(),
             constant: 0.0,
         });
         let extra = arena.var(VarId(32));
         assert_eq!(arena.accumulate_linear(prefix, extra, prefix), None);
 
-        let mut result = crate::linear::add_with_ownership(arena, prefix, extra, false);
-        assert!(!result.reusable);
+        // The oversized sum is an owned root that later terms extend in place.
+        let result = crate::linear::add_with_ownership(arena, prefix, extra, false);
+        assert!(result.reusable);
         let mut sum = result.id;
         assert!(!arena.linear_root(prefix));
         assert!(ownership(arena).affine_owned.is_empty());
-        assert!(!ownership(arena).needs_child_sealing());
+        assert!(ownership(arena).sum_owned.contains(sum));
         assert_eq!(ownership(arena).child_inspections, 2);
 
+        // Consuming additions append without pushing a parent, so nothing is scanned.
         for i in 33..4096 {
             let term = arena.var(VarId(i));
-            result = crate::linear::add_with_ownership(arena, sum, term, i % 2 == 0);
-            sum = result.id;
+            assert_eq!(arena.append_sum(sum, term), Some(sum));
         }
         assert_eq!(ownership(arena).child_inspections, 2);
+        arena.seal(sum);
+        assert!(!ownership(arena).needs_child_sealing());
 
-        let first = arena.push_owned_linear(linear_node(1.0, 0.0));
-        let second = arena.push_owned_linear(linear_node(2.0, 0.0));
+        for i in 4096..4200 {
+            let term = arena.var(VarId(i));
+            assert_eq!(arena.append_sum(sum, term), None);
+            sum = crate::linear::add_with_ownership(arena, sum, term, true).id;
+            arena.seal(sum);
+        }
+        assert_eq!(ownership(arena).child_inspections, 2);
+        assert!(!ownership(arena).needs_child_sealing());
+
+        let first = arena.push_owned(linear_node(1.0, 0.0));
+        let second = arena.push_owned(linear_node(2.0, 0.0));
         assert!(ownership(arena).needs_child_sealing());
 
         arena.push_immutable(ExprNode::Unary(UnaryOp::Sin, first));
@@ -2665,6 +2735,45 @@ mod tests {
         );
     }
 
+    fn check_owned_sum_append_guards<A: ArenaAccess>(
+        arena: &mut A,
+        ownership: fn(&mut A) -> &mut RootOwnership,
+    ) {
+        let (x, y, z) = (arena.var(VarId(0)), arena.var(VarId(1)), arena.var(VarId(2)));
+        let sum = arena.push_owned(ExprNode::Add(smallvec::smallvec![x, y]));
+        assert!(arena.reusable_root(sum));
+        assert_eq!(arena.append_sum(sum, sum), None);
+        assert!(arena.reusable_root(sum));
+        assert_eq!(arena.append_sum(sum, z), Some(sum));
+        assert!(matches!(arena.get(sum), ExprNode::Add(children) if children.len() == 3));
+
+        let plain = arena.push(ExprNode::Add(smallvec::smallvec![x, z]));
+        assert_eq!(arena.append_sum(plain, y), None);
+
+        let sums: Vec<_> = (0..=MAX_OWNED_SUMS)
+            .map(|_| arena.push_owned(ExprNode::Add(smallvec::smallvec![x, y])))
+            .collect();
+        assert!(ownership(arena).sum_owned.len() <= MAX_OWNED_SUMS);
+        assert!(!arena.reusable_root(sums[0]));
+        assert_eq!(arena.append_sum(sums[0], z), None);
+
+        let last = *sums.last().unwrap();
+        assert_eq!(arena.append_sum(last, z), Some(last));
+    }
+
+    #[test]
+    fn canonical_owned_sums_reject_self_append_and_stay_bounded() {
+        check_owned_sum_append_guards(&mut ExprArena::new(), canonical_ownership);
+    }
+
+    #[test]
+    fn fork_owned_sums_reject_self_append_and_stay_bounded() {
+        check_owned_sum_append_guards(
+            &mut ForkedExprArena::new(FrozenExprArena::default()),
+            fork_ownership,
+        );
+    }
+
     fn quadratic_node() -> ExprNode {
         ExprNode::Quadratic(Arc::new(
             crate::QuadraticTerms::from_coefficients(
@@ -2682,7 +2791,7 @@ mod tests {
         quadratic_first: bool,
     ) {
         let first = if quadratic_first { Some(arena.push(quadratic_node())) } else { None };
-        let affine = arena.push_owned_linear(linear_node(1.0, 0.0));
+        let affine = arena.push_owned(linear_node(1.0, 0.0));
         arena.seal(affine);
         assert_eq!(ownership(arena).quadratic_pending, quadratic_first);
 
@@ -2756,7 +2865,7 @@ mod tests {
         fork.push_immutable(ExprNode::Add(smallvec::smallvec![affine, quadratic]));
         assert!(fork.ownership.get().is_none());
 
-        let local = fork.push_owned_linear(linear_node(3.0, 2.0));
+        let local = fork.push_owned(linear_node(3.0, 2.0));
         assert!(!fork.linear_root(affine));
         assert!(!fork.quadratic_root(quadratic));
         assert_eq!(fork.accumulate_linear(affine, local, affine), None);
@@ -2796,7 +2905,7 @@ mod tests {
     #[test]
     fn reusable_roots_keep_affine_and_quadratic_ownership_separate() {
         fn check(arena: &mut dyn ArenaAccess) {
-            let affine = arena.push_owned_linear(linear_node(1.0, 0.0));
+            let affine = arena.push_owned(linear_node(1.0, 0.0));
             let quadratic = arena.push(ExprNode::Quadratic(Arc::new(
                 crate::QuadraticTerms::from_coefficients(
                     vec![(VarId(0), VarId(0), 1.0)],
@@ -2825,7 +2934,7 @@ mod tests {
     fn linear_publication_and_snapshots_permanently_seal_roots() {
         for publication in 0..5 {
             let mut arena = ExprArena::new();
-            let root = ArenaAccess::push_owned_linear(&mut arena, linear_node(1.0, 0.0));
+            let root = ArenaAccess::push_owned(&mut arena, linear_node(1.0, 0.0));
             match publication {
                 0 => arena.seal(root),
                 1 => arena.seal_all(),
@@ -2836,16 +2945,16 @@ mod tests {
             assert!(!ArenaAccess::linear_root(&mut arena, root));
             assert_eq!(ArenaAccess::accumulate_linear(&mut arena, root, root, root), None);
 
-            let fresh = ArenaAccess::push_owned_linear(&mut arena, linear_node(2.0, 0.0));
+            let fresh = ArenaAccess::push_owned(&mut arena, linear_node(2.0, 0.0));
             assert!(ArenaAccess::linear_root(&mut arena, fresh));
             assert!(!ArenaAccess::linear_root(&mut arena, root));
         }
     }
 
     fn check_linear_accumulation(arena: &mut dyn ArenaAccess) {
-        let left = arena.push_owned_linear(linear_node(1.0, 2.0));
-        let right = arena.push_owned_linear(linear_node(-1.0, 3.0));
-        let unrelated = arena.push_owned_linear(linear_node(9.0, 8.0));
+        let left = arena.push_owned(linear_node(1.0, 2.0));
+        let right = arena.push_owned(linear_node(-1.0, 3.0));
+        let unrelated = arena.push_owned(linear_node(9.0, 8.0));
         assert_eq!(arena.accumulate_linear(left, right, unrelated), None);
         assert!(arena.linear_root(unrelated));
 
@@ -2857,7 +2966,7 @@ mod tests {
         assert_eq!(arena.accumulate_linear(left, left, right), None);
         assert!(!arena.linear_root(left), "the consumed source must lose its ownership record");
 
-        let left = arena.push_owned_linear(linear_node(1.0, 2.0));
+        let left = arena.push_owned(linear_node(1.0, 2.0));
         assert_eq!(arena.accumulate_linear(left, left, left), Some(left));
 
         let ExprNode::Linear { coeffs, constant } = arena.get(left) else {
@@ -2866,7 +2975,7 @@ mod tests {
         assert_eq!(coeffs, &[(VarId(0), 2.0)]);
         assert_eq!(*constant, 4.0);
 
-        let full = arena.push_owned_linear(ExprNode::Linear {
+        let full = arena.push_owned(ExprNode::Linear {
             coeffs: (0..32).map(|i| (VarId(i), 1.0)).collect(),
             constant: 7.0,
         });
@@ -2896,7 +3005,7 @@ mod tests {
     #[test]
     fn linear_accumulation_requires_unique_storage_and_invalidates_analysis() {
         let mut arena = ExprArena::new();
-        let root = ArenaAccess::push_owned_linear(&mut arena, linear_node(1.0, 2.0));
+        let root = ArenaAccess::push_owned(&mut arena, linear_node(1.0, 2.0));
         let shared = Arc::clone(&arena.nodes);
         assert_eq!(ArenaAccess::accumulate_linear(&mut arena, root, root, root), None);
         assert!(matches!(&shared[root.index()], ExprNode::Linear { constant: 2.0, .. }));
@@ -2924,10 +3033,10 @@ mod tests {
                 };
 
                 let (destination, source) = if source_first {
-                    let source = arena.push_owned_linear(source);
-                    (arena.push_owned_linear(destination), source)
+                    let source = arena.push_owned(source);
+                    (arena.push_owned(destination), source)
                 } else {
-                    (arena.push_owned_linear(destination), arena.push_owned_linear(source))
+                    (arena.push_owned(destination), arena.push_owned(source))
                 };
 
                 let nodes = arena.len();
@@ -2972,14 +3081,14 @@ mod tests {
     #[test]
     fn fork_linear_accumulation_reads_base_but_only_mutates_local_destinations() {
         let mut canonical = ExprArena::new();
-        let base_root = ArenaAccess::push_owned_linear(&mut canonical, linear_node(2.0, 1.0));
+        let base_root = ArenaAccess::push_owned(&mut canonical, linear_node(2.0, 1.0));
         let cell = ExprArenaCell::new(canonical);
         let mut batch = cell.__begin_batch();
         let snapshot = batch.snapshot();
         assert!(!ArenaAccess::linear_root(&mut *batch.arena, base_root));
 
         let mut fork = ForkedExprArena::new(snapshot);
-        let local = fork.push_owned_linear(linear_node(3.0, 2.0));
+        let local = fork.push_owned(linear_node(3.0, 2.0));
         assert!(!fork.linear_root(base_root));
         assert_eq!(fork.accumulate_linear(local, base_root, base_root), None);
         assert_eq!(fork.accumulate_linear(base_root, local, local), Some(local));
@@ -3345,6 +3454,25 @@ mod tests {
         assert!(matches!(terms.coeffs, std::borrow::Cow::Borrowed(_)));
         assert_eq!(terms.coeffs.as_ref(), &[(VarId(0), 3.0)]);
         assert!((terms.constant - 2.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn stored_long_sums_release_root_ownership() {
+        let cell = ExprArenaCell::new(ExprArena::new());
+        let vars: Vec<_> = (0..64).map(|i| Expr::from_var(&cell, VarId(i))).collect();
+        for _ in 0..100 {
+            let mut sum = 1.0 * vars[0];
+            for (j, &var) in vars.iter().enumerate().skip(1) {
+                sum = sum + f64::from(u32::try_from(j).unwrap()) * var;
+            }
+            let _ = sum.into_id();
+        }
+
+        let arena = cell.inner.lock();
+        let ownership = arena.ownership.get().unwrap().lock();
+        assert!(ownership.sum_owned.is_empty());
+        assert!(ownership.affine_owned.is_empty());
+        assert!(!ownership.needs_child_sealing());
     }
 
     #[test]
