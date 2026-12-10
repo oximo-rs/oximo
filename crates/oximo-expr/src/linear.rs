@@ -596,11 +596,14 @@ fn nested_flat_linear<'a, A: ArenaAccess + ?Sized>(
         return None;
     }
 
-    // Size for the direct nested sums too.
-    let capacity = children.iter().fold(children.len(), |n, &id| match arena.get(id) {
-        ExprNode::Add(inner) => n + inner.len(),
-        _ => n,
-    });
+    // Size for the direct nested sums too. The hint is capped at the arena size.
+    let capacity = children
+        .iter()
+        .fold(children.len(), |n, &id| match arena.get(id) {
+            ExprNode::Add(inner) => n.saturating_add(inner.len()),
+            _ => n,
+        })
+        .min(arena.len());
     let mut acc = CoeffAccum::with_capacity(capacity);
     let mut constant = 0.0;
 
@@ -1899,6 +1902,11 @@ mod tests {
             let folded = folded_linear(arena, root, true).map(|t| terms_bits(&t));
             assert_eq!(as_linear(arena, root, true).map(|t| terms_bits(&t)), folded);
         };
+
+        let x = arena.var(VarId(0));
+        let wide = sum_of(&mut arena, vec![x; 100_000]);
+        let root = sum_of(&mut arena, vec![wide; 100_000]);
+        check(&arena, root);
 
         let shared = mixed_children(&mut arena, 0, 80);
         let shared = sum_of(&mut arena, shared);
