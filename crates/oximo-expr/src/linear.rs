@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::arena::{
@@ -92,7 +92,7 @@ impl SmallLinear {
             let id = arena.constant(self.constant);
             return ConstructionResult::from_arena(arena, id);
         }
-        let id = arena.push_owned_linear(ExprNode::Linear { coeffs, constant: self.constant });
+        let id = arena.push_owned(ExprNode::Linear { coeffs, constant: self.constant });
         ConstructionResult::from_arena(arena, id)
     }
 
@@ -411,6 +411,12 @@ impl CoeffAccum {
         }
     }
 
+    /// Make room for `n` more distinct variables.
+    pub(crate) fn reserve(&mut self, n: usize) {
+        self.coeffs.reserve(n);
+        self.slot.reserve(n);
+    }
+
     pub(crate) fn extend_from_slice(&mut self, terms: &[(VarId, f64)]) {
         for &(v, c) in terms {
             self.add(v, c);
@@ -563,6 +569,114 @@ fn flat_linear<'a, A: ArenaAccess + ?Sized>(
         }
     }
     Some(LinearTerms::owned(acc.into_coeffs(), constant))
+}
+
+/// Fast path for [`flat_linear`] on large sums containing unshared nested
+/// sums. Inlines them using the same accumulation order as
+/// [`LinearFolder::inline`], preserving bit-identical results.
+///
+/// Falls back to the general fold for other cases or non-finite results.
+#[inline(never)]
+fn nested_flat_linear<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
+    root: ExprId,
+    children: &'a [ExprId],
+    resolve_params: bool,
+) -> Option<LinearTerms<'a>> {
+    let supported = |id| match arena.get(id) {
+        ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Linear { .. } | ExprNode::Add(_) => true,
+        ExprNode::Param(_) => resolve_params,
+        ExprNode::Mul(children) => flat_scaled_var(arena, children, resolve_params).is_some(),
+        _ => false,
+    };
+
+    if !children.first().is_some_and(|&id| supported(id))
+        || !children.last().is_some_and(|&id| supported(id))
+    {
+        return None;
+    }
+
+    // Size for the direct nested sums too.
+    let capacity = children.iter().fold(children.len(), |n, &id| match arena.get(id) {
+        ExprNode::Add(inner) => n + inner.len(),
+        _ => n,
+    });
+    let mut acc = CoeffAccum::with_capacity(capacity);
+    let mut constant = 0.0;
+
+    // The fold's magnitude bound.
+    let mut magnitude = 0.0_f64;
+    let mut frames = Vec::new();
+    let mut inlined = FxHashSet::default();
+    let mut flatten = None;
+    let mut rest = children;
+
+    loop {
+        let Some((&child, tail)) = rest.split_first() else {
+            let Some((next, previous)) = frames.pop() else { break };
+            constant += previous;
+            rest = next;
+            continue;
+        };
+        rest = tail;
+        match arena.get(child) {
+            ExprNode::Var(var) => {
+                acc.add(*var, 1.0);
+                constant += 0.0;
+                magnitude += 1.0;
+            }
+            ExprNode::Const(value) => {
+                constant += value;
+                magnitude += value.abs();
+            }
+            ExprNode::Param(param) if resolve_params => {
+                let value = arena.param_value(*param);
+                constant += value;
+                magnitude += value.abs();
+            }
+            ExprNode::Linear { coeffs, constant: value } => {
+                if let [(var, coefficient)] = coeffs.as_slice() {
+                    acc.add(*var, *coefficient);
+                } else {
+                    acc.extend_from_slice(coeffs);
+                }
+                constant += value;
+                magnitude += value.abs() + coeffs.iter().map(|(_, c)| c.abs()).sum::<f64>();
+            }
+            ExprNode::Mul(factors) => {
+                // The fold scales the variable's terms, then accepts them.
+                let (var, scalar) = flat_scaled_var(arena, factors, resolve_params)?;
+                let coefficient = 1.0 * scalar;
+                let value = 0.0 * scalar;
+                acc.add(var, coefficient);
+                constant += value;
+                magnitude += value.abs() + coefficient.abs();
+            }
+            ExprNode::Add(inner) => {
+                // The fold computes a shared or small sum on its own instead.
+                let flatten =
+                    *flatten.get_or_insert_with(|| !bounded_affine(arena, &[root], resolve_params));
+                if !flatten || !inlined.insert(child) {
+                    return None;
+                }
+                frames.push((rest, constant));
+                constant = 0.0;
+                rest = inner;
+                if frames.len() > 1 {
+                    acc.reserve(inner.len());
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let coeffs = acc.into_coeffs();
+    if !magnitude.is_finite() || !constant.is_finite() || coeffs.iter().any(|(_, c)| !c.is_finite())
+    {
+        return None;
+    }
+
+    Some(LinearTerms::owned(coeffs, constant))
 }
 
 enum LinearState<'a> {
@@ -875,9 +989,31 @@ pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     if negations == 0
         && let ExprNode::Add(children) = arena.get(id)
         && let Some(terms) = flat_linear(arena, children, resolve_params)
+            .or_else(|| nested_flat_linear(arena, id, children, resolve_params))
     {
         return Some(terms);
     }
+    let mut value = folded_linear(arena, id, resolve_params)?;
+    if negations != 0 {
+        let coeffs = value.coeffs.to_mut();
+        for (_, c) in coeffs.iter_mut() {
+            for _ in 0..negations {
+                *c = -*c;
+            }
+        }
+        for _ in 0..negations {
+            value.constant = -value.constant;
+        }
+    }
+    Some(value)
+}
+
+/// Extract `id` using the general fold, retrying if overflow requires regrouping.
+fn folded_linear<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
+    id: ExprId,
+    resolve_params: bool,
+) -> Option<LinearTerms<'a>> {
     let flatten_sums = std::cell::Cell::new(None);
     let sum_magnitude = std::cell::Cell::new(0.0);
     let mut value = crate::fold::fold(
@@ -909,17 +1045,6 @@ pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
             },
         )?;
-    }
-    if negations != 0 {
-        let coeffs = value.coeffs.to_mut();
-        for (_, c) in coeffs.iter_mut() {
-            for _ in 0..negations {
-                *c = -*c;
-            }
-        }
-        for _ in 0..negations {
-            value.constant = -value.constant;
-        }
     }
     Some(value)
 }
@@ -1068,9 +1193,7 @@ pub(crate) fn add_with_ownership(
 
     if oversized_distinct_linear_prefix(left_node) || oversized_distinct_linear_prefix(right_node) {
         // Neither eager path can succeed.
-        let id = push_sum(arena, lhs, rhs, children_shared);
-        arena.mark_oversized_affine(id);
-
+        let id = push_oversized_sum(arena, lhs, rhs);
         return ConstructionResult::from_arena(arena, id);
     }
 
@@ -1080,8 +1203,7 @@ pub(crate) fn add_with_ownership(
     let left_add = matches!(left_node, ExprNode::Add(_));
     let right_add = matches!(right_node, ExprNode::Add(_));
     if (left_add && arena.oversized_affine(lhs)) || (right_add && arena.oversized_affine(rhs)) {
-        let id = push_sum(arena, lhs, rhs, children_shared);
-        arena.mark_oversized_affine(id);
+        let id = push_oversized_sum(arena, lhs, rhs);
         return ConstructionResult::from_arena(arena, id);
     }
 
@@ -1120,14 +1242,24 @@ pub(crate) fn add_with_ownership(
             let id = arena.constant(constant);
             return ConstructionResult::from_arena(arena, id);
         }
-        let id = arena.push_owned_linear(ExprNode::Linear { coeffs, constant });
+        let id = arena.push_owned(ExprNode::Linear { coeffs, constant });
         return ConstructionResult::from_arena(arena, id);
     }
-    let id = push_sum(arena, lhs, rhs, children_shared);
-    if mark_oversized {
-        arena.mark_oversized_affine(id);
-    }
+    let id = if mark_oversized {
+        push_oversized_sum(arena, lhs, rhs)
+    } else {
+        push_sum(arena, lhs, rhs, children_shared)
+    };
     ConstructionResult::from_arena(arena, id)
+}
+
+/// Push `lhs + rhs` as a new owned root once it exceeds the small affine
+/// limit. Subsequent consuming `+` and `-` operations append to this root
+/// in place via [`ArenaAccess::append_sum`].
+fn push_oversized_sum(arena: &mut (impl ArenaAccess + ?Sized), lhs: ExprId, rhs: ExprId) -> ExprId {
+    let id = arena.push_owned(ExprNode::Add(smallvec![lhs, rhs]));
+    arena.mark_oversized_affine(id);
+    id
 }
 
 fn push_sum(
@@ -1161,12 +1293,21 @@ pub(crate) fn add_n(
     if let Some(id) = crate::quadratic_builder::sum_numeric(arena, &ids) {
         if consuming_inputs {
             for &input in ids.iter().filter(|&&input| input != id) {
-                arena.retire_affine_root(input);
+                arena.retire_owned_root(input);
             }
         }
         return ConstructionResult::from_arena(arena, id);
     }
-    let id = arena.push(ExprNode::Add(ids));
+    let node = ExprNode::Add(ids);
+
+    let id = if consuming_inputs && !SmallLinear::new().operand(arena, &node) {
+        let id = arena.push_owned(node);
+        arena.mark_oversized_affine(id);
+        id
+    } else {
+        arena.push(node)
+    };
+
     ConstructionResult::from_arena(arena, id)
 }
 
@@ -1673,6 +1814,120 @@ mod tests {
 
     use crate::arena::ParamId;
 
+    fn terms_bits(terms: &LinearTerms<'_>) -> (Vec<(VarId, u64)>, u64) {
+        let coeffs = terms.coeffs.iter().map(|&(var, c)| (var, c.to_bits())).collect();
+        (coeffs, terms.constant.to_bits())
+    }
+
+    /// A long sum containing mixed child types, repeated variables, inexact
+    /// coefficients, and constants.
+    fn mixed_children(arena: &mut ExprArena, offset: u32, len: u32) -> Vec<ExprId> {
+        let parameter = arena.new_param(0.3);
+        (offset..offset + len)
+            .map(|i| {
+                let var = VarId(i % 17);
+                let x = f64::from(i);
+                match i % 6 {
+                    0 => arena.var(var),
+                    1 => arena.constant(0.1 * x + 1.0 / 3.0),
+                    2 => arena.linear(vec![(var, 0.7 + 1e-3 / (x + 1.0))], 1e-2 * x),
+                    3 => {
+                        let coefficient = arena.constant(1.0 / (x + 7.0));
+                        let var = arena.var(var);
+                        arena.push(ExprNode::Mul(smallvec![coefficient, var]))
+                    }
+                    4 => {
+                        let param = arena.param(parameter);
+                        let var = arena.var(var);
+                        arena.push(ExprNode::Mul(smallvec![var, param]))
+                    }
+                    _ => arena.linear(vec![(var, 0.2), (VarId(i % 5), -1.0 / 7.0)], -0.05 * x),
+                }
+            })
+            .collect()
+    }
+
+    fn sum_of(arena: &mut ExprArena, children: Vec<ExprId>) -> ExprId {
+        arena.push(ExprNode::Add(children.into_iter().collect()))
+    }
+
+    #[test]
+    fn nested_sums_extract_like_the_fold_bit_for_bit() {
+        let mut arena = ExprArena::new();
+        let shapes: Vec<ExprId> = vec![
+            {
+                let a = mixed_children(&mut arena, 0, 90);
+                let b = mixed_children(&mut arena, 90, 90);
+                let mut children = a;
+                children.push(sum_of(&mut arena, b));
+                sum_of(&mut arena, children)
+            },
+            {
+                let inner = mixed_children(&mut arena, 0, 120);
+                let inner = sum_of(&mut arena, inner);
+                let mut children = vec![inner];
+                children.extend(mixed_children(&mut arena, 200, 30));
+                sum_of(&mut arena, children)
+            },
+            {
+                let deepest = mixed_children(&mut arena, 5, 40);
+                let mut middle = mixed_children(&mut arena, 50, 40);
+                middle.insert(20, sum_of(&mut arena, deepest));
+                let mut root = mixed_children(&mut arena, 100, 40);
+                root.insert(10, sum_of(&mut arena, middle));
+                let tail = mixed_children(&mut arena, 300, 3);
+                root.push(sum_of(&mut arena, tail));
+                sum_of(&mut arena, root)
+            },
+        ];
+        for root in shapes {
+            let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
+            let nested = nested_flat_linear(&arena, root, children, true).expect("nested walk");
+            let folded = folded_linear(&arena, root, true).unwrap();
+            assert_eq!(terms_bits(&nested), terms_bits(&folded));
+            assert_eq!(terms_bits(&as_linear(&arena, root, true).unwrap()), terms_bits(&folded));
+            assert!(nested_flat_linear(&arena, root, children, false).is_none());
+        }
+    }
+
+    #[test]
+    fn nested_sum_walk_leaves_shared_small_and_overflowing_sums_to_the_fold() {
+        let mut arena = ExprArena::new();
+        let check = |arena: &ExprArena, root: ExprId| {
+            let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
+            assert!(nested_flat_linear(arena, root, children, true).is_none());
+            let folded = folded_linear(arena, root, true).map(|t| terms_bits(&t));
+            assert_eq!(as_linear(arena, root, true).map(|t| terms_bits(&t)), folded);
+        };
+
+        let shared = mixed_children(&mut arena, 0, 80);
+        let shared = sum_of(&mut arena, shared);
+        let mut children = mixed_children(&mut arena, 80, 80);
+        children.extend([shared, shared]);
+        let root = sum_of(&mut arena, children);
+        check(&arena, root);
+
+        let (x, y, z) = (arena.var(VarId(0)), arena.var(VarId(1)), arena.var(VarId(2)));
+        let inner = sum_of(&mut arena, vec![y, z]);
+        let root = sum_of(&mut arena, vec![x, inner]);
+        check(&arena, root);
+
+        let mut children = mixed_children(&mut arena, 0, 80);
+        let (big, small) = (arena.constant(f64::MAX), arena.constant(-f64::MAX));
+        let inner = sum_of(&mut arena, vec![big, big, small, small]);
+        children.push(inner);
+        let root = sum_of(&mut arena, children);
+        check(&arena, root);
+
+        let mut children = mixed_children(&mut arena, 0, 80);
+        let inner = mixed_children(&mut arena, 80, 80);
+        children.push(sum_of(&mut arena, inner));
+        let var = arena.var(VarId(3));
+        children.push(arena.push(ExprNode::Unary(UnaryOp::Neg, var)));
+        let root = sum_of(&mut arena, children);
+        check(&arena, root);
+    }
+
     fn merge_for_test(destination: &mut ExprNode, source: &ExprNode, left: bool) -> Option<()> {
         NormalizedLinearMut::from_owned_root(destination)?.accumulate(source, left)
     }
@@ -1935,8 +2190,12 @@ mod tests {
             ArenaAccess::accumulate_linear_constant(&mut self.arena, destination, value)
         }
 
-        fn push_owned_linear(&mut self, node: ExprNode) -> ExprId {
-            ArenaAccess::push_owned_linear(&mut self.arena, node)
+        fn append_sum(&mut self, sum: ExprId, term: ExprId) -> Option<ExprId> {
+            ArenaAccess::append_sum(&mut self.arena, sum, term)
+        }
+
+        fn push_owned(&mut self, node: ExprNode) -> ExprId {
+            ArenaAccess::push_owned(&mut self.arena, node)
         }
 
         fn oversized_affine(&self, id: ExprId) -> bool {
@@ -2071,8 +2330,8 @@ mod tests {
     #[test]
     fn linear_root_uses_ownership_membership_without_node_reads() {
         let mut arena = CountedArena { arena: ExprArena::new(), reads: std::cell::Cell::new(0) };
-        let owned = arena
-            .push_owned_linear(ExprNode::Linear { coeffs: vec![(VarId(0), 1.0)], constant: 0.0 });
+        let owned =
+            arena.push_owned(ExprNode::Linear { coeffs: vec![(VarId(0), 1.0)], constant: 0.0 });
         let raw = arena.push(ExprNode::Linear { coeffs: vec![(VarId(1), 1.0)], constant: 0.0 });
         arena.reads.set(0);
         assert!(arena.linear_root(owned));

@@ -93,7 +93,7 @@ fn finish_unary(
     input: &Operand<'_, '_>,
 ) -> ExprId {
     if input.owned && input.id != result {
-        arena.retire_affine_root(input.id);
+        arena.retire_owned_root(input.id);
     }
     result
 }
@@ -107,6 +107,26 @@ fn finish_binary(
 ) -> ExprId {
     finish_unary(arena, result, lhs);
     finish_unary(arena, result, rhs)
+}
+
+/// Whether `operand` is a consumed oversized sum that can take more children in place.
+fn owned_sum(arena: &mut dyn crate::arena::ArenaAccess, operand: &Operand<'_, '_>) -> bool {
+    operand.owned
+        && matches!(arena.get(operand.id), ExprNode::Add(_))
+        && arena.reusable_root(operand.id)
+}
+
+/// Append `value` to a consumed oversized sum, as if adding a constant node.
+fn append_constant(
+    arena: &mut dyn crate::arena::ArenaAccess,
+    input: &Operand<'_, '_>,
+    value: f64,
+) -> Option<ExprId> {
+    if !owned_sum(arena, input) {
+        return None;
+    }
+    let term = arena.constant(value);
+    arena.append_sum(input.id, term)
 }
 
 #[inline]
@@ -146,6 +166,15 @@ fn add_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'
                 return finish_binary(arena, id, &lhs, &rhs);
             }
         }
+
+        // An owned oversized sum takes the new term as one more child.
+        // This runs before quadratic accumulation on purpose.
+        if lhs.owned
+            && let Some(id) = arena.append_sum(lhs.id, rhs.id)
+        {
+            return finish_binary(arena, id, &lhs, &rhs);
+        }
+
         let prefer_right = prefer_right_destination(arena, &lhs, &rhs);
         if prefer_right && let Some(id) = arena.accumulate_quadratic(rhs.id, lhs.id, 1.0) {
             return finish_binary(arena, id, &lhs, &rhs);
@@ -172,6 +201,15 @@ fn sub_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'
     Expr::build(lhs.arena, |arena| {
         lhs.seal_in(arena);
         rhs.seal_in(arena);
+
+        // An owned oversized sum takes `-rhs` as one more child.
+        if owned_sum(arena, &lhs) {
+            let negated = neg_into(arena, rhs.id);
+            let id = arena
+                .append_sum(lhs.id, negated)
+                .unwrap_or_else(|| add_into(arena, lhs.id, negated));
+            return finish_binary(arena, id, &lhs, &rhs);
+        }
         let prefer_right = prefer_right_destination(arena, &lhs, &rhs);
         if prefer_right && let Some(id) = subtract_into_right(arena, lhs.id, rhs.id) {
             return finish_binary(arena, id, &lhs, &rhs);
@@ -317,6 +355,9 @@ macro_rules! impl_scalar_ops {
                     if let Some(id) = add_scalar_leaf_into(arena, input.id, value) {
                         return id;
                     }
+                    if let Some(id) = append_constant(arena, input, value) {
+                        return id;
+                    }
                     let rhs_id = arena.constant(value);
                     if input.owned
                         && let Some(id) = arena.accumulate_quadratic(input.id, rhs_id, 1.0)
@@ -348,6 +389,9 @@ macro_rules! impl_scalar_ops {
                         return id;
                     }
                     if let Some(id) = add_scalar_leaf_into(arena, input.id, -value) {
+                        return id;
+                    }
+                    if let Some(id) = append_constant(arena, input, -value) {
                         return id;
                     }
                     let rhs_id = arena.constant(value);
@@ -754,7 +798,7 @@ sum_leaves!(crate::ParameterDegree => crate::Constant);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExprArena, VarId, evaluate};
+    use crate::{ExprArena, VarId, VariableHandle, evaluate};
 
     #[test]
     fn subtraction_reuses_the_larger_consumed_quadratic_with_one_guard() {
@@ -1288,5 +1332,390 @@ mod tests {
             assert_eq!(bits(&arena, sum.id), bits(&arena, sum_reference.id));
             assert_eq!(bits(&arena, difference.id), bits(&arena, difference_reference.id));
         }
+    }
+
+    /// A term whose variable repeats every 40 terms, with an inexact coefficient.
+    fn chain_term<'a>(variables: &[VariableHandle<'a>], j: usize) -> Expr<'a, crate::Affine> {
+        let index = f64::from(u32::try_from(j).unwrap());
+        let coefficient = 0.1 * (index + 1.0) + 1e-3 / (index + 3.0);
+        coefficient * variables[j % variables.len()]
+    }
+
+    /// Add or subtract term `j` on alternating steps. 
+    /// Every seventh step adds a constant, and every eleventh step subtracts one.
+    fn chain_step<'a>(
+        sum: Expr<'a, crate::Affine>,
+        variables: &[VariableHandle<'a>],
+        j: usize,
+    ) -> Expr<'a, crate::Affine> {
+        let sum = if j.is_multiple_of(3) {
+            sum - chain_term(variables, j)
+        } else {
+            sum + chain_term(variables, j)
+        };
+
+        if j.is_multiple_of(7) {
+            sum + 0.37
+        } else if j.is_multiple_of(11) {
+            sum - 1.0e-3
+        } else {
+            sum
+        }
+    }
+
+    /// Bits of the extracted coefficients and constant, and of the value at `point`.
+    fn affine_bits(
+        arena: &ExprArenaCell,
+        id: ExprId,
+        point: &[f64],
+    ) -> (Vec<(VarId, u64)>, u64, u64) {
+        let snapshot = arena.borrow();
+        let terms = crate::extract_linear(&snapshot, id).unwrap();
+        let coefficients = terms.coeffs.iter().map(|&(var, c)| (var, c.to_bits())).collect();
+        let value = evaluate(&snapshot, id, &point).unwrap();
+        (coefficients, terms.constant.to_bits(), value.to_bits())
+    }
+
+    fn chain_point() -> Vec<f64> {
+        (0..40).map(|i| 0.7 + f64::from(i) * 0.013).collect()
+    }
+
+    #[test]
+    fn long_sums_append_in_place_and_match_nested_sums_bit_for_bit() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+
+        let mut flat = chain_term(&variables, 0);
+        let mut root = None;
+        for j in 1..100 {
+            flat = chain_step(flat, &variables, j);
+            if j == 32 {
+                assert!(arena.with_ref(|a| matches!(a.get(flat.id), ExprNode::Add(_))));
+                root = Some(flat.id);
+            }
+            if let Some(root) = root {
+                assert_eq!(flat.id, root, "term {j} must extend the sum in place");
+                assert!(flat.owned);
+            }
+        }
+        let flat_nodes = arena.__node_count();
+
+        let mut nested = chain_term(&variables, 0);
+        for j in 1..100 {
+            nested = chain_step(nested.clone(), &variables, j);
+        }
+        assert!(arena.__node_count() - flat_nodes > flat_nodes - 40);
+
+        let point = chain_point();
+        assert_eq!(affine_bits(&arena, flat.id, &point), affine_bits(&arena, nested.id, &point));
+    }
+
+    #[test]
+    fn appending_higher_degree_terms_reclassifies_the_sum() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let mut sum = chain_term(&variables, 0);
+        for j in 1..40 {
+            sum = chain_step(sum, &variables, j);
+        }
+        let root = sum.id;
+        assert_eq!(sum.__class(), crate::ExprClass::Linear);
+
+        let quadratic = sum + variables[1].square();
+        assert_eq!(quadratic.id, root);
+        assert_eq!(quadratic.__class(), crate::ExprClass::Quadratic);
+
+        let nonlinear = quadratic + variables[2].sin();
+        assert_eq!(nonlinear.id, root);
+        assert_eq!(nonlinear.__class(), crate::ExprClass::Nonlinear);
+    }
+
+    /// Add term `j` on the right (`t + sum`) every fifth step, else as `chain_step`.
+    fn mixed_step<'a>(
+        sum: Expr<'a, crate::Affine>,
+        variables: &[VariableHandle<'a>],
+        j: usize,
+    ) -> Expr<'a, crate::Affine> {
+        if j.is_multiple_of(5) {
+            chain_term(variables, j) + sum
+        } else {
+            chain_step(sum, variables, j)
+        }
+    }
+
+    #[test]
+    fn right_grown_long_sums_wrap_once_then_append_and_match_nested_sums() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+
+        let mut flat = chain_term(&variables, 0);
+        for j in 1..100 {
+            let previous = flat.id;
+            flat = mixed_step(flat, &variables, j);
+            if j >= 40 {
+                assert_eq!(flat.id == previous, !j.is_multiple_of(5), "term {j}");
+            }
+        }
+
+        let mut nested = chain_term(&variables, 0);
+        for j in 1..100 {
+            nested = mixed_step(nested.clone(), &variables, j);
+        }
+        let point = chain_point();
+        assert_eq!(affine_bits(&arena, flat.id, &point), affine_bits(&arena, nested.id, &point));
+    }
+
+    #[test]
+    fn borrowed_operands_build_an_owned_long_sum() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let half = |range: std::ops::Range<usize>| {
+            range.map(|j| chain_term(&variables, j)).reduce(|sum, term| sum + term).unwrap()
+        };
+        let (left, right) = (half(0..20), half(20..40));
+        let point = chain_point();
+        let left_before = affine_bits(&arena, left.id, &point);
+        let right_before = affine_bits(&arena, right.id, &point);
+
+        let sum = &left + &right;
+        assert!(arena.with_ref(|a| matches!(a.get(sum.id), ExprNode::Add(_))));
+        assert!(sum.owned);
+
+        let root = sum.id;
+        let sum = sum + chain_term(&variables, 40) - 0.25;
+        assert_eq!(sum.id, root);
+        assert_eq!(affine_bits(&arena, left.id, &point), left_before);
+        assert_eq!(affine_bits(&arena, right.id, &point), right_before);
+
+        let nested = (left.clone() + right.clone()).clone() + chain_term(&variables, 40);
+        let nested = nested.clone() - 0.25;
+        assert_ne!(nested.id, root);
+        assert_eq!(affine_bits(&arena, sum.id, &point), affine_bits(&arena, nested.id, &point));
+    }
+
+    #[test]
+    fn sealed_long_sums_take_scalars_through_a_new_parent() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let build = || {
+            let mut sum = chain_term(&variables, 0);
+            for j in 1..60 {
+                sum = chain_step(sum, &variables, j);
+            }
+            sum
+        };
+
+        let sealed = build();
+        let root = sealed.id;
+        drop(arena.borrow());
+        let sealed = sealed + 0.37;
+        assert_ne!(sealed.id, root);
+
+        let sealed = sealed - 1.0e-3;
+        let flat = build() + 0.37 - 1.0e-3;
+        let point = chain_point();
+        assert_eq!(affine_bits(&arena, sealed.id, &point), affine_bits(&arena, flat.id, &point));
+    }
+
+    #[test]
+    fn long_sums_with_quadratic_terms_keep_the_nested_node_kind() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let build = || {
+            let mut sum = chain_term(&variables, 0);
+            for j in 1..60 {
+                sum = chain_step(sum, &variables, j);
+            }
+            sum
+        };
+
+        let flat = build();
+        let root = flat.id;
+        let flat = flat + 2.5 * variables[3] * variables[4];
+        assert_eq!(flat.id, root);
+
+        let nested = build().clone() + 2.5 * variables[3] * variables[4];
+        assert_ne!(nested.id, root);
+
+        let snapshot = arena.borrow();
+        for id in [flat.id, nested.id] {
+            let ExprNode::Add(children) = snapshot.get(id) else { panic!("expected an Add root") };
+            assert!(matches!(snapshot.get(*children.last().unwrap()), ExprNode::Quadratic(_)));
+        }
+
+        let quadratic = |id| {
+            let terms = crate::extract_quadratic(&snapshot, id).unwrap();
+            let bits = |c: f64| c.to_bits();
+            let linear: Vec<_> = terms.linear().iter().map(|&(v, c)| (v, bits(c))).collect();
+            let quadratic: Vec<_> =
+                terms.quadratic().iter().map(|&(a, b, c)| (a, b, bits(c))).collect();
+            (linear, quadratic, bits(terms.constant()))
+        };
+        assert_eq!(quadratic(flat.id), quadratic(nested.id));
+    }
+
+    #[test]
+    fn parameter_terms_extend_long_sums_inside_worker_forks() {
+        let mut base = ExprArena::new();
+        let ids: Vec<_> = (0..40).map(|i| base.new_param(1.5 + f64::from(i) * 0.1)).collect();
+        let arena = ExprArenaCell::new(base);
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let parameters: Vec<_> = ids.into_iter().map(|id| Expr::from_param(&arena, id)).collect();
+        let term = |j: usize| {
+            if j < 40 {
+                chain_term(&variables, j)
+            } else {
+                parameters[j % 40] * variables[(j * 7) % 40]
+            }
+        };
+
+        let mut batch = arena.__begin_batch();
+        let snapshot = batch.snapshot();
+        let mut forks = vec![arena.__with_fork(snapshot.clone(), || {
+            let mut sum = term(0);
+            let mut root = None;
+            for j in 1..100_usize {
+                sum = if j.is_multiple_of(3) { sum - term(j) } else { sum + term(j) };
+                if j == 40 {
+                    root = Some(sum.id);
+                }
+                if let Some(root) = root {
+                    assert_eq!(sum.id, root, "term {j} must extend the sum in place");
+                }
+            }
+            sum.id
+        })];
+        drop(snapshot);
+        let remaps = batch.merge(&mut forks);
+        let flat = remaps[0].apply(forks[0].value);
+        drop(batch);
+
+        let mut nested = term(0);
+        for j in 1..100_usize {
+            nested = if j.is_multiple_of(3) {
+                nested.clone() - term(j)
+            } else {
+                nested.clone() + term(j)
+            };
+        }
+        let point = chain_point();
+        assert_eq!(affine_bits(&arena, flat, &point), affine_bits(&arena, nested.id, &point));
+    }
+
+    #[test]
+    fn consumed_long_iterator_sums_append_in_place() {
+        let mut base = ExprArena::new();
+        let ids: Vec<_> = (0..40).map(|i| base.new_param(1.5 + f64::from(i) * 0.1)).collect();
+        let arena = ExprArenaCell::new(base);
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let parameters: Vec<_> = ids.into_iter().map(|id| Expr::from_param(&arena, id)).collect();
+        let parameter_term = |j: usize| parameters[j % 40] * variables[(j * 7) % 40];
+        let point = chain_point();
+
+        for parameterized in [false, true] {
+            let term = |j: usize| {
+                if parameterized { parameter_term(j) } else { chain_term(&variables, j) }
+            };
+            let sum: Expr<crate::Affine> = (0..60).map(term).sum();
+            assert!(sum.owned, "a sum that cannot become a small affine root is owned");
+
+            let root = sum.id;
+            let mut flat = sum;
+            let mut nested: Expr<crate::Affine> = (0..60).map(term).sum();
+            for j in 60..100 {
+                flat = if j % 3 == 0 { flat - term(j) } else { flat + term(j) } + 0.37;
+                assert_eq!(flat.id, root, "term {j} must extend the sum in place");
+                nested =
+                    if j % 3 == 0 { nested.clone() - term(j) } else { nested.clone() + term(j) };
+                nested = nested.clone() + 0.37;
+            }
+            assert_eq!(
+                affine_bits(&arena, flat.id, &point),
+                affine_bits(&arena, nested.id, &point)
+            );
+        }
+
+        let small: Expr<crate::Affine> = (0..10).map(|j| chain_term(&variables, j)).sum();
+        assert!(!small.owned);
+
+        let small = small + chain_term(&variables, 10);
+        assert!(arena.with_ref(|a| matches!(a.get(small.id), ExprNode::Linear { .. })));
+    }
+
+    #[test]
+    fn shared_long_sums_are_not_extended_in_place() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let point = chain_point();
+        let build = |terms: usize| {
+            let mut sum = chain_term(&variables, 0);
+            for j in 1..terms {
+                sum = chain_step(sum, &variables, j);
+            }
+            sum
+        };
+
+        let sum = build(60);
+        let cloned_root = sum.id;
+        let copy = sum.clone();
+        let extended = chain_step(sum, &variables, 60);
+        assert_ne!(extended.id, cloned_root);
+
+        let borrowed = build(60);
+        let borrowed_extension = &borrowed + chain_term(&variables, 60);
+        assert_ne!(borrowed_extension.id, borrowed.id);
+
+        let sum = build(60);
+        let snapshot_root = sum.id;
+        let snapshot = arena.borrow();
+        let snapshot_extension = sum - chain_term(&variables, 60);
+        assert_ne!(snapshot_extension.id, snapshot_root);
+        let from_snapshot = evaluate(&snapshot, snapshot_root, &&point[..]).unwrap().to_bits();
+        drop(snapshot);
+
+        let (short, long) = (build(60), build(61));
+        let snapshot = arena.borrow();
+        let value = |id| evaluate(&snapshot, id, &&point[..]).unwrap().to_bits();
+        let expected = value(short.id);
+        assert_eq!(value(cloned_root), expected);
+        assert_eq!(value(copy.id), expected);
+        assert_eq!(value(borrowed.id), expected);
+        assert_eq!(value(snapshot_root), expected);
+        assert_eq!(from_snapshot, expected);
+        assert_eq!(value(extended.id), value(long.id));
+    }
+
+    #[test]
+    fn long_sums_append_in_place_inside_worker_forks() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let mut batch = arena.__begin_batch();
+        let snapshot = batch.snapshot();
+        let mut forks = vec![arena.__with_fork(snapshot.clone(), || {
+            let mut sum = chain_term(&variables, 0);
+            let mut root = None;
+            for j in 1..100 {
+                sum = chain_step(sum, &variables, j);
+                if j == 32 {
+                    root = Some(sum.id);
+                }
+                if let Some(root) = root {
+                    assert_eq!(sum.id, root);
+                }
+            }
+            sum.id
+        })];
+
+        drop(snapshot);
+        let remaps = batch.merge(&mut forks);
+        let flat = remaps[0].apply(forks[0].value);
+        drop(batch);
+
+        let mut nested = chain_term(&variables, 0);
+        for j in 1..100 {
+            nested = chain_step(nested.clone(), &variables, j);
+        }
+        let point = chain_point();
+        assert_eq!(affine_bits(&arena, flat, &point), affine_bits(&arena, nested.id, &point));
     }
 }
