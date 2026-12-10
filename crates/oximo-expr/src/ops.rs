@@ -1341,7 +1341,7 @@ mod tests {
         coefficient * variables[j % variables.len()]
     }
 
-    /// Add or subtract term `j` on alternating steps. 
+    /// Add or subtract term `j` on alternating steps.
     /// Every seventh step adds a constant, and every eleventh step subtracts one.
     fn chain_step<'a>(
         sum: Expr<'a, crate::Affine>,
