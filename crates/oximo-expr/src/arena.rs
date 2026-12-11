@@ -180,8 +180,7 @@ pub type Children = SmallVec<[ExprId; 4]>;
 /// Unary scalar functions represented by [`ExprNode::Unary`].
 ///
 /// This enum is public so expression consumers can exhaustively describe the
-/// nonlinear vocabulary they support. Adding a variant is therefore a
-/// deliberate source-breaking extension for exhaustive matches.
+/// nonlinear vocabulary they support.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     Neg,

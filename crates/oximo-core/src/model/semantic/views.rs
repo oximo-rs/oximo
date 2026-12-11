@@ -6,7 +6,7 @@ use super::storage::{Representation, SemanticEntry, SemanticEntryIter, SemanticR
 use crate::semantic::{
     FunctionRef, ScalarConstraintView, SemanticConstraintRef, SemanticPairRef, SetRef,
 };
-use crate::{ConstraintId, Model, ModelConstraints, SemanticConstraintId};
+use crate::{ConstraintId, ModelConstraints, ModelCore, SemanticConstraintId};
 
 #[derive(Clone)]
 struct SemanticIter<'a, F> {
@@ -61,7 +61,7 @@ pub struct SemanticConstraints<'a> {
 }
 
 impl<'a> SemanticConstraints<'a> {
-    pub(super) fn new(model: &'a Model) -> Self {
+    pub(super) fn new(model: &'a ModelCore) -> Self {
         Self {
             model_id: model.id(),
             records: model.semantics.borrow(),

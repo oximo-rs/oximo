@@ -2,7 +2,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn bare_parameter_bounds_are_symbolic_and_every_write_path_checks_ordering() {
-    let m = Model::new("symbolic bounds");
+    let m = Model::untyped("symbolic bounds");
 
     param!(m, lo = 1.0);
     param!(m, hi = 4.0);
@@ -25,7 +25,7 @@ fn bare_parameter_bounds_are_symbolic_and_every_write_path_checks_ordering() {
 
 #[test]
 fn indexed_and_parallel_bound_inputs_retain_parameters() {
-    let m = Model::new("indexed bounds");
+    let m = Model::untyped("indexed bounds");
 
     param!(m,cap[i in 0..600]=10.0);
     variable!(m,0.0<=x[i in 0..600]<=cap[i]);
@@ -39,8 +39,8 @@ fn indexed_and_parallel_bound_inputs_retain_parameters() {
 #[test]
 fn declaration_checks_identity_composition_domains_and_nonfinite_data() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    let m = Model::new("bounds");
-    let other = Model::new("foreign");
+    let m = Model::untyped("bounds");
+    let other = Model::untyped("foreign");
     param!(m, p = 2.0);
     param!(other, q = 3.0);
 
@@ -61,7 +61,7 @@ fn declaration_checks_identity_composition_domains_and_nonfinite_data() {
 
 #[test]
 fn reformulation_locks_bound_parameters_without_locking_the_source_copy() {
-    let source = Model::new("SOS bound locks");
+    let source = Model::untyped("SOS bound locks");
     param!(source, cap = 5.0);
     variable!(source,0.0<=x<=cap);
     variable!(source,0.0<=y<=cap);
@@ -77,25 +77,29 @@ fn reformulation_locks_bound_parameters_without_locking_the_source_copy() {
 
 #[test]
 fn expression_writes_invalidate_parameter_specific_soc_classification() {
-    let model = Model::new("bound-dependent cone recognition");
+    let model = Model::untyped("bound-dependent cone recognition");
 
     param!(model, floor = 0.0);
     variable!(model, x);
     variable!(model, t >= floor);
     constraint!(model, x.square() - t.square() <= 0.0);
     objective!(model, Min, t);
-    assert_eq!(model.kind(), ModelKind::SOCP);
+    assert!(model.signature().is_second_order_conic());
+    assert!(!model.signature().has_discrete_variables());
 
     floor.set_param_value(-1.0).unwrap();
-    assert_eq!(model.kind(), ModelKind::QCP);
+    assert!(model.signature().has_quadratic_rows());
+    assert!(!model.signature().has_nonlinear());
+    assert!(!model.signature().has_discrete_variables());
 
     floor.set_param_value(0.0).unwrap();
-    assert_eq!(model.kind(), ModelKind::SOCP);
+    assert!(model.signature().is_second_order_conic());
+    assert!(!model.signature().has_discrete_variables());
 }
 
 #[test]
 fn classification_uses_the_supplied_parameter_assignment_and_cache_revision() {
-    let model = Model::new("saved classification");
+    let model = Model::untyped("saved classification");
     param!(model, floor = 0.0);
     variable!(model, x);
     variable!(model, t >= floor);
@@ -105,15 +109,42 @@ fn classification_uses_the_supplied_parameter_assignment_and_cache_revision() {
     let arena = model.arena();
     let variables: Vec<_> = model.variables().iter().map(|v| v.resolved(&arena)).collect();
     floor.set_param_value(-1.0).unwrap();
-    assert_eq!(model.kind(), ModelKind::QCP);
-    assert_eq!(model.__kind_at(&arena, &variables), ModelKind::SOCP);
-    assert_eq!(model.kind(), ModelKind::QCP);
+    assert!(model.signature().has_quadratic_rows());
+    assert!(!model.signature().has_nonlinear());
+    assert!(!model.signature().has_discrete_variables());
+    assert!(model.__signature_at(&arena, &variables).is_second_order_conic());
+    assert!(model.signature().has_quadratic_rows());
+    assert!(!model.signature().has_nonlinear());
+    assert!(!model.signature().has_discrete_variables());
+}
+
+#[test]
+fn a_snapshot_arena_at_the_model_revision_neither_reads_nor_fills_the_cache() {
+    let model = Model::untyped("snapshot isolation");
+    param!(model, floor = 0.0);
+    variable!(model, x);
+    variable!(model, t >= floor);
+    constraint!(model, x.square() <= t.square());
+    objective!(model, Min, t);
+    let floor_id = floor.param_id().unwrap();
+
+    let fork = model.fork();
+    model.set_param_id(floor_id, 0.5).unwrap();
+    fork.set_param_id(floor_id, -1.0).unwrap();
+    assert!(model.signature().is_second_order_conic());
+
+    let arena = fork.arena();
+    let variables: Vec<_> = fork.variables().iter().map(|v| v.resolved(&arena)).collect();
+    assert!(model.__signature_at(&arena, &variables).has_quadratic_rows());
+    assert!(!model.__signature_at(&arena, &variables).has_nonlinear());
+    assert!(!model.__signature_at(&arena, &variables).has_discrete_variables());
+    assert!(model.signature().is_second_order_conic());
 }
 
 #[test]
 fn handle_bound_replacement_checks_identity_and_preserves_failed_writes() {
-    let model = Model::new("replace bounds");
-    let foreign = Model::new("foreign");
+    let model = Model::untyped("replace bounds");
+    let foreign = Model::untyped("foreign");
     param!(model, cap = 5.0);
     param!(foreign, other_cap = 9.0);
     variable!(model, 0.0 <= x <= cap);

@@ -28,12 +28,13 @@ mod shared;
 pub mod soc;
 pub mod sos;
 pub mod sum;
+pub mod target;
 pub mod var;
 
 pub use constraint::{
-    AlgebraicConstraint, ConstraintHandle, ConstraintId, IntoRhs, RangeConstraintHandles,
-    RangeConstraintIds, Relate, ScalarConstraintHandle, ScalarDualHandleError, ScalarDualQuery,
-    Sense,
+    AffineRhs, AlgebraicConstraint, ConstantRhs, ConstraintHandle, ConstraintId, ExpressionRhs,
+    IntoRhs, RangeConstraintHandles, RangeConstraintIds, Relate, ScalarConstraintHandle,
+    ScalarDualHandleError, ScalarDualQuery, Sense,
 };
 #[cfg(feature = "gdp")]
 pub use display::{
@@ -55,8 +56,9 @@ pub use indicator::{
     RangeIndicatorConstraintHandles, RangeIndicatorConstraintIds,
 };
 pub use model::{
-    ConstraintRef, IndexedVarBuilder, Model, ModelConstraints, ModelKind, ModelParameterSnapshot,
-    ModelPrefix, ParameterDependencies, ParameterTarget, display_index_key,
+    ConstraintRef, IndexedVarBuilder, Model, ModelConstraints, ModelCore, ModelParameterSnapshot,
+    ModelPrefix, ModelSignature, ParameterDependencies, ParameterTarget, RetargetError,
+    display_index_key,
 };
 pub use objective::{Objective, ObjectiveFunction, ObjectiveSense, SemanticObjective};
 pub use oximo_expr::ModelError;
@@ -88,8 +90,12 @@ pub use soc::{
     RotatedSocConstraintHandle, SocConstraint, SocConstraintHandle, SocConstraintId, SocForm,
     SocHead, SocKind, rotate_heads,
 };
-pub use sos::{SosConstraint, SosConstraintHandle, SosConstraintId, SosMember, SosType};
+pub use sos::{SosConstraint, SosConstraintHandle, SosConstraintId, SosKind, SosMember, SosType};
 pub use sum::SumDomain;
+pub use target::{
+    CanApply, CheckedTarget, Covers, DynamicScalarSet, IsUntyped, SolverHandle, Supports,
+    SupportsAll, Target, Untyped,
+};
 pub use var::{Bound, IntoBound, ResolvedVariable, VarBuilder, Variable, var_name};
 
 // Re-export the expression handle so downstream code does not need a separate
@@ -108,11 +114,12 @@ pub use oximo_macros::{
 };
 
 pub use crate::function_set::{
-    AffineConstraintIr, AnyScalarFunction, AnyScalarFunctionData, Constraint, EqualTo, Function,
-    FunctionInSet, GreaterThan, Interval, IntoAffineConstraint, IntoAffineFunction, IntoFunction,
-    LessThan, LowerConstraint, RotatedSecondOrderCone, RotatedSocConstraintIr,
-    ScalarAffineFunction, ScalarDynamicFunction, ScalarNonlinearFunction, ScalarQuadraticFunction,
-    SecondOrderCone, Set as ConstraintSet, SocMember, SocSet, VectorAffineFunction,
+    AffineConstraintIr, AnyScalarFunction, AnyScalarFunctionData, Binary, Constraint, EqualTo,
+    Function, FunctionInSet, GreaterThan, Integer, Interval, IntoAffineConstraint,
+    IntoAffineFunction, IntoFunction, LessThan, LowerConstraint, ObjectiveSet,
+    RotatedSecondOrderCone, RotatedSocConstraintIr, ScalarAffineFunction, ScalarDynamicFunction,
+    ScalarNonlinearFunction, ScalarQuadraticFunction, SecondOrderCone, SemiContinuous, SemiInteger,
+    Set as ConstraintSet, SingleVariable, SocMember, SocSet, Sos1, Sos2, VectorAffineFunction,
 };
 pub use oximo_expr::{Affine, Constant, Degree, Dynamic, Nonlinear, Quadratic};
 

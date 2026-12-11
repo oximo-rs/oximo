@@ -4,7 +4,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn dense_indexed_param_used_in_model() {
-    let m = Model::new("ip");
+    let m = Model::untyped("ip");
     let items = Set::range(0..3);
     let cap = [10.0, 20.0, 30.0];
     param!(m, c[i in items] = cap[i]);
@@ -16,7 +16,8 @@ fn dense_indexed_param_used_in_model() {
 
     constraint!(m, lim[i in 0..3], c[i] * x[i] <= 100.0);
     objective!(m, Max, sum!(c[i] * x[i] for i in 0..3));
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     assert_eq!(m.num_constraints(), 3);
 
     assert!((m.param_value_idx(&c, 2usize).unwrap().unwrap() - 30.0).abs() < f64::EPSILON);
@@ -26,7 +27,7 @@ fn dense_indexed_param_used_in_model() {
 
 #[test]
 fn multi_index_param_is_dense() {
-    let m = Model::new("ipm");
+    let m = Model::untyped("ipm");
     let w = [[1.0, 2.0], [3.0, 4.0]];
     param!(m, weight[i in 0..2, j in 0..2] = w[i][j]);
     assert!(weight.is_dense());
@@ -39,7 +40,7 @@ fn multi_index_param_is_dense() {
 
 #[test]
 fn string_keyed_indexed_param_is_sparse() {
-    let m = Model::new("ips");
+    let m = Model::untyped("ips");
     let plants = Set::strings(["a", "b", "c"]);
     let prices = [1.0, 2.0, 3.0];
     param!(m, cost[p: String in plants] = price_for(&p, &prices));
@@ -52,7 +53,7 @@ fn string_keyed_indexed_param_is_sparse() {
 
 #[test]
 fn constant_indexed_param_does_not_reference_index() {
-    let m = Model::new("ipc");
+    let m = Model::untyped("ipc");
     param!(m, k[i in 0..3] = 7.0);
     assert_eq!(k.len(), 3);
     assert!((m.param_value_idx(&k, 0usize).unwrap().unwrap() - 7.0).abs() < f64::EPSILON);
@@ -60,7 +61,7 @@ fn constant_indexed_param_does_not_reference_index() {
 
 #[test]
 fn filtered_indexed_param_is_sparse() {
-    let m = Model::new("ipf");
+    let m = Model::untyped("ipf");
     let v = [0.0, 1.0, 2.0, 3.0, 4.0];
     param!(m, even[i in 0..5 if i % 2 == 0] = v[i]);
     assert!(!even.is_dense());

@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 use oximo_core::{
-    AnyScalarFunctionData, ConstraintHandle, ConstraintOrigin, Erased, FunctionRepresentationRef,
-    FunctionValue, ModelId, ScalarFunctionData, SemanticFunction,
+    AnyScalarFunctionData, ConstraintHandle, Erased, FunctionRepresentationRef, FunctionValue,
+    ModelId, ScalarFunctionData, SemanticFunction,
 };
 use oximo_expr::{ExprId, ExprIdRemap};
 
@@ -49,7 +49,7 @@ impl ObjectiveFunction for CustomFunction {}
 
 #[test]
 fn identities_survive_shared_scalar_views_and_explicit_erasure() {
-    let m = Model::new("semantic identities");
+    let m = Model::untyped("semantic identities");
     variable!(m, x);
     let affine: ConstraintHandle<ScalarFunctionData<Affine>, LessThan> =
         constraint!(m, a, x <= 2.0);
@@ -92,7 +92,7 @@ fn identities_survive_shared_scalar_views_and_explicit_erasure() {
 
 #[test]
 fn opaque_pairs_are_rejected_without_registering_names_or_ids() {
-    let m = Model::new("deferred extension");
+    let m = Model::untyped("deferred extension");
     variable!(m, x);
     let before = m.to_string();
 
@@ -120,7 +120,7 @@ fn opaque_pairs_are_rejected_without_registering_names_or_ids() {
 
 #[test]
 fn opaque_functions_require_a_representation_even_with_builtin_sets() {
-    let m = Model::new("opaque scalar bound");
+    let m = Model::untyped("opaque scalar bound");
     variable!(m, x);
     let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         m.add_constraint(
@@ -138,7 +138,7 @@ fn opaque_functions_require_a_representation_even_with_builtin_sets() {
 
 #[test]
 fn semantic_data_does_not_freeze_parameters_and_objective_degrees() {
-    let m = Model::new("parameters");
+    let m = Model::untyped("parameters");
     variable!(m, x);
     param!(m, p = 2.0);
     let handle = constraint!(m, row, p * x <= 3.0);
@@ -162,7 +162,7 @@ fn semantic_data_does_not_freeze_parameters_and_objective_degrees() {
 
 #[test]
 fn typed_updates_and_activity_keep_semantics_and_views_consistent() {
-    let m = Model::new("modifications");
+    let m = Model::untyped("modifications");
     variable!(m, x);
     let row = constraint!(m, row, x <= 1.0);
     m.set_constraint_set(row, LessThan(5.0)).unwrap();
@@ -176,13 +176,13 @@ fn typed_updates_and_activity_keep_semantics_and_views_consistent() {
     m.set_constraint_active(row, true).unwrap();
     assert_eq!(m.constraints().algebraic()[row.index()].upper, 7.0);
     assert_eq!(m.constraints().algebraic()[row.index()].lhs, original[0]);
-    let foreign = Model::new("other");
+    let foreign = Model::untyped("other");
     assert!(foreign.set_constraint_set(row, LessThan(4.0)).is_err());
 }
 
 #[test]
 fn indexed_worker_remapping_retains_function_and_set_signatures() {
-    let m = Model::new("indexed semantics");
+    let m = Model::untyped("indexed semantics");
     variable!(m, x);
     let rows =
         constraint!(m, rows[i in 0..2048], x + f64::from(u32::try_from(i).unwrap()) <= 3000.0);
@@ -203,7 +203,7 @@ fn indexed_worker_remapping_retains_function_and_set_signatures() {
 
 #[test]
 fn failed_registration_does_not_add_semantic_records() {
-    let m = Model::new("bad input");
+    let m = Model::untyped("bad input");
     variable!(m, x);
     let before = m.semantic_constraints().len();
     let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -214,18 +214,12 @@ fn failed_registration_does_not_add_semantic_records() {
     assert_eq!(m.num_constraints(), 0);
     let value = FunctionValue::new(CustomData { model: m.id(), root: x.id() });
     assert!(value.downcast_ref::<ScalarFunctionData<Affine>>().is_none());
-    let row = constraint!(m, row, x <= 2.0);
-    m.set_constraint_origin(row.id(), ConstraintOrigin::Range("range".into()));
-    assert!(matches!(
-        m.semantic_constraint(row).unwrap().unwrap().origin,
-        ConstraintOrigin::Range(_)
-    ));
 }
 
 #[test]
 fn opaque_functions_validate_recognized_scalar_bounds_before_registration() {
     for bound in [f64::NAN, f64::NEG_INFINITY] {
-        let model = Model::new("opaque invalid bounds");
+        let model = Model::untyped("opaque invalid bounds");
         variable!(model, x);
         let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             model.add_constraint(
@@ -250,7 +244,7 @@ fn owned_pairs_register_in_their_native_registries() {
         IndicatorFunctionData, IndicatorSet, SetValue, SpecialOrderedSet, VariableVectorData,
     };
 
-    let model = Model::new("owned pairs");
+    let model = Model::untyped("owned pairs");
     variable!(model, x);
     variable!(model, b, Binary);
     let dynamic = x.as_dynamic().into_function().semantic_data();
@@ -299,7 +293,7 @@ fn owned_pairs_register_in_their_native_registries() {
 
 #[test]
 fn typed_recovery_uses_identity_when_registry_names_overlap() {
-    let model = Model::new("shared name");
+    let model = Model::untyped("shared name");
     variable!(model, x);
     variable!(model, t);
     let row = model.add_constraint("same", x.le(2.0));
@@ -322,7 +316,7 @@ fn typed_recovery_uses_identity_when_registry_names_overlap() {
             .is_none()
     );
     assert!(
-        Model::new("foreign")
+        Model::untyped("foreign")
             .try_typed_handle::<ScalarFunctionData<Affine>, LessThan>(row.erase())
             .is_err()
     );
@@ -332,7 +326,7 @@ fn typed_recovery_uses_identity_when_registry_names_overlap() {
 fn mixed_registry_positions_survive_batches_updates_and_forks() {
     for threads in [1, 6] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let model = Model::new("mixed semantic positions");
+            let model = Model::untyped("mixed semantic positions");
             variable!(model, x);
             variable!(model, t);
             variable!(model, enabled, Binary);
@@ -400,7 +394,7 @@ fn mixed_registry_positions_survive_batches_updates_and_forks() {
 fn invalid_bound_and_dimension_updates_return_errors_without_mutation() {
     use oximo_core::{ConstraintUpdateError, VectorAffineData};
 
-    let model = Model::new("fallible updates");
+    let model = Model::untyped("fallible updates");
     variable!(model, x);
     variable!(model, t);
     let row = model.add_constraint("row", x.le(2.0));
@@ -443,7 +437,7 @@ fn invalid_bound_and_dimension_updates_return_errors_without_mutation() {
 fn unique_functions_remap_in_place_and_shared_functions_remain_independent() {
     use oximo_core::VectorAffineData;
 
-    let model = Model::new("worker roots");
+    let model = Model::untyped("worker roots");
     variable!(model, x);
     let mut batch = x.arena().__begin_batch();
     let snapshot = batch.snapshot();
@@ -464,7 +458,7 @@ fn unique_functions_remap_in_place_and_shared_functions_remain_independent() {
 
     let before = forks[0].value.downcast_ref::<VectorAffineData>().unwrap().components.as_ptr();
     forks[0].value.remap(remaps[0]);
-    let foreign = Model::new("new owner");
+    let foreign = Model::untyped("new owner");
     forks[0].value.rebind_model(foreign.id());
     assert_eq!(
         forks[0].value.downcast_ref::<VectorAffineData>().unwrap().components.as_ptr(),
@@ -489,7 +483,7 @@ fn unique_functions_remap_in_place_and_shared_functions_remain_independent() {
 fn cone_views_and_forks_share_buffers_but_updates_remain_independent() {
     use oximo_core::{SymmetricAffineData, VectorAffineData};
 
-    let model = Model::new("shared cone storage");
+    let model = Model::untyped("shared cone storage");
     variable!(model, x);
     variable!(model, t);
     let soc = model.add_soc_constraint("soc", [x; 5], t);
@@ -552,7 +546,7 @@ fn small_cone_views_keep_bound_prefixes_and_independent_updates() {
     use oximo_core::VectorAffineData;
 
     for width in 1..=5 {
-        let model = Model::new("small cone components");
+        let model = Model::untyped("small cone components");
         variable!(model, x);
         variable!(model, t);
         let cone = model.add_soc_constraint("cone", std::iter::repeat_n(x, width), t);
@@ -596,10 +590,10 @@ fn owned_cones_still_validate_roots_affinity_dimensions_and_ownership() {
     use oximo_core::{SymmetricAffineData, VectorAffineData};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    let model = Model::new("checked owned cones");
+    let model = Model::untyped("checked owned cones");
     variable!(model, x);
     let nonlinear = x.square().id();
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
 
     for (owner, root, dimension) in [
         (model.id(), nonlinear, 2),
@@ -646,7 +640,7 @@ fn owned_cones_still_validate_roots_affinity_dimensions_and_ownership() {
 fn symmetric_worker_remapping_detaches_shared_components() {
     use oximo_core::SymmetricAffineData;
 
-    let model = Model::new("shared symmetric worker roots");
+    let model = Model::untyped("shared symmetric worker roots");
     variable!(model, x);
     let mut batch = x.arena().__begin_batch();
     let snapshot = batch.snapshot();
@@ -698,7 +692,7 @@ fn inline_sets_keep_exact_signatures_and_custom_sets_keep_their_values() {
 #[test]
 fn opaque_objectives_are_rejected_without_replacing_the_solve_direction() {
     for initial in 0..3 {
-        let m = Model::new("opaque objective");
+        let m = Model::untyped("opaque objective");
         variable!(m, x);
         match initial {
             0 => {}
@@ -739,7 +733,7 @@ fn opaque_objectives_are_rejected_without_replacing_the_solve_direction() {
 
 #[test]
 fn special_constraint_updates_preserve_typed_identity_and_nested_sets() {
-    let m = Model::new("special modifications");
+    let m = Model::untyped("special modifications");
     variable!(m, x);
     variable!(m, y);
     variable!(m, z);
@@ -787,24 +781,24 @@ fn special_constraint_updates_preserve_typed_identity_and_nested_sets() {
     assert!(!m.indicator_constraints()[guard.index()].active_value);
     assert_eq!(m.indicator_constraints()[guard.index()].lower, 3.0);
     assert_eq!(m.semantic_constraint(guard).unwrap().unwrap().id, guard.id());
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     assert!(choice.reformulate(&foreign, SosReformulationOptions::default()).is_err());
 }
 
 #[test]
 fn semantic_display_retains_original_function_when_view_is_inactive() {
-    let m = Model::new("semantic rendering");
+    let m = Model::untyped("semantic rendering");
     variable!(m, x);
     let row = constraint!(m, row, x <= 2.0);
     m.set_constraint_active(row, false).unwrap();
     assert_eq!(m.display_constraint(row).unwrap().to_string(), "row: x <= 2 (inactive)");
-    let other = Model::new("other");
+    let other = Model::untyped("other");
     assert!(other.display_constraint(row).is_err());
 }
 
 #[test]
 fn disabled_sources_do_not_lock_bounds_but_reformulated_sources_reject_updates() {
-    let m = Model::new("constraint lifecycle");
+    let m = Model::untyped("constraint lifecycle");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, 0.0 <= y <= 10.0);
     variable!(m, 0.0 <= z <= 10.0);
@@ -865,7 +859,7 @@ fn disabled_sources_do_not_lock_bounds_but_reformulated_sources_reject_updates()
 
 #[test]
 fn typed_updates_accept_modeling_functions_and_native_views_are_fallible() {
-    let m = Model::new("ergonomic semantic updates");
+    let m = Model::untyped("ergonomic semantic updates");
     variable!(m, x);
     variable!(m, t >= 0.0);
     let row = constraint!(m, row, x <= 3.0);
@@ -894,7 +888,7 @@ fn typed_updates_accept_modeling_functions_and_native_views_are_fallible() {
 
 #[test]
 fn borrowed_declarations_match_owned_snapshots_across_registries() {
-    let model = Model::new("canonical source views");
+    let model = Model::untyped("canonical source views");
     variable!(model, x >= 0.0);
     variable!(model, t >= 0.0);
     variable!(model, b, Bin);
@@ -946,7 +940,7 @@ fn borrowed_declarations_match_owned_snapshots_across_registries() {
 
 #[test]
 fn inactive_canonical_scalar_edits_preserve_the_source_until_reactivation() {
-    let model = Model::new("inactive source storage");
+    let model = Model::untyped("inactive source storage");
     variable!(model, x);
     let row = constraint!(model, row, x <= 2.0);
     model.set_constraint_active(row, false).unwrap();
@@ -982,43 +976,8 @@ fn inactive_canonical_scalar_edits_preserve_the_source_until_reactivation() {
 }
 
 #[test]
-fn fork_first_edits_detach_names_bounds_parameters_and_provenance() {
-    let model = Model::new("fork lifecycle");
-    variable!(model, 0.0 <= x <= 10.0);
-    param!(model, p = 2.0);
-    let row = constraint!(model, row, x <= p);
-    let snapshot = model.semantic_constraint(row).unwrap().unwrap();
-    let fork = model.fork();
-    let fork_row = fork.semantic_constraint_handle(row.id()).unwrap();
-    fork.fix_var(x.var_id().unwrap(), 4.0).unwrap();
-    fork.set_param_id(p.param_id().unwrap(), 8.0).unwrap();
-    fork.set_constraint_origin(fork_row.id(), ConstraintOrigin::Range("fork range".into()));
-    variable!(fork, y >= 0.0);
-    constraint!(fork, added, y <= 3.0);
-
-    assert_eq!(model.resolved_variables()[0].ub, 10.0);
-    assert_eq!(model.param_value_of(p).unwrap(), Some(2.0));
-    assert!(!model.contains_constraint_name("added"));
-    assert!(matches!(snapshot.origin, ConstraintOrigin::Declared));
-    assert!(matches!(
-        model.semantic_constraint(row).unwrap().unwrap().origin,
-        ConstraintOrigin::Declared
-    ));
-    assert!(matches!(
-        fork.semantic_constraint(fork_row).unwrap().unwrap().origin,
-        ConstraintOrigin::Range(_)
-    ));
-
-    // Forking is also valid while a caller holds read guards over source storage.
-    let views = model.semantic_constraints_ref();
-    let guarded_fork = model.fork();
-    assert_eq!(guarded_fork.num_constraints(), views.len());
-    assert_eq!(guarded_fork.semantic_constraints()[0].pair.function.model_id(), guarded_fork.id());
-}
-
-#[test]
 fn range_registration_preserves_static_and_dynamic_function_identities() {
-    let model = Model::new("range signatures");
+    let model = Model::untyped("range signatures");
     variable!(model, x);
     model.__add_range("static", x, 1.0, 2.0);
     model.__add_range("dynamic", x.as_dynamic(), 1.0, 2.0);
@@ -1033,104 +992,6 @@ fn range_registration_preserves_static_and_dynamic_function_identities() {
         updated.pair.function.downcast_ref::<AnyScalarFunctionData>().unwrap().class,
         oximo_expr::ExprClass::Quadratic
     );
-}
-
-#[test]
-fn indexed_interval_provenance_survives_mixed_registration_and_fork_edits() {
-    rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap().install(|| {
-        for cone_first in [false, true] {
-            let model = Model::new("indexed interval provenance");
-            variable!(model, x);
-            if cone_first {
-                model.add_soc_constraint("cone", [x], x + 4.0);
-            } else {
-                constraint!(model, prior, x >= 0.0);
-            }
-
-            model.__add_range_constraints_over("bands", &Set::range(0..1024), |i: usize| {
-                (x + 1.0, 0.0, f64::from(u32::try_from(i).unwrap()) + 2.0)
-            });
-            let fork = model.fork();
-
-            for i in [0, 511, 1023] {
-                let name = format!("bands[{i}]");
-                let source = model.constraint_handle(&name).unwrap();
-                let copied = fork.constraint_handle(&name).unwrap();
-                for (owner, handle) in [(&model, source), (&fork, copied)] {
-                    let record = owner.semantic_constraint(handle).unwrap().unwrap();
-                    assert!(matches!(
-                        record.origin,
-                        ConstraintOrigin::Range(ref range) if range.as_str() == name
-                    ));
-                    assert_eq!(record.pair.function.model_id(), owner.id());
-                    assert!(record.pair.function.signature().is::<ScalarFunctionData<Affine>>());
-                    assert!(record.pair.set.signature().is::<Interval>());
-                }
-
-                fork.set_constraint_origin(copied.id(), ConstraintOrigin::Declared);
-                assert!(matches!(
-                    model.semantic_constraint(source).unwrap().unwrap().origin,
-                    ConstraintOrigin::Range(ref range) if range.as_str() == name
-                ));
-                assert!(matches!(
-                    fork.semantic_constraint(copied).unwrap().unwrap().origin,
-                    ConstraintOrigin::Declared
-                ));
-            }
-        }
-    });
-}
-
-#[test]
-fn homogeneous_declarations_keep_identity_when_one_signature_or_origin_changes() {
-    let model = Model::new("homogeneous declarations");
-    variable!(model, x);
-    let rows: Vec<_> = (0..64)
-        .map(|i| {
-            model.add_constraint(
-                format!("row{i}"),
-                Constraint::new(x.as_dynamic().into_function(), LessThan(f64::from(i))),
-            )
-        })
-        .collect();
-    let fork = model.fork();
-
-    model.set_constraint_function(rows[31], x.square().as_dynamic().into_function()).unwrap();
-    let cone = model.add_soc_constraint("mixed registry", [x], x);
-    model.set_constraint_origin(rows[63].id(), ConstraintOrigin::Range("edited origin".into()));
-    assert_eq!(model.semantic_constraint(cone).unwrap().unwrap().id, cone.id());
-
-    for (i, row) in rows.iter().copied().enumerate() {
-        let source = model.semantic_constraint(row).unwrap().unwrap();
-        let previous = fork
-            .semantic_constraint(fork.semantic_constraint_handle(row.id()).unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(source.id, previous.id);
-        assert_eq!(source.name, previous.name);
-        assert_eq!(
-            source.pair.set.downcast_ref::<LessThan>().unwrap().0,
-            f64::from(u32::try_from(i).unwrap())
-        );
-        let function = source.pair.function.downcast_ref::<AnyScalarFunctionData>().unwrap();
-        assert_eq!(
-            function.class,
-            if i == 31 { oximo_expr::ExprClass::Quadratic } else { oximo_expr::ExprClass::Linear }
-        );
-        assert_eq!(
-            previous.pair.function.downcast_ref::<AnyScalarFunctionData>().unwrap().class,
-            oximo_expr::ExprClass::Linear
-        );
-        assert!(matches!(previous.origin, ConstraintOrigin::Declared));
-        assert_eq!(matches!(source.origin, ConstraintOrigin::Range(_)), i == 63);
-    }
-    let declarations = model.semantic_constraints_ref();
-    assert_eq!(
-        declarations.ids().take(64).collect::<Vec<_>>(),
-        rows.iter().map(|h| h.id()).collect::<Vec<_>>()
-    );
-    assert_eq!(declarations.ids().next_back(), Some(cone.id()));
-    assert_eq!(fork.num_constraints(), 64);
 }
 
 #[test]
@@ -1150,7 +1011,7 @@ fn custom_lowering_cannot_hide_invalid_source_bounds() {
         }
     }
 
-    let model = Model::new("source bound validation");
+    let model = Model::untyped("source bound validation");
     variable!(model, x);
     for value in [f64::NAN, f64::NEG_INFINITY] {
         assert!(
@@ -1197,7 +1058,7 @@ fn indicator_edits_can_change_nested_representations_without_losing_sources() {
         }
     }
 
-    let model = Model::new("nested source promotion");
+    let model = Model::untyped("nested source promotion");
     variable!(model, x);
     variable!(model, b, Bin);
     let row = model.add_indicator_constraint("row", b, true, x.le(2.0));
@@ -1298,7 +1159,7 @@ impl<'a> LowerConstraint<LessThan> for OptionalScalarLowering<'a> {
 fn batch_view_detection_inspects_extensions_after_worker_remapping() {
     for threads in [1, 6] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let model = Model::new("remapped optional views");
+            let model = Model::untyped("remapped optional views");
             variable!(model, x);
             model.__add_constraints_over("rows", &Set::range(0..1024), |i: usize| {
                 Constraint::new(
@@ -1344,7 +1205,7 @@ impl<'a> LowerConstraint<LessThan> for ScaledLowering<'a> {
 
 #[test]
 fn scalar_ir_conversions_preserve_sources_and_reject_unmapped_edits() {
-    let model = Model::new("scalar conversion provenance");
+    let model = Model::untyped("scalar conversion provenance");
     variable!(model, x);
     let first: oximo_core::function_set::AlgebraicConstraintIr =
         Constraint::new(ScaledLowering(x.into()), LessThan(2.0)).into_ir();
@@ -1377,7 +1238,7 @@ fn scalar_ir_conversions_preserve_sources_and_reject_unmapped_edits() {
 
 #[test]
 fn scalar_views_preserve_source_coordinates_and_inactive_bounds() {
-    let model = Model::new("scalar inspection");
+    let model = Model::untyped("scalar inspection");
     variable!(model, x);
     let direct = constraint!(model, direct, x <= 2.0);
     model.add_constraints([(
@@ -1395,7 +1256,7 @@ fn scalar_views_preserve_source_coordinates_and_inactive_bounds() {
         }
     }
 
-    let foreign = Model::new("foreign scalar inspection");
+    let foreign = Model::untyped("foreign scalar inspection");
     assert!(foreign.scalar_constraint_view(direct).is_err());
 }
 
@@ -1404,7 +1265,7 @@ fn alternative_scalar_lowerings_reject_edits_and_restore_their_exact_view() {
     for rows in [1, 1024] {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         pool.install(|| {
-            let model = Model::new("alternative lowering");
+            let model = Model::untyped("alternative lowering");
             variable!(model, x);
             if rows == 1 {
                 model.add_constraints([(
@@ -1470,7 +1331,7 @@ fn alternative_scalar_lowerings_reject_edits_and_restore_their_exact_view() {
 
 #[test]
 fn alternatively_lowered_indicator_consequents_reject_typed_edits() {
-    let model = Model::new("alternative indicator consequent");
+    let model = Model::untyped("alternative indicator consequent");
     variable!(model, x);
     variable!(model, enabled, Binary);
     let lowered: oximo_core::function_set::AlgebraicConstraintIr =

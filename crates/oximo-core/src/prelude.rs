@@ -1,7 +1,7 @@
 pub use crate::ModelError;
 pub use crate::constraint::{
-    AlgebraicConstraint, ConstraintHandle, ConstraintId, IntoRhs, RangeConstraintHandles,
-    RangeConstraintIds, Relate, Sense,
+    AffineRhs, AlgebraicConstraint, ConstantRhs, ConstraintHandle, ConstraintId, ExpressionRhs,
+    IntoRhs, RangeConstraintHandles, RangeConstraintIds, Relate, Sense,
 };
 #[cfg(feature = "gdp")]
 pub use crate::display::{
@@ -33,8 +33,8 @@ pub use crate::indicator::{
     RangeIndicatorConstraintHandles, RangeIndicatorConstraintIds,
 };
 pub use crate::model::{
-    ConstraintRef, IndexedVarBuilder, Model, ModelConstraints, ModelKind, ModelParameterSnapshot,
-    ParameterDependencies, ParameterTarget, display_index_key,
+    ConstraintRef, IndexedVarBuilder, Model, ModelConstraints, ModelCore, ModelParameterSnapshot,
+    ModelSignature, ParameterDependencies, ParameterTarget, RetargetError, display_index_key,
 };
 pub use crate::objective::{Objective, ObjectiveSense};
 pub use crate::param::{Parameter, ParameterDeclarations};
@@ -49,7 +49,9 @@ pub use crate::soc::{
     RotatedSocConstraintHandle, SocConstraint, SocConstraintHandle, SocConstraintId, SocForm,
     SocHead, SocKind,
 };
-pub use crate::sos::{SosConstraint, SosConstraintHandle, SosConstraintId, SosMember, SosType};
+pub use crate::sos::{
+    SosConstraint, SosConstraintHandle, SosConstraintId, SosKind, SosMember, SosType,
+};
 pub use crate::sum::SumDomain;
 pub use crate::var::{Bound, IntoBound, ResolvedVariable, VarBuilder, Variable};
 pub use oximo_expr::{
@@ -68,11 +70,16 @@ pub use oximo_macros::{
 };
 
 pub use crate::function_set::{
-    AffineConstraintIr, AnyScalarFunction, Constraint, EqualTo, Function, FunctionInSet,
-    GreaterThan, Interval, IntoAffineConstraint, IntoAffineFunction, IntoFunction, LessThan,
-    LowerConstraint, RotatedSecondOrderCone, ScalarAffineFunction, ScalarDynamicFunction,
-    ScalarNonlinearFunction, ScalarQuadraticFunction, SecondOrderCone, Set as ConstraintSet,
-    SocMember, SocSet, VectorAffineFunction,
+    AffineConstraintIr, AnyScalarFunction, Binary, Constraint, EqualTo, Function, FunctionInSet,
+    GreaterThan, Integer, Interval, IntoAffineConstraint, IntoAffineFunction, IntoFunction,
+    LessThan, LowerConstraint, ObjectiveSet, RotatedSecondOrderCone, ScalarAffineFunction,
+    ScalarDynamicFunction, ScalarNonlinearFunction, ScalarQuadraticFunction, SecondOrderCone,
+    SemiContinuous, SemiInteger, Set as ConstraintSet, SingleVariable, SocMember, SocSet, Sos1,
+    Sos2, VectorAffineFunction,
+};
+pub use crate::target::{
+    CanApply, CheckedTarget, Covers, DynamicScalarSet, IsUntyped, SolverHandle, Supports,
+    SupportsAll, Target, Untyped,
 };
 pub use oximo_expr::{Affine, Constant, Degree, Dynamic, Nonlinear, Quadratic};
 
