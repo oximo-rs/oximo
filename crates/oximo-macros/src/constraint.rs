@@ -30,7 +30,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         return Err(syn::Error::new_spanned(extra, "unexpected trailing tokens in constraint!"));
     }
 
-    let root = oximo_root();
+    let root = oximo_root()?;
 
     let expanded = match second {
         None => register_anonymous(&model, build_relations(first, &root, &mut sums)?),

@@ -28,7 +28,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
     };
     let (trigger_tokens, consequent_tokens) = split_arrow(implication)?;
     let (trigger, active_value) = parse_trigger(trigger_tokens, &mut sums)?;
-    let root = oximo_root();
+    let root = oximo_root()?;
 
     if let Some(name_tokens) = name {
         if let Some(name_expr) = computed_name(&name_tokens) {

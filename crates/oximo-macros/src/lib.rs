@@ -16,6 +16,7 @@ mod index;
 mod indicator;
 mod objective;
 mod param;
+mod profile;
 mod psd;
 mod set;
 mod soc;
@@ -25,29 +26,38 @@ mod variable;
 
 use bind::{Binds, IndexBind};
 
-/// Resolve the path prefix used to reach `__macro_support`. Prefers the umbrella
-/// `oximo` crate (which re-exports the support module) and falls back to
-/// `oximo-core`.
-fn oximo_root() -> TokenStream2 {
-    fn to_path(found: &FoundCrate, fallback: &str) -> TokenStream2 {
-        let name = match found {
-            FoundCrate::Itself => fallback,
-            FoundCrate::Name(n) => n.as_str(),
-        };
-        let id = Ident::new(name, proc_macro2::Span::call_site());
-        quote!(::#id)
+/// The path of the first candidate crate the caller depends on.
+///
+/// Each candidate specifies a crate name and a path relative to its root.
+/// When expanded inside a candidate crate, the macro uses its library name.
+pub(crate) fn dependency_path(
+    candidates: &[(&str, TokenStream2)],
+    macro_name: &str,
+) -> syn::Result<TokenStream2> {
+    for (crate_name_text, suffix) in candidates {
+        if let Ok(found) = crate_name(crate_name_text) {
+            let name = match found {
+                FoundCrate::Itself => crate_name_text.replace('-', "_"),
+                FoundCrate::Name(name) => name,
+            };
+            let id = Ident::new(&name, proc_macro2::Span::call_site());
+            return Ok(quote!(::#id #suffix));
+        }
     }
+    let names: Vec<_> = candidates.iter().map(|(name, _)| format!("`{name}`")).collect();
+    Err(syn::Error::new(
+        proc_macro2::Span::call_site(),
+        format!("`{macro_name}` needs a dependency on one of {}", names.join(", ")),
+    ))
+}
 
-    if let Ok(found) = crate_name("oximo") {
-        return to_path(&found, "oximo");
-    }
-    if let Ok(found) = crate_name("oximo-core") {
-        return to_path(&found, "oximo_core");
-    }
-    if let Ok(found) = crate_name("oximo-gdp") {
-        return to_path(&found, "oximo_gdp");
-    }
-    quote!(::oximo_core)
+/// Resolve the path to `__macro_support` through `oximo`, `oximo-core`, or
+/// `oximo-gdp`.
+fn oximo_root() -> syn::Result<TokenStream2> {
+    dependency_path(
+        &[("oximo", quote!()), ("oximo-core", quote!()), ("oximo-gdp", quote!())],
+        "oximo macros",
+    )
 }
 
 /// `variable!(model, spec)`, declare a decision variable (or an indexed family)
@@ -371,6 +381,39 @@ pub fn symmetric_variable(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn psd_constraint(input: TokenStream) -> TokenStream {
     psd::constraint(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
+}
+
+/// Declare a backend's function-in-set support.
+///
+/// Generates the backend struct with a support table in its documentation,
+/// `Supports<F, S>` implementations, checks that declared reformulations emit
+/// supported pairs, `Backend::NAME`, and `Backend::static_profile()` for
+/// solve-time checks.
+///
+/// ```ignore
+/// oximo_solver::profile! {
+///     /// A linear solver.
+///     #[derive(Debug, Default, Clone, Copy)]
+///     pub struct MyLp;
+///
+///     name = "MyLp";
+///     ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+///     SingleVariable in [Integer, Binary] => native;
+///     Indicator in [IndicatorSet] => after(IndicatorBigM);
+///     operators = all;
+///     reject(|f| f.signature.has_psd(), "no PSD cones");
+/// }
+/// ```
+///
+/// Single identifiers refer to items in `oximo_core::target::vocabulary`.
+/// This includes functions, sets, conditions, and reformulations.
+/// Custom items must use paths, such as `self::MySet`.
+///
+/// Supported routes are `native`, `native_if(Condition)`,
+/// `after(Reformulation)`, and `native_if_else(Condition, Reformulation)`.
+#[proc_macro]
+pub fn profile(input: TokenStream) -> TokenStream {
+    profile::expand(input.into()).unwrap_or_else(syn::Error::into_compile_error).into()
 }
 
 #[cfg(test)]
