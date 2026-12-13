@@ -15,7 +15,7 @@ impl std::ops::Neg for Owned {
 }
 
 fn main() {
-    let m = Model::new("ordinary Rust arithmetic");
+    let m = Model::untyped("ordinary Rust arithmetic");
     variable!(m, x);
     objective!(m, Min, {
         let prefix = String::from("a");

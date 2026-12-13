@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::{GeneratedVarId, Model, ReformulationVarId, VarId};
+use crate::{GeneratedVarId, ModelCore, ReformulationVarId, VarId};
 
 /// A snapshot of generated variable, algebraic-row and SOC membership.
 ///
@@ -16,7 +16,7 @@ pub struct ReformulationProvenance {
 }
 
 impl ReformulationProvenance {
-    pub fn capture(model: &Model) -> Self {
+    pub fn capture(model: &ModelCore) -> Self {
         let mut variables = Vec::new();
         let mut rows = Vec::new();
         let mut soc_constraints = Vec::new();

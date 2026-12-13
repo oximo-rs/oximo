@@ -5,7 +5,7 @@ use oximo_core::prelude::*;
 fn main() {
     let escaped;
     {
-        let model = Model::new("temporary");
+        let model = Model::untyped("temporary");
         variable!(model, x);
         escaped = x;
     }

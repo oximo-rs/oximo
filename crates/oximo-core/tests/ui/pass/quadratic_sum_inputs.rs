@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let m = Model::new("quadratic inputs");
+    let m = Model::untyped("quadratic inputs");
     variable!(m, x[i in 0..2]);
     param!(m, p = 2.0);
     let affine = [x[0] + 1.0, x[1] + 2.0];

@@ -174,7 +174,7 @@ fn ref_keys_convert_for_index_sugar() {
 
 #[test]
 fn indexed_var_over_product_creates_named_scalars() {
-    let m = Model::new("net");
+    let m = Model::untyped("net");
     let plants = Set::strings(["seattle", "san-diego"]);
     let markets = Set::strings(["nyc", "chi", "topeka"]);
     let flow = m.__indexed_var("flow", &(&plants * &markets)).lb(0.0).build();
@@ -185,7 +185,7 @@ fn indexed_var_over_product_creates_named_scalars() {
 
 #[test]
 fn indexed_var_per_key_bounds() {
-    let m = Model::new("ub_by");
+    let m = Model::untyped("ub_by");
     let set = Set::range(0..3);
     let _x = m
         .__indexed_var("x", &set)
@@ -205,7 +205,7 @@ fn indexed_var_per_key_bounds() {
 
 #[test]
 fn indexed_var_tuple_indexing() {
-    let model = Model::new("idx");
+    let model = Model::untyped("idx");
     let rows = Set::range(0..2);
     let cols = Set::range(0..2);
     let x = model.__indexed_var("x", &(&rows * &cols)).lb(0.0).build();
@@ -220,7 +220,7 @@ fn indexed_var_tuple_indexing() {
 
 #[test]
 fn add_constraints_over_scalar_typed_closure() {
-    let m = Model::new("rule");
+    let m = Model::untyped("rule");
     let set = Set::range(0..3);
     let x = m.__indexed_var("x", &set).lb(0.0).build();
     m.__add_constraints_over("c", &set, |i: usize| (x[i]).le(10.0));
@@ -231,7 +231,7 @@ fn add_constraints_over_scalar_typed_closure() {
 
 #[test]
 fn add_constraints_over_tuple_set_typed_closure() {
-    let m = Model::new("rule_tup");
+    let m = Model::untyped("rule_tup");
     let rows = Set::range(0..2);
     let cols = Set::strings(["a", "b"]);
     let ij = &rows * &cols;
@@ -244,7 +244,7 @@ fn add_constraints_over_tuple_set_typed_closure() {
 
 #[test]
 fn add_constraints_over_indexes_by_value() {
-    let m = Model::new("rule_val");
+    let m = Model::untyped("rule_val");
     let set = Set::range(0..2);
     let x = m.__indexed_var("x", &set).lb(0.0).build();
     m.__add_constraints_over("c", &set, |i: usize| (x[i]).le(1.0));
@@ -286,7 +286,7 @@ fn lb_by_ub_by_override_binary_defaults() {
     // binary() sets lb=0, ub=1 for all keys.
     // lb_by/ub_by must win per-key: key 0 fixed to 1, key 2 fixed to 0,
     // key 1 left as free binary (lb=0, ub=1).
-    let m = Model::new("fix");
+    let m = Model::untyped("fix");
     let set = Set::range(0..3);
     let _x = m
         .__indexed_var("x", &set)

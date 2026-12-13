@@ -22,7 +22,7 @@ impl<'a> LowerConstraint<LessThan> for MustNotLower<'a> {
 fn direct_macro_bulk_and_indexed_registration_never_invoke_alternative_lowering() {
     for threads in [1, 6] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let m = Model::new("one registration contract");
+            let m = Model::untyped("one registration contract");
             variable!(m, x);
             let input = || Constraint::new(MustNotLower(x.into()), LessThan(2.0));
             let direct = m.add_constraint("direct", input());
@@ -80,7 +80,7 @@ impl FunctionInSet<LessThan> for ScalarView {}
 #[test]
 fn indexed_registration_accepts_owned_functions_without_a_lowering_and_remaps_roots() {
     rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap().install(|| {
-        let m = Model::new("owned scalar representations");
+        let m = Model::untyped("owned scalar representations");
         variable!(m, x);
         let rows = m.__add_constraints_over("rows", &Set::range(0..1024), |i: usize| {
             let expression = x + f64::from(u32::try_from(i).unwrap());
@@ -101,9 +101,9 @@ fn indexed_registration_accepts_owned_functions_without_a_lowering_and_remaps_ro
 #[test]
 fn owned_scalar_inputs_reject_foreign_and_missing_roots_before_registration() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    let m = Model::new("invalid scalar roots");
+    let m = Model::untyped("invalid scalar roots");
     variable!(m, x);
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     for function in [
         ScalarView { model: foreign.id(), root: x.id() },
         ScalarView { model: m.id(), root: ExprId(u32::MAX) },
@@ -127,7 +127,7 @@ fn owned_scalar_inputs_reject_foreign_and_missing_roots_before_registration() {
 #[cfg(feature = "gdp")]
 #[test]
 fn conditional_registration_uses_the_declared_representation() {
-    let m = Model::new("conditional scalar semantics");
+    let m = Model::untyped("conditional scalar semantics");
     variable!(m, x);
     let branch = m.add_boolean("branch");
     branch.context().add_constraint("row", Constraint::new(MustNotLower(x.into()), LessThan(2.0)));
@@ -158,10 +158,10 @@ impl<'a> IntoAffineFunction<'a> for ScalarViewFunction<'a> {
 #[test]
 fn indicators_preserve_the_declared_function_and_check_its_ownership() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    let m = Model::new("indicator semantics");
+    let m = Model::untyped("indicator semantics");
     variable!(m, x);
     variable!(m, enabled, Binary);
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     let input =
         |owner| Constraint::new(ScalarViewFunction { expression: x.into(), owner }, LessThan(2.0));
     assert!(

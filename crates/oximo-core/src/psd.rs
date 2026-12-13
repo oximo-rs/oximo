@@ -10,20 +10,18 @@
 //! ```
 //! use oximo_core::prelude::*;
 //!
-//! let model = Model::new("minimum trace");
+//! let model = Model::untyped("minimum trace");
 //! let x = model.add_symmetric_variable("X", 2);
 //! let positivity = psd_constraint!(model, positivity, &x);
 //! constraint!(model, x[0, 1] == 1.0);
 //! objective!(model, Min, x.trace());
 //! assert_eq!(model.num_variables(), 3);
 //! assert_eq!(x[(0, 1)].var_id(), x[(1, 0)].var_id());
-//! assert_eq!(model.kind(), ModelKind::SDP);
 //! model.set_psd_active(positivity, false).unwrap();
-//! assert_eq!(model.kind(), ModelKind::LP);
 //! ```
 //!
 //! [`crate::symmetric_variable!`] is equivalent to declaring the matrix with
-//! [`Model::add_symmetric_variable`]. Its independent entries are free continuous
+//! [`Model::add_symmetric_variable`](crate::ModelCore::add_symmetric_variable). Its independent entries are free continuous
 //! scalar variables. [`crate::psd_constraint!`] accepts anonymous, named,
 //! computed-name and indexed-family forms. Indexed registration validates the
 //! entire family before merging worker expressions and adding constraints.
@@ -43,7 +41,7 @@ use smol_str::SmolStr;
 use crate::function_set::{
     ConstraintIr, Function, FunctionInSet, IntoAffineFunction, LowerConstraint, Set,
 };
-use crate::{Model, SymmetricMatrix};
+use crate::{ModelCore, SymmetricMatrix};
 
 /// The mathematical cone of real symmetric PSD matrices.
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +108,7 @@ numeric_entries!(f64, f32, i32, u32);
 
 /// Convert an explicitly symmetric matrix into a checked symbolic affine function.
 pub trait IntoSymmetricAffineFunction<'a> {
-    fn into_symmetric_affine_function(self, model: &'a Model) -> SymmetricAffineFunction<'a>
+    fn into_symmetric_affine_function(self, model: &'a ModelCore) -> SymmetricAffineFunction<'a>
     where
         Self: Sized,
     {
@@ -155,7 +153,7 @@ pub struct PsdConstraintIr<'a>(pub(crate) SymmetricAffineFunction<'a>);
 impl crate::function_set::sealed::Sealed for PsdConstraintIr<'_> {}
 impl ConstraintIr for PsdConstraintIr<'_> {
     type Handle = PsdConstraintHandle;
-    fn register(self, model: &Model, name: SmolStr) -> Self::Handle {
+    fn register(self, model: &ModelCore, name: SmolStr) -> Self::Handle {
         model.register_psd_ir(name, self)
     }
 }

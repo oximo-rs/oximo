@@ -12,7 +12,7 @@ impl<'a> std::ops::Add<Expr<'a, Quadratic>> for &Offset<'a> {
 }
 
 fn main() {
-    let m = Model::new("unfused temporaries");
+    let m = Model::untyped("unfused temporaries");
     variable!(m, x);
     let _: Expr<'_, Quadratic> = sum!(m, &Offset(1.0 * x) + x * x for _i in 0..1);
     let _: Expr<'_, Quadratic> = sum!(m, &Offset(1.0 * x) + x * x - x for _i in 0..1);

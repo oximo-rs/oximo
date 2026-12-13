@@ -2,7 +2,6 @@ use oximo_expr::VarId;
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use smol_str::SmolStr;
 
-use crate::model::Model;
 use crate::reformulation::{
     ReformulatedModel, ReformulationError, SosReformulationArtifacts, SosReformulationOptions,
 };
@@ -14,6 +13,51 @@ pub enum SosType {
     Sos1,
     /// At most two adjacent (by weight) members may be nonzero.
     Sos2,
+}
+
+/// The kind of an SOS constraint, either a runtime [`SosType`] or the typed
+/// [`Sos1`](crate::Sos1) and [`Sos2`](crate::Sos2) sets.
+///
+/// Typed targets must support `VariableVector`-in-the corresponding set.
+/// Runtime [`SosType`] targets must support
+/// `VariableVector`-in-[`SpecialOrderedSet`](crate::SpecialOrderedSet).
+pub trait SosKind: Copy + 'static + sealed::Sealed {
+    /// The set a typed target must support with `VariableVector`.
+    type Set: 'static;
+
+    /// The kind registered on the model.
+    fn sos_type(self) -> SosType;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::SosType {}
+    impl Sealed for crate::Sos1 {}
+    impl Sealed for crate::Sos2 {}
+}
+
+impl SosKind for SosType {
+    type Set = crate::SpecialOrderedSet;
+
+    fn sos_type(self) -> SosType {
+        self
+    }
+}
+
+impl SosKind for crate::Sos1 {
+    type Set = crate::Sos1;
+
+    fn sos_type(self) -> SosType {
+        SosType::Sos1
+    }
+}
+
+impl SosKind for crate::Sos2 {
+    type Set = crate::Sos2;
+
+    fn sos_type(self) -> SosType {
+        SosType::Sos2
+    }
 }
 
 impl SosType {
@@ -55,22 +99,28 @@ pub type SosConstraintHandle =
 impl SosConstraintHandle {
     /// # Errors
     /// Returns an ownership or reformulation error before changing the model.
-    pub fn to_reformulated_model(
+    pub fn to_reformulated_model<T>(
         self,
-        model: &Model,
+        model: &crate::Model<T>,
         options: SosReformulationOptions,
-    ) -> Result<ReformulatedModel, ReformulationError> {
+    ) -> Result<ReformulatedModel<T>, ReformulationError>
+    where
+        T: crate::target::CanApply<crate::target::reformulations::SosBinary>,
+    {
         model.ensure_model_id(self.model_id())?;
         model.to_reformulated_sos_constraint_model(self.sos_id(), options)
     }
 
     /// # Errors
     /// Returns an ownership or reformulation error before changing the model.
-    pub fn reformulate(
+    pub fn reformulate<T>(
         self,
-        model: &Model,
+        model: &crate::Model<T>,
         options: SosReformulationOptions,
-    ) -> Result<Option<SosReformulationArtifacts>, ReformulationError> {
+    ) -> Result<Option<SosReformulationArtifacts>, ReformulationError>
+    where
+        T: crate::target::CanApply<crate::target::reformulations::SosBinary>,
+    {
         model.ensure_model_id(self.model_id())?;
         model.reformulate_sos_constraint(self.sos_id(), options)
     }

@@ -13,7 +13,7 @@ fn value<D: Degree>(expr: &Expr<'_, D>, values: &[f64]) -> f64 {
 
 #[test]
 fn numeric_products_emit_one_node_in_both_orders() {
-    let m = Model::new("weighted");
+    let m = Model::untyped("weighted");
 
     variable!(m, x[i in 0..128]);
     let weights: Vec<_> = (0..128).map(|i| f64::from(i + 1)).collect();
@@ -37,7 +37,7 @@ fn numeric_products_emit_one_node_in_both_orders() {
 
 #[test]
 fn affine_owned_borrowed_and_temporary_inputs_use_the_builder() {
-    let m = Model::new("affine operands");
+    let m = Model::untyped("affine operands");
 
     variable!(m, x);
     let input = x + 3.0;
@@ -60,7 +60,7 @@ fn affine_owned_borrowed_and_temporary_inputs_use_the_builder() {
 
 #[test]
 fn function_returned_borrows_keep_their_temporary_owners_alive() {
-    let m = Model::new("temporary borrows through functions");
+    let m = Model::untyped("temporary borrows through functions");
 
     variable!(m, x);
     let left = sum!(m, 2.0 * std::convert::identity(&(x + 1.0)) for _i in 0..2);
@@ -121,7 +121,7 @@ fn custom_multiplication_runs_before_scrutinee_guards_drop() {
         }
     }
 
-    let m = Model::new("temporary guard order");
+    let m = Model::untyped("temporary guard order");
 
     variable!(m, x);
     let alive = Cell::new(false);
@@ -157,7 +157,7 @@ fn custom_inputs_keep_their_own_addition_in_fused_bodies() {
         }
     }
 
-    let m = Model::new("custom input addition");
+    let m = Model::untyped("custom input addition");
 
     variable!(m, x);
     let base = 1.0 * x;
@@ -195,7 +195,7 @@ fn flattened_callbacks_preserve_custom_input_conversion_and_drop_order() {
         }
     }
 
-    let m = Model::new("custom input conversion order");
+    let m = Model::untyped("custom input conversion order");
 
     variable!(m, x);
     let events = RefCell::new(Vec::new());
@@ -248,7 +248,7 @@ fn flattened_callbacks_own_noncopy_keys_until_before_input_conversion() {
         }
     }
 
-    let m = Model::new("owned index keys");
+    let m = Model::untyped("owned index keys");
 
     variable!(m, x);
     let events = Events::new(Vec::new());
@@ -319,7 +319,7 @@ fn capacity_hints_preserve_temporary_domains_and_noncopy_outer_keys() {
         }
     }
 
-    let m = Model::new("capacity hint lifetimes");
+    let m = Model::untyped("capacity hint lifetimes");
 
     variable!(m, x);
     let events = Events::new(Vec::new());
@@ -350,7 +350,7 @@ fn capacity_hints_preserve_temporary_domains_and_noncopy_outer_keys() {
 
 #[test]
 fn capacity_planning_keeps_dependent_domains_lazy_and_evaluated_once() {
-    let m = Model::new("dependent capacity hints");
+    let m = Model::untyped("dependent capacity hints");
 
     variable!(m, x);
     let domains = RefCell::new(Vec::new());
@@ -379,7 +379,7 @@ fn capacity_planning_keeps_dependent_domains_lazy_and_evaluated_once() {
 
 #[test]
 fn local_loop_exits_in_inner_domains_keep_sum_lowering_flat() {
-    let m = Model::new("local loop exits in sum domains");
+    let m = Model::untyped("local loop exits in sum domains");
     variable!(m, x);
     let unanchored = sum!(2.0 * x for i in 0..3, _j in {
         let mut length = 0;
@@ -416,7 +416,7 @@ fn local_loop_exits_in_inner_domains_keep_sum_lowering_flat() {
 
 #[test]
 fn multiple_indices_share_one_accumulator_and_skip_empty_inner_domains() {
-    let m = Model::new("flat multi-index sum");
+    let m = Model::untyped("flat multi-index sum");
 
     variable!(m, x[j in 0..3]);
     let before = m.__sum_context().__node_count();
@@ -448,7 +448,7 @@ fn multiple_indices_share_one_accumulator_and_skip_empty_inner_domains() {
 
 #[test]
 fn multi_index_callback_returns_and_domain_returns_keep_their_scope() {
-    let m = Model::new("multi-index returns");
+    let m = Model::untyped("multi-index returns");
 
     variable!(m, x);
     let local = sum!(m, ({ if j == 1 { return 3.0 * x; } 2.0 }) * x
@@ -478,7 +478,7 @@ fn typed_weighted_terms_make_generic_rounding_explicit() {
         sum!(m, weighted_term(weights[i], &input) for i in 0..weights.len())
     }
 
-    let m = Model::new("generic rounding");
+    let m = Model::untyped("generic rounding");
 
     variable!(m, x);
     let weights = [0.1, 0.2];
@@ -499,7 +499,7 @@ fn typed_weighted_terms_make_generic_rounding_explicit() {
 
 #[test]
 fn constants_keep_their_static_degree_and_parameters_stay_live() {
-    let m = Model::new("symbolic");
+    let m = Model::untyped("symbolic");
     variable!(m, x);
     param!(m, p = 2.0);
     let constant: Expr<'_, Constant> = sum!(m, 3.0 * p for _i in 0..2);
@@ -517,7 +517,7 @@ fn constants_keep_their_static_degree_and_parameters_stay_live() {
 
 #[test]
 fn fused_numeric_rules_match_manual_builder() {
-    let m = Model::new("numeric rules");
+    let m = Model::untyped("numeric rules");
 
     variable!(m, x);
     for weights in [
@@ -541,7 +541,7 @@ fn fused_numeric_rules_match_manual_builder() {
 
 #[test]
 fn unfused_retains_product_nodes_and_nested_sum_grouping() {
-    let m = Model::new("preserve");
+    let m = Model::untyped("preserve");
 
     variable!(m, x);
     let weights = [1e16, 1.0, -1e16];
@@ -573,7 +573,7 @@ fn unfused_retains_product_nodes_and_nested_sum_grouping() {
 
 #[test]
 fn filters_domains_contexts_and_empty_sums_work() {
-    let m = Model::new("domains");
+    let m = Model::untyped("domains");
 
     variable!(m, x[i in 0..3]);
     let selected = sum!(m, 2 * x[j] for i in 0..3, j in 0..i if j % 2 == 0);
@@ -598,7 +598,7 @@ fn filters_domains_contexts_and_empty_sums_work() {
 
 #[test]
 fn operands_execute_once_in_order_and_do_not_capture_generated_names() {
-    let m = Model::new("evaluation order");
+    let m = Model::untyped("evaluation order");
 
     variable!(m, x);
     let visited = RefCell::new(Vec::new());
@@ -645,7 +645,7 @@ fn custom_noncopy_products_and_generic_products_keep_mul() {
         sum!(m, weight.take().unwrap() * x for _i in 0..1)
     }
 
-    let m = Model::new("custom");
+    let m = Model::untyped("custom");
 
     variable!(m, x);
     let calls = RefCell::new(Vec::new());
@@ -665,7 +665,7 @@ fn ordinary_inner_products_keep_array_to_slice_rhs_coercions() {
         }
     }
 
-    let m = Model::new("coercing product operands");
+    let m = Model::untyped("coercing product operands");
     variable!(m, x);
     let weights = [2.0, 3.0];
     let reference = sum!(m, unfused: Scale(x) * &weights * x for _i in 0..2);
@@ -696,7 +696,7 @@ fn ordinary_inner_products_keep_array_to_slice_rhs_coercions() {
 
 #[test]
 fn non_affine_and_dynamic_products_remain_ordinary_expressions() {
-    let m = Model::new("fallback");
+    let m = Model::untyped("fallback");
 
     variable!(m, x);
     let quadratic: Expr<'_, Quadratic> = sum!(m, 2.0 * x.square() for _i in 0..2);
@@ -709,8 +709,8 @@ fn non_affine_and_dynamic_products_remain_ordinary_expressions() {
 
 #[test]
 fn foreign_products_finish_callbacks_before_rejection() {
-    let m = Model::new("local");
-    let other = Model::new("foreign");
+    let m = Model::untyped("local");
+    let other = Model::untyped("foreign");
 
     variable!(m, x);
     variable!(other, y);
@@ -746,7 +746,7 @@ fn foreign_products_finish_callbacks_before_rejection() {
 
 #[test]
 fn callback_returns_keep_the_original_expression_type() {
-    let m = Model::new("returns");
+    let m = Model::untyped("returns");
 
     variable!(m, x);
     let total = sum!(m, ({ if i == 1 { return 3.0 * x; } 2.0 }) * x for i in 0..3);
@@ -767,7 +767,7 @@ fn callback_returns_keep_the_original_expression_type() {
 
 #[test]
 fn unfused_is_scoped_and_reaches_nested_domains() {
-    let m = Model::new("preserve scope");
+    let m = Model::untyped("preserve scope");
 
     variable!(m, x);
     objective!(m, Min, {
@@ -799,7 +799,7 @@ fn unfused_is_scoped_and_reaches_nested_domains() {
 fn weighted_sums_work_in_serial_and_parallel_arena_forks() {
     for threads in [1, 4] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let m = Model::new("forks");
+            let m = Model::untyped("forks");
 
             variable!(m, x[j in 0..4]);
             constraint!(m, rows[i in 0..1024], sum!(2.0 * x[j] for j in 0..i % 5) <= 10.0);

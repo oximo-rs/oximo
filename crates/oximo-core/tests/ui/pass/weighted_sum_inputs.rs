@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let m = Model::new("weighted input types");
+    let m = Model::untyped("weighted input types");
     variable!(m, x);
     param!(m, p = 2.0);
     let weights = [1.0, 2.0];

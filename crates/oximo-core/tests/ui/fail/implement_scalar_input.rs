@@ -13,7 +13,7 @@ impl ScalarConstraintInput for ForgedSoc<'_> {
 }
 
 fn main() {
-    let model = Model::new("forged SOC handle");
+    let model = Model::untyped("forged SOC handle");
     variable!(model, x);
     let handle: SocConstraintHandle = model.__add_constraint("forged", ForgedSoc(x.le(1.0)));
     let _ = handle.soc_id();

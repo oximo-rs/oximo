@@ -13,7 +13,7 @@ fn empty_domains_and_filters_do_not_evaluate_the_body() {
     fn forbidden<'a>() -> Expr<'a> {
         panic!("empty sum body must not run");
     }
-    let m = Model::new("empty");
+    let m = Model::untyped("empty");
     let empty: &[usize] = &[];
     let terms = [
         sum!(m, forbidden() for _i in 0..0),
@@ -28,8 +28,8 @@ fn empty_domains_and_filters_do_not_evaluate_the_body() {
 
 #[test]
 fn anchored_sums_reject_foreign_terms_before_emitting_nodes() {
-    let m = Model::new("local");
-    let other = Model::new("foreign");
+    let m = Model::untyped("local");
+    let other = Model::untyped("foreign");
     variable!(m, x);
     variable!(other, y);
     for filtered in [false, true] {
@@ -57,7 +57,7 @@ fn anchored_sums_reject_foreign_terms_before_emitting_nodes() {
 
 #[test]
 fn generated_identifiers_do_not_capture_caller_bindings() {
-    let m = Model::new("hygiene");
+    let m = Model::untyped("hygiene");
     variable!(m, x);
     let __oximo_sum_model = x;
     let __terms = x;
@@ -73,7 +73,7 @@ fn generated_identifiers_do_not_capture_caller_bindings() {
 
 #[test]
 fn nested_and_multi_index_sums_inherit_the_anchor() {
-    let m = Model::new("nested");
+    let m = Model::untyped("nested");
     variable!(m, x[j in 0..3]);
     let flat = sum!(m, x[j] for i in 0..4, j in 0..i);
     let nested = sum!(m, sum!(x[j] for j in 0..i) for i in 0..4);
@@ -88,7 +88,7 @@ fn nested_and_multi_index_sums_inherit_the_anchor() {
 
 #[test]
 fn model_macros_supply_context_including_qualified_sums() {
-    let m = Model::new("implicit");
+    let m = Model::untyped("implicit");
     variable!(m, x);
     let named = constraint!(m, named, sum!(x for _i in 0..0) <= 3.0);
     let anonymous = constraint!(m, sum!(x for i in 0..2 if i > 10) == 0.0);
@@ -110,7 +110,7 @@ fn model_macros_supply_context_including_qualified_sums() {
 fn indexed_sums_work_with_serial_and_parallel_arena_forks() {
     for threads in [1, 4] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let m = Model::new("families");
+            let m = Model::untyped("families");
             variable!(m, x[j in 0..3]);
             let alias = &m;
             let implicit = constraint!(m, implicit[i in 0..1024],
@@ -147,7 +147,7 @@ fn indexed_sums_work_with_serial_and_parallel_arena_forks() {
 
 #[test]
 fn model_expressions_are_evaluated_once_and_bodies_keep_order() {
-    let m = Model::new("evaluation_order");
+    let m = Model::untyped("evaluation_order");
     variable!(m, x);
     let calls = Cell::new(0);
     let get_model = || {
@@ -167,8 +167,8 @@ fn model_expressions_are_evaluated_once_and_bodies_keep_order() {
 
 #[test]
 fn explicit_model_anchors_respect_local_shadowing() {
-    let m = Model::new("outer");
-    let other = Model::new("inner");
+    let m = Model::untyped("outer");
+    let other = Model::untyped("inner");
     variable!(m, x);
     variable!(other, y);
     let inner_owned_by_other = Cell::new(false);
@@ -189,7 +189,7 @@ fn explicit_model_anchors_respect_local_shadowing() {
 
 #[test]
 fn pattern_bindings_do_not_shadow_let_initializers_or_for_iterators() {
-    let m = Model::new("pattern_scope");
+    let m = Model::untyped("pattern_scope");
     variable!(m, x);
 
     let total = sum!(m, {

@@ -7,7 +7,7 @@ use oximo_expr::ModelError;
 use super::benchmark_support::{IndexedPhase, PhaseTimer};
 use super::constraints::{PendingConstraint, PendingOrigin, PendingSoc, PendingSos};
 use super::variables::{PendingParam, PendingVar};
-use super::{Model, arena_key, assert_expr_arena, validate_batch_names};
+use super::{ModelCore, arena_key, assert_expr_arena, validate_batch_names};
 use crate::constraint::{ConstraintHandle, IntoRhs, RangeConstraintHandles, Relate};
 use crate::domain::Domain;
 use crate::function_set::{
@@ -115,11 +115,11 @@ fn prepare_soc<'a, A: IntoAffineFunction<'a>, B: crate::function_set::SocHeadInp
     PendingSoc::new(name, terms, bound, arena)
 }
 
-impl Model {
+impl ModelCore {
     /// Macro-facing entry point backing the indexed form of the `variable!`
     /// macro. Not part of the stable public API.
     #[doc(hidden)]
-    pub fn __indexed_var<'a, K>(
+    pub(crate) fn __untyped_indexed_var<'a, K>(
         &'a self,
         name: impl Into<String>,
         set: &Set<K>,
@@ -135,6 +135,7 @@ impl Model {
             domain: Domain::Real,
             parallel: None,
             _k: PhantomData,
+            _t: PhantomData,
         }
     }
 
@@ -238,7 +239,7 @@ impl Model {
     /// (any [`FromIndexKey`]: `i64`, `i32`, `usize`, `String`, raw `IndexKey`, or
     /// tuples up to arity 4). Not part of the stable public API.
     #[doc(hidden)]
-    pub fn __add_constraints_over<'a, K, F, C>(
+    pub(crate) fn __untyped_add_constraints_over<'a, K, F, C>(
         &'a self,
         name_prefix: &str,
         set: &Set<K>,
@@ -274,7 +275,7 @@ impl Model {
             for key in &keys {
                 let constraint = rule(K::from_key_ref(*key));
                 let name: SmolStr = format_index_name_small(name_prefix, key);
-                let handle = self.__add_constraint(name, constraint);
+                let handle = self.__core_add_constraint(name, constraint);
                 ids.push(ConstraintHandle::new(handle.id(), self.id()));
             }
             return IndexedConstraint::new(set.data(), ids);
@@ -350,7 +351,7 @@ impl Model {
     /// Macro-facing entry point for a two-sided range family. Each key maps to
     /// one interval row or separate lower/upper rows (see [`Self::__add_range`]).
     #[doc(hidden)]
-    pub fn __add_range_constraints_over<
+    pub(crate) fn __untyped_add_range_constraints_over<
         'a,
         K,
         B1,
@@ -404,7 +405,12 @@ impl Model {
             for key in &keys {
                 let (mid, lo, hi) = rule(K::from_key_ref(*key));
                 self.assert_expr_belongs(mid.as_expression());
-                ids.push(self.__add_range(&format_index_name_small(name, key), mid, lo, hi));
+                ids.push(self.__untyped_add_range(
+                    &format_index_name_small(name, key),
+                    mid,
+                    lo,
+                    hi,
+                ));
             }
             return IndexedRangeConstraint::new(set.data(), ids);
         }
@@ -501,8 +507,12 @@ impl Model {
 
     /// Transactional indexed PSD registration with deterministic worker arena remapping.
     #[doc(hidden)]
-    pub fn __add_psd_constraints_over<'a, K, M, F>(&'a self, prefix: &str, set: &Set<K>, rule: F)
-    where
+    pub(crate) fn __untyped_add_psd_constraints_over<'a, K, M, F>(
+        &'a self,
+        prefix: &str,
+        set: &Set<K>,
+        rule: F,
+    ) where
         K: FromIndexKey,
         M: IntoSymmetricAffineFunction<'a>,
         F: Fn(K) -> M + Send + Sync,
@@ -571,7 +581,7 @@ impl Model {
                 names.insert(name, id);
             }
         }
-        self.invalidate_kind();
+        self.invalidate_signature();
     }
 
     /// Macro-facing entry point backing the indexed-family form of the
@@ -579,7 +589,7 @@ impl Model {
     /// closure returns the cone's `(terms, bound)` pair for each typed key.
     /// Not part of the stable public API.
     #[doc(hidden)]
-    pub fn __add_soc_constraints_over<
+    pub(crate) fn __untyped_add_soc_constraints_over<
         'a,
         K,
         T,
@@ -626,7 +636,7 @@ impl Model {
             for key in &keys {
                 let name: SmolStr = format_index_name_small(name_prefix, key);
                 let (terms, bound) = rule(K::from_key_ref(*key));
-                self.__add_soc_constraint_head(name, terms, bound);
+                self.__untyped_add_soc_constraint_head(name, terms, bound);
             }
             return;
         }
@@ -745,7 +755,7 @@ impl Model {
     }
 
     #[doc(hidden)]
-    pub fn __add_sos_constraints_over<'a, K, T, F, E: ExprInput<'a>>(
+    pub(crate) fn __untyped_add_sos_constraints_over<'a, K, T, F, E: ExprInput<'a>>(
         &'a self,
         name_prefix: &str,
         set: &Set<K>,
@@ -790,7 +800,7 @@ impl Model {
     }
 
     #[doc(hidden)]
-    pub fn __add_sos_constraints_over_auto_weights<'a, K, T, F, E: ExprInput<'a>>(
+    pub(crate) fn __untyped_add_sos_constraints_over_auto_weights<'a, K, T, F, E: ExprInput<'a>>(
         &'a self,
         name_prefix: &str,
         set: &Set<K>,
@@ -840,7 +850,7 @@ impl Model {
     }
 
     #[doc(hidden)]
-    pub fn __add_indicator_constraints_over<'a, K, F, C, E: ExprInput<'a>>(
+    pub(crate) fn __untyped_add_indicator_constraints_over<'a, K, F, C, E: ExprInput<'a>>(
         &'a self,
         prefix: &str,
         set: &Set<K>,
@@ -875,7 +885,7 @@ impl Model {
     }
 
     #[doc(hidden)]
-    pub fn __add_indicator_ranges_over<
+    pub(crate) fn __untyped_add_indicator_ranges_over<
         'a,
         K,
         B1,
@@ -891,8 +901,8 @@ impl Model {
     ) -> IndexedRangeIndicatorConstraint<K>
     where
         K: FromIndexKey,
-        B1: IntoRhs<'a>,
-        B2: IntoRhs<'a>,
+        B1: crate::constraint::AffineRhs<'a>,
+        B2: crate::constraint::AffineRhs<'a>,
         F: Fn(K) -> (T, bool, E, B1, B2),
     {
         set.data().assert_distinct_keys();
@@ -901,7 +911,7 @@ impl Model {
         let mut row_counts = Vec::with_capacity(keys.len());
         for key in &keys {
             let (trigger, value, mid, lo, hi) = rule(K::from_key_ref(*key));
-            let mid = mid.into_affine_function().expression().as_dynamic();
+            let mid = mid.into_affine_function().expression();
             self.assert_expr_belongs(&mid);
             let trigger = self.indicator_trigger(trigger.into_expression().into_dynamic());
             let name = format_index_name_small(prefix, key);
@@ -969,8 +979,8 @@ impl Model {
 type BoundFn<'a> = Box<dyn Fn(IndexKeyRef<'_>) -> Bound + Send + Sync + 'a>;
 
 #[must_use = "IndexedVarBuilder does nothing until you call .build()"]
-pub struct IndexedVarBuilder<'a, K = IndexKey> {
-    model: &'a Model,
+pub struct IndexedVarBuilder<'a, K = IndexKey, T: crate::Target = crate::Untyped> {
+    model: &'a ModelCore,
     base_name: String,
     set: std::sync::Arc<SetData>,
     lb: Bound,
@@ -980,9 +990,30 @@ pub struct IndexedVarBuilder<'a, K = IndexKey> {
     domain: Domain,
     parallel: Option<bool>,
     _k: PhantomData<fn() -> K>,
+    _t: PhantomData<fn() -> T>,
 }
 
-impl<'a, K> std::fmt::Debug for IndexedVarBuilder<'a, K> {
+impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
+    /// Reinterpret the builder for another target (used by typed models).
+    pub(crate) fn with_target<U: crate::Target>(self) -> IndexedVarBuilder<'a, K, U> {
+        let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, .. } = self;
+        IndexedVarBuilder {
+            model,
+            base_name,
+            set,
+            lb,
+            ub,
+            lb_by,
+            ub_by,
+            domain,
+            parallel,
+            _k: PhantomData,
+            _t: PhantomData,
+        }
+    }
+}
+
+impl<'a, K, T: crate::Target> std::fmt::Debug for IndexedVarBuilder<'a, K, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IndexedVarBuilder")
             .field("base_name", &self.base_name)
@@ -996,7 +1027,7 @@ impl<'a, K> std::fmt::Debug for IndexedVarBuilder<'a, K> {
     }
 }
 
-impl<'a, K> IndexedVarBuilder<'a, K> {
+impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
     /// # Panics
     /// Panics for a foreign handle or a composed bound expression.
     pub fn lb(mut self, v: impl IntoBound<'a>) -> Self {
@@ -1066,15 +1097,46 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
         }));
         self
     }
-    pub fn domain(mut self, d: Domain) -> Self {
+
+    /// Set a runtime [`Domain`], checked when solving. A runtime value has no
+    /// compile-time pair, so only untyped models accept it; typed models use
+    /// the typed setters such as `integer`.
+    pub fn domain(mut self, d: Domain) -> Self
+    where
+        T: crate::target::IsUntyped,
+    {
         self.domain = d;
         self
     }
-    pub fn integer(mut self) -> Self {
+    /// `SingleVariable`-in-[`Integer`](crate::Integer) for every member.
+    pub fn integer(mut self) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::Integer>,
+    {
         self.domain = Domain::Integer;
         self
     }
-    pub fn binary(mut self) -> Self {
+    /// `SingleVariable`-in-[`SemiContinuous`](crate::SemiContinuous) for every member.
+    pub fn semi_continuous(mut self, threshold: f64) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::SemiContinuous>,
+    {
+        self.domain = Domain::SemiContinuous { threshold };
+        self
+    }
+    /// `SingleVariable`-in-[`SemiInteger`](crate::SemiInteger) for every member.
+    pub fn semi_integer(mut self, threshold: f64) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::SemiInteger>,
+    {
+        self.domain = Domain::SemiInteger { threshold };
+        self
+    }
+    /// `SingleVariable`-in-[`Binary`](crate::Binary) for every member, with bounds `[0, 1]`.
+    pub fn binary(mut self) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::Binary>,
+    {
         self.domain = Domain::Binary;
         self.lb = Bound::Constant(0.0);
         self.ub = Bound::Constant(1.0);
@@ -1086,7 +1148,7 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
     /// # Panics
     /// Panics if a scalar variable name collides with one already registered.
     pub fn build(self) -> IndexedVar<'a, K> {
-        let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, _k } = self;
+        let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, _k, _t } = self;
         set.assert_distinct_keys();
         let len = set.len();
 
@@ -1104,7 +1166,7 @@ impl<'a, K> IndexedVarBuilder<'a, K> {
                     let lo = lb_by.as_ref().map_or(lb, |f| f(key));
                     let hi = ub_by.as_ref().map_or(ub, |f| f(key));
                     {
-                        let mut builder = model.__var(scalar_name);
+                        let mut builder = model.__untyped_var(scalar_name);
                         builder.lb = lo;
                         builder.ub = hi;
                         builder.domain(domain).build()
@@ -1174,7 +1236,7 @@ pub fn display_index_key(key: &IndexKey) -> String {
     IndexKeyRef::from(key).to_string()
 }
 
-impl Model {
+impl ModelCore {
     fn reserve_scalar_family(&self, count: usize) {
         self.constraints.borrow_mut().reserve(count);
         self.constraint_names_mut().reserve(count);

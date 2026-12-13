@@ -2,7 +2,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn declaration_snapshots_share_storage_and_detach_only_on_registry_writes() {
-    let model = Model::new("declaration snapshots");
+    let model = Model::untyped("declaration snapshots");
 
     param!(model, p = 2.0);
     let key = model.__update_key();
@@ -32,7 +32,7 @@ fn declaration_snapshots_share_storage_and_detach_only_on_registry_writes() {
 
 #[test]
 fn declaration_capture_remains_valid_while_the_registry_is_borrowed() {
-    let model = Model::new("borrowed declaration snapshot");
+    let model = Model::untyped("borrowed declaration snapshot");
 
     param!(model, _p = 2.0);
     let registry = model.parameters();
@@ -49,7 +49,7 @@ fn declaration_capture_remains_valid_while_the_registry_is_borrowed() {
 
 #[test]
 fn declaration_capture_during_a_read_borrow_keeps_already_shared_storage() {
-    let model = Model::new("shared borrowed declarations");
+    let model = Model::untyped("shared borrowed declarations");
 
     param!(model, _p = 2.0);
     let first = model.parameter_declarations();
@@ -69,7 +69,7 @@ fn declaration_capture_during_a_read_borrow_keeps_already_shared_storage() {
 
 #[test]
 fn declaration_prefix_checks_handle_shared_changed_and_missing_registries() {
-    let source = Model::new("prefix metadata");
+    let source = Model::untyped("prefix metadata");
 
     param!(source, _p = 2.0);
     let source_declarations = source.parameter_declarations();
@@ -80,16 +80,20 @@ fn declaration_prefix_checks_handle_shared_changed_and_missing_registries() {
     assert!(source_declarations.matches_prefix(&fork.parameter_declarations(), 1));
     assert!(!source_declarations.matches_prefix(&fork.parameter_declarations(), 2));
 
-    let unrelated = Model::new("different names");
+    let unrelated = Model::untyped("different names");
     param!(unrelated, _q = 2.0);
     assert!(!source_declarations.matches_prefix(&unrelated.parameter_declarations(), 1));
-    assert!(!source_declarations.matches_prefix(&Model::new("empty").parameter_declarations(), 1));
-    assert!(source_declarations.matches_prefix(&Model::new("empty").parameter_declarations(), 0));
+    assert!(
+        !source_declarations.matches_prefix(&Model::untyped("empty").parameter_declarations(), 1)
+    );
+    assert!(
+        source_declarations.matches_prefix(&Model::untyped("empty").parameter_declarations(), 0)
+    );
 }
 
 #[test]
 fn parameter_lineage_tracks_forks_siblings_and_indexed_family_boundaries() {
-    let root = Model::new("parameter lineage");
+    let root = Model::untyped("parameter lineage");
 
     param!(root, p[i in 0..600] = 2.0);
     let left = root.fork();
@@ -110,14 +114,14 @@ fn parameter_lineage_tracks_forks_siblings_and_indexed_family_boundaries() {
     root.set_param_idx(&p, 0, 7.0).unwrap();
     assert_eq!(root.shared_parameter_prefix(&right), Some(601));
     assert_eq!(left.shared_parameter_prefix(&left), Some(601));
-    assert_eq!(root.shared_parameter_prefix(&Model::new("independent")), None);
+    assert_eq!(root.shared_parameter_prefix(&Model::untyped("independent")), None);
     assert_eq!(root.param_value(root_later.param_id().unwrap()), 5.0);
     assert_eq!(left.param_value(later.param_id().unwrap()), 99.0);
 }
 
 #[test]
 fn dependencies_cover_objective_bounds_and_native_rows() {
-    let model = Model::new("parameter dependencies");
+    let model = Model::untyped("parameter dependencies");
     param!(model, objective_scale = 2.0);
     param!(model, row_scale = 3.0);
     param!(model, lower = 0.0);
@@ -167,7 +171,7 @@ fn dependencies_cover_objective_bounds_and_native_rows() {
 
 #[test]
 fn dependencies_cover_cones_and_indicators() {
-    let model = Model::new("cone dependencies");
+    let model = Model::untyped("cone dependencies");
     param!(model, soc_term = 2.0);
     param!(model, soc_bound = 3.0);
     param!(model, psd_entry = 4.0);
@@ -203,7 +207,7 @@ fn dependencies_cover_cones_and_indicators() {
 
 #[test]
 fn dependency_snapshot_is_not_live_across_structural_changes() {
-    let model = Model::new("snapshot dependencies");
+    let model = Model::untyped("snapshot dependencies");
     param!(model, first = 1.0);
     variable!(model, x);
     let first_row = constraint!(model, first_row, first * x <= 1.0);
@@ -227,7 +231,7 @@ fn dependency_snapshot_is_not_live_across_structural_changes() {
 
 #[test]
 fn changed_parameter_queries_filter_unaffected_targets() {
-    let model = Model::new("changed dependencies");
+    let model = Model::untyped("changed dependencies");
     param!(model, row_scale = 2.0);
     param!(model, unused = 3.0);
     variable!(model, x);
@@ -257,7 +261,7 @@ fn changed_parameter_queries_filter_unaffected_targets() {
 
 #[test]
 fn inactive_algebraic_rows_retain_dependencies_across_parameter_changes() {
-    let model = Model::new("inactive dependencies");
+    let model = Model::untyped("inactive dependencies");
     param!(model, p = 2.0);
     variable!(model, x);
     let row = constraint!(model, row, p * x <= 4.0);
@@ -301,7 +305,7 @@ impl<'a> LowerConstraint<LessThan> for ReplacedLowering<'a> {
 
 #[test]
 fn inactive_alternative_lowerings_keep_native_and_semantic_dependencies_distinct() {
-    let model = Model::new("inactive alternative dependencies");
+    let model = Model::untyped("inactive alternative dependencies");
     param!(model, declared_scale = 2.0);
     param!(model, native_scale = 3.0);
     variable!(model, x);
@@ -337,13 +341,13 @@ fn inactive_alternative_lowerings_keep_native_and_semantic_dependencies_distinct
 
 #[test]
 fn changed_queries_reject_foreign_snapshots_even_with_identical_values() {
-    let model = Model::new("snapshot owner");
+    let model = Model::untyped("snapshot owner");
     param!(model, p = 2.0);
     variable!(model, x);
     constraint!(model, row, p * x <= 4.0);
     let dependencies = model.parameter_dependencies();
     let local = model.parameter_snapshot();
-    let foreign_model = Model::new("foreign snapshot owner");
+    let foreign_model = Model::untyped("foreign snapshot owner");
     param!(foreign_model, foreign_p = 2.0);
     assert_eq!(p.param_id(), foreign_p.param_id());
     let foreign = foreign_model.parameter_snapshot();
@@ -361,7 +365,7 @@ fn changed_queries_reject_foreign_snapshots_even_with_identical_values() {
 #[test]
 fn model_parameter_snapshots_preserve_values_across_rebinding_append_and_drop() {
     let (saved, p_id, q_id, model_id) = {
-        let model = Model::new("saved values");
+        let model = Model::untyped("saved values");
         param!(model, p = 2.0);
         let saved = model.parameter_snapshot();
         p.set_param_value(3.0).unwrap();
@@ -375,7 +379,7 @@ fn model_parameter_snapshots_preserve_values_across_rebinding_append_and_drop() 
 
 #[test]
 fn long_parameter_chains_and_shared_roots_produce_complete_deduplicated_dependencies() {
-    let model = Model::new("long shared chain");
+    let model = Model::untyped("long shared chain");
     variable!(model, x);
     let mut root = x.as_dynamic();
     let mut parameters = Vec::new();
@@ -401,7 +405,7 @@ fn long_parameter_chains_and_shared_roots_produce_complete_deduplicated_dependen
 
 #[test]
 fn distinct_roots_sharing_different_prefixes_keep_complete_dependencies() {
-    let model = Model::new("shared prefixes");
+    let model = Model::untyped("shared prefixes");
     variable!(model, x);
     let mut root = x.as_dynamic();
     let mut parameters = Vec::new();
@@ -442,7 +446,7 @@ fn distinct_roots_sharing_different_prefixes_keep_complete_dependencies() {
 
 #[test]
 fn lazy_queries_preserve_encounter_order_and_deduplicate_large_fan_outs() {
-    let m = Model::new("dependency iteration");
+    let m = Model::untyped("dependency iteration");
 
     param!(m, first = 1.0);
     param!(m, second = 2.0);

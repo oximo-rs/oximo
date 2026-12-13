@@ -18,13 +18,13 @@ help: the following other types implement trait `IntoAffineMatrixEntry<'a>`
   | expression_entries!(Constant, Affine, oximo_expr::VariableDegree, oximo_expr::ParameterDegree);
   | ---------------------------------------------------------------------------------------------- in this macro invocation
   = note: required for `oximo_core::SymmetricMatrix<Expr<'_>>` to implement `IntoSymmetricAffineFunction<'_>`
-note: required by a bound in `model::indexed::<impl oximo_core::Model>::__add_psd_constraints_over`
- --> src/model/indexed.rs
+note: required by a bound in `oximo_core::Model::<T>::__add_psd_constraints_over`
+ --> src/model/typed.rs
   |
-  | impl Model {
+  | impl<T: Target> Model<T> {
 ...
   |     pub fn __add_psd_constraints_over<'a, K, M, F>(&'a self, prefix: &str, set: &Set<K>, rule: F)
 ...
   |         M: IntoSymmetricAffineFunction<'a>,
-  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `model::indexed::<impl Model>::__add_psd_constraints_over`
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_psd_constraints_over`
   = note: this error originates in the macro `psd_constraint` which comes from the expansion of the macro `expression_entries` (in Nightly builds, run with -Z macro-backtrace for more info)

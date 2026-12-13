@@ -2,7 +2,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn sos_report_displays_a_summary_or_named_generated_algebra() {
-    let model = Model::new("SOS display");
+    let model = Model::untyped("SOS display");
 
     variable!(model, 0.0 <= x <= 2.0);
     variable!(model, 0.0 <= y <= 3.0);
@@ -35,7 +35,7 @@ fn sos_report_displays_a_summary_or_named_generated_algebra() {
 
 #[test]
 fn trivial_sos_report_omits_empty_generated_sections() {
-    let model = Model::new("trivial SOS display");
+    let model = Model::untyped("trivial SOS display");
 
     variable!(model, 0.0 <= x <= 2.0);
     sos_constraint!(model, choice, SOS1, [x]);
@@ -49,7 +49,7 @@ fn trivial_sos_report_omits_empty_generated_sections() {
 
 #[test]
 fn indicator_report_displays_its_trigger_and_both_equality_sides() {
-    let model = Model::new("indicator display");
+    let model = Model::untyped("indicator display");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, enabled, Binary);

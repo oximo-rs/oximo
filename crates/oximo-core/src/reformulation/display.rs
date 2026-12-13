@@ -3,12 +3,12 @@
 use std::fmt;
 
 use super::{IndicatorReformulationArtifacts, SosReformulationArtifacts};
-use crate::{ConstraintId, Model};
+use crate::{ConstraintId, ModelCore};
 
 /// Displays a reformulation's generated variables and rows using model names.
 #[derive(Debug)]
 pub struct ReformulationDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     report: Report<'a>,
 }
 
@@ -21,13 +21,13 @@ enum Report<'a> {
 }
 
 impl<'a> ReformulationDisplay<'a> {
-    pub(crate) const fn sos(report: &'a SosReformulationArtifacts, model: &'a Model) -> Self {
+    pub(crate) const fn sos(report: &'a SosReformulationArtifacts, model: &'a ModelCore) -> Self {
         Self { model, report: Report::Sos(report) }
     }
 
     pub(crate) const fn indicator(
         report: &'a IndicatorReformulationArtifacts,
-        model: &'a Model,
+        model: &'a ModelCore,
     ) -> Self {
         Self { model, report: Report::Indicator(report) }
     }
@@ -35,7 +35,7 @@ impl<'a> ReformulationDisplay<'a> {
     #[cfg(feature = "gdp")]
     pub(crate) const fn gdp(
         report: &'a crate::gdp::GdpReformulationReport,
-        model: &'a Model,
+        model: &'a ModelCore,
     ) -> Self {
         Self { model, report: Report::Gdp(report) }
     }
@@ -165,7 +165,7 @@ impl fmt::Display for ReformulationDisplay<'_> {
 
 fn write_variables<'model>(
     f: &mut fmt::Formatter<'_>,
-    model: &'model Model,
+    model: &'model ModelCore,
     variables: impl ExactSizeIterator<Item = std::cell::Ref<'model, crate::Variable>>,
 ) -> fmt::Result {
     if variables.len() == 0 {
@@ -182,7 +182,7 @@ fn write_variables<'model>(
 
 fn write_rows(
     f: &mut fmt::Formatter<'_>,
-    model: &Model,
+    model: &ModelCore,
     rows: impl ExactSizeIterator<Item = ConstraintId>,
 ) -> fmt::Result {
     if rows.len() == 0 {

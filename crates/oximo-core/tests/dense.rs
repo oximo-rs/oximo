@@ -8,7 +8,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn range_family_is_dense_1d() {
-    let m = Model::new("d1");
+    let m = Model::untyped("d1");
     variable!(m, x[i in 0..5] >= 0.0);
     assert!(x.is_dense());
     assert_eq!(x.shape().as_deref(), Some(&[5usize][..]));
@@ -17,7 +17,7 @@ fn range_family_is_dense_1d() {
 
 #[test]
 fn product_family_is_dense_2d() {
-    let m = Model::new("d2");
+    let m = Model::untyped("d2");
     variable!(m, b[i in 0..3, n in 0..4] >= 0.0);
     assert!(b.is_dense());
     assert_eq!(b.shape().as_deref(), Some(&[3usize, 4][..]));
@@ -40,7 +40,7 @@ fn product_family_is_dense_2d() {
 
 #[test]
 fn range_inclusive_is_dense() {
-    let m = Model::new("dinc");
+    let m = Model::untyped("dinc");
     variable!(m, st[s in 0..2, n in 0..=3] >= 0.0);
     assert!(st.is_dense());
     assert_eq!(st.shape().as_deref(), Some(&[2usize, 4][..]));
@@ -51,7 +51,7 @@ fn range_inclusive_is_dense() {
 
 #[test]
 fn nonzero_start_offsets_correctly() {
-    let m = Model::new("dstart");
+    let m = Model::untyped("dstart");
     variable!(m, x[i in 2..5] >= 0.0);
     assert!(x.is_dense());
     assert_eq!(x.shape().as_deref(), Some(&[3usize][..]));
@@ -64,7 +64,7 @@ fn nonzero_start_offsets_correctly() {
 
 #[test]
 fn iter_and_keys_preserve_order_when_dense() {
-    let m = Model::new("diter");
+    let m = Model::untyped("diter");
     variable!(m, x[i in 0..3] >= 0.0);
     // Dense iteration is deterministic and in key order.
     let got: Vec<i64> = x.iter().map(|(k, _)| k.as_i64().unwrap()).collect();
@@ -75,7 +75,7 @@ fn iter_and_keys_preserve_order_when_dense() {
 
 #[test]
 fn string_family_is_sparse() {
-    let m = Model::new("sstr");
+    let m = Model::untyped("sstr");
     let plants = Set::strings(["a", "b", "c"]);
     variable!(m, x[p in plants] >= 0.0);
     assert!(!x.is_dense());
@@ -87,7 +87,7 @@ fn string_family_is_sparse() {
 
 #[test]
 fn sparse_from_ints_is_not_dense() {
-    let m = Model::new("ssparse");
+    let m = Model::untyped("ssparse");
     let s = Set::from_ints(vec![0usize, 2, 4]);
     variable!(m, x[i in s] >= 0.0);
     assert!(!x.is_dense());
@@ -99,7 +99,7 @@ fn sparse_from_ints_is_not_dense() {
 
 #[test]
 fn filtered_family_is_not_dense() {
-    let m = Model::new("sfilter");
+    let m = Model::untyped("sfilter");
     variable!(m, x[i in 0..5 if i % 2 == 0] >= 0.0);
     // Filtering breaks contiguity, so the family falls back to sparse storage.
     assert!(!x.is_dense());
@@ -112,7 +112,7 @@ fn filtered_family_is_not_dense() {
 #[test]
 #[should_panic(expected = "key not present")]
 fn dense_index_out_of_range_panics() {
-    let m = Model::new("dpanic");
+    let m = Model::untyped("dpanic");
     variable!(m, b[i in 0..2, n in 0..2] >= 0.0);
     let _ = b[(2, 0)];
 }
@@ -122,7 +122,7 @@ fn contiguous_from_ints_is_dense() {
     for (keys, start) in
         [((0..5).collect::<Vec<i64>>(), 0), ((3..8).collect(), 3), ((-3..3).collect(), -3)]
     {
-        let m = Model::new("contig");
+        let m = Model::untyped("contig");
         let s = Set::from_ints(keys.iter().copied());
         variable!(m, x[i in s] >= 0.0);
         assert!(x.is_dense(), "{keys:?}");
@@ -137,7 +137,7 @@ fn contiguous_from_ints_is_dense() {
 
 #[test]
 fn unordered_from_ints_is_not_dense() {
-    let m = Model::new("unordered");
+    let m = Model::untyped("unordered");
     let s = Set::from_ints([2_i64, 1, 0]);
     variable!(m, x[i in s] >= 0.0);
     assert!(!x.is_dense());
@@ -149,7 +149,7 @@ fn unordered_from_ints_is_not_dense() {
 
 #[test]
 fn filtered_contiguous_run_is_dense() {
-    let m = Model::new("fprefix");
+    let m = Model::untyped("fprefix");
     let s = Set::range(0..10usize).filter_typed(|i| (2..6).contains(&i));
     variable!(m, x[i in s] >= 0.0);
     assert!(x.is_dense());
@@ -162,7 +162,7 @@ fn filtered_contiguous_run_is_dense() {
 
 #[test]
 fn product_of_contiguous_from_ints_is_dense() {
-    let m = Model::new("fprod");
+    let m = Model::untyped("fprod");
     let a = Set::from_ints(1..4usize);
     let b = Set::range(0..2usize);
     let ab = &a * &b;
@@ -175,7 +175,7 @@ fn product_of_contiguous_from_ints_is_dense() {
 
 #[test]
 fn gapped_int_family_looks_up_without_hashing_in_key_order() {
-    let m = Model::new("gaps");
+    let m = Model::untyped("gaps");
     let s = Set::from_ints([10_i64, 4, 6, 12]);
     variable!(m, x[i in s] >= 0.0);
     assert!(!x.is_dense());
@@ -199,7 +199,7 @@ fn gapped_int_family_looks_up_without_hashing_in_key_order() {
 
 #[test]
 fn very_sparse_and_extreme_int_families_still_look_up() {
-    let m = Model::new("very_sparse");
+    let m = Model::untyped("very_sparse");
     let s = Set::from_ints([0_i64, 1_000_000, i64::MIN, i64::MAX]);
     variable!(m, x[i in s] >= 0.0);
     assert!(!x.is_dense());
@@ -211,7 +211,7 @@ fn very_sparse_and_extreme_int_families_still_look_up() {
 
 #[test]
 fn get_at_out_of_range_coordinates_is_none_on_sparse_grids() {
-    let m = Model::new("coords");
+    let m = Model::untyped("coords");
     let s = &Set::from_ints([0, 2]) * &Set::range(0..2usize);
     variable!(m, x[(i, j) in s] >= 0.0);
     assert!(!x.is_dense());
@@ -223,7 +223,7 @@ fn get_at_out_of_range_coordinates_is_none_on_sparse_grids() {
 
 #[test]
 fn integer_edge_domains() {
-    let m = Model::new("edges");
+    let m = Model::untyped("edges");
     let top = Set::from_ints([i64::MAX - 1, i64::MAX]);
     variable!(m, x[i in top] >= 0.0);
     assert!(x.is_dense());
@@ -233,7 +233,7 @@ fn integer_edge_domains() {
 
 #[test]
 fn empty_sets_are_never_dense() {
-    let m = Model::new("empty");
+    let m = Model::untyped("empty");
     for s in [
         Set::range(5..5),
         Set::from_ints(Vec::<i64>::new()),

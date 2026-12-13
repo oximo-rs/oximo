@@ -3,7 +3,7 @@ use oximo_core::prelude::*;
 fn require_copy<T: Copy>(_: T) {}
 
 fn main() {
-    let model = Model::new("only leaves copy");
+    let model = Model::untyped("only leaves copy");
     variable!(model, x);
     param!(model, p = 2.0);
     require_copy(x);

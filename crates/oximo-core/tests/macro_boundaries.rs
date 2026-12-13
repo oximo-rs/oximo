@@ -3,7 +3,7 @@ use oximo_expr::{evaluate, extract_linear};
 
 #[test]
 fn borrowed_sums_match_with_and_without_filters_and_anchors() {
-    let m = Model::new("borrowed sum inputs");
+    let m = Model::untyped("borrowed sum inputs");
     variable!(m, x);
     let terms = [x + 1.0, x + 2.0];
     let sums = [
@@ -40,7 +40,7 @@ fn ordinary_rust_arithmetic_preserves_consumption_and_side_effects() {
         }
     }
 
-    let m = Model::new("ordinary Rust values");
+    let m = Model::untyped("ordinary Rust values");
     variable!(m, x);
     let mut visits = 0;
     objective!(m, Min, {
@@ -74,7 +74,7 @@ fn ordinary_rust_arithmetic_preserves_consumption_and_side_effects() {
 
 #[test]
 fn computed_expressions_follow_normal_ownership_inside_blocks() {
-    let m = Model::new("explicit expression ownership");
+    let m = Model::untyped("explicit expression ownership");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, {
@@ -100,7 +100,7 @@ fn computed_expressions_follow_normal_ownership_inside_blocks() {
 
 #[test]
 fn explicit_borrows_work_for_scalar_and_indexed_ranges_and_indicators() {
-    let m = Model::new("borrowed macro inputs");
+    let m = Model::untyped("borrowed macro inputs");
     variable!(m, x);
     variable!(m, b, Bin);
     let e = x + 1.0;

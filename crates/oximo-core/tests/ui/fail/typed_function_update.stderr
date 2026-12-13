@@ -8,12 +8,12 @@ error[E0271]: type mismatch resolving `<ScalarFunctionData<Quadratic> as Functio
   |
   = note: expected struct `ScalarFunctionData<oximo_core::Affine>`
              found struct `ScalarFunctionData<oximo_core::Quadratic>`
-note: required by a bound in `model::semantic::<impl oximo_core::Model>::set_constraint_function`
- --> src/model/semantic.rs
+note: required by a bound in `oximo_core::Model::<T>::set_constraint_function`
+ --> src/model/typed.rs
   |
-  | impl Model {
+  | impl<T: Target> Model<T> {
 ...
-  |     pub fn set_constraint_function<F: crate::SemanticFunction, S: crate::function_set::Set>(
+  |     pub fn set_constraint_function<F, S>(
 ...
   |         function: impl crate::Function<Owned = F>,
-  |                                        ^^^^^^^^^ required by this bound in `model::semantic::<impl Model>::set_constraint_function`
+  |                                        ^^^^^^^^^ required by this bound in `Model::<T>::set_constraint_function`

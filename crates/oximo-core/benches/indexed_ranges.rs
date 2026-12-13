@@ -9,7 +9,7 @@ use std::time::Instant;
 use oximo_core::prelude::*;
 
 fn sample(case: &str, size: usize) -> u128 {
-    let model = Model::new("range_bench");
+    let model = Model::untyped("range_bench");
     let keys = Set::range(0..size);
     let x = model.__indexed_var("x", &keys).build();
     let lo = model.__param("lo", 0.0);

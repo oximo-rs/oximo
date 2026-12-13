@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     model.__var("y").ub(ParamId(0)).build();
 }

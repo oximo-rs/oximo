@@ -45,7 +45,7 @@ impl Structure {
 }
 
 fn structured_model(structure: Structure, fork: bool) -> Model {
-    let model = Model::new("wide semantic function");
+    let model = Model::untyped("wide semantic function");
     variable!(model, x);
     model.__register_semantic_pair("wide", structure.pair(&model, x.id()));
 
@@ -53,14 +53,14 @@ fn structured_model(structure: Structure, fork: bool) -> Model {
 }
 
 fn scalar_model(rows: usize) -> Model {
-    let model = Model::new("indexed scalar family");
+    let model = Model::untyped("indexed scalar family");
     variable!(model, x);
     constraint!(model, rows[i in 0..rows], x + f64::from(u32::try_from(i).unwrap()) <= 1.0);
     model
 }
 
 fn worker_remapping(structure: Structure, shared: bool) {
-    let model = Model::new("worker remapping");
+    let model = Model::untyped("worker remapping");
     variable!(model, x);
     let mut batch = x.arena().__begin_batch();
     let snapshot = batch.snapshot();

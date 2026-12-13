@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use super::helpers::{raw_effective_bounds, unique_constraint_name, unique_variable_name};
 use super::{ReformulatedModel, ReformulationError};
 use crate::constraint::{ConstraintId, Relate};
-use crate::model::Model;
+use crate::model::ModelCore;
 use crate::sos::{SosConstraint, SosConstraintId, SosMember, SosType};
 use crate::var::ResolvedVariable as Variable;
 
@@ -48,7 +48,7 @@ impl SosReformulationArtifacts {
     /// # Panics
     /// Formatting panics for unknown IDs or conflicting mutable registry or arena borrows.
     #[must_use]
-    pub fn display<'a>(&'a self, model: &'a Model) -> super::ReformulationDisplay<'a> {
+    pub fn display<'a>(&'a self, model: &'a ModelCore) -> super::ReformulationDisplay<'a> {
         super::ReformulationDisplay::sos(self, model)
     }
 
@@ -59,7 +59,7 @@ impl SosReformulationArtifacts {
     /// Panics if a variable ID is not registered or the registry is mutably borrowed.
     pub fn generated_variables<'model>(
         &self,
-        model: &'model Model,
+        model: &'model ModelCore,
     ) -> impl ExactSizeIterator<Item = Ref<'model, crate::Variable>> {
         super::inspection::variables(model, self.variables.iter().map(|id| id.index()))
     }
@@ -109,7 +109,7 @@ struct SosReformulationPlan {
     additional_expr_nodes: usize,
 }
 
-impl Model {
+impl ModelCore {
     /// Clone this model and replace one active SOS constraint with an MILP
     /// formulation. An already-inactive constraint is copied unchanged. The
     /// source model remains mutable and unchanged.
@@ -130,7 +130,7 @@ impl Model {
             plan.additional_expr_nodes,
         );
         plan.apply(&model);
-        Ok(ReformulatedModel::__from_model(model))
+        Ok(ReformulatedModel::__from_model(crate::Model::from(model)))
     }
 
     /// Replace one active SOS constraint on this model without cloning it.
@@ -145,7 +145,7 @@ impl Model {
     ///
     /// Returns [`ReformulationError`] before modifying the model when the ID,
     /// fallback Big-M, or required member bounds are invalid.
-    pub fn reformulate_sos_constraint(
+    pub(crate) fn untyped_reformulate_sos_constraint(
         &self,
         id: SosConstraintId,
         options: SosReformulationOptions,
@@ -174,7 +174,7 @@ impl Model {
             plan.additional_expr_nodes,
         );
         plan.apply(&model);
-        Ok(ReformulatedModel::__from_model(model))
+        Ok(ReformulatedModel::__from_model(crate::Model::from(model)))
     }
 
     /// Replace every active SOS constraint on this model without cloning it.
@@ -189,7 +189,7 @@ impl Model {
     ///
     /// Reformulation history remains available through
     /// [`Self::sos_reformulations`] after the returned artifacts are dropped.
-    pub fn reformulate_sos(
+    pub(crate) fn untyped_reformulate_sos(
         &self,
         options: SosReformulationOptions,
     ) -> Result<Vec<SosReformulationArtifacts>, ReformulationError> {
@@ -201,7 +201,7 @@ impl Model {
     ///
     /// The returned guard dereferences to a slice of artifacts. This is useful
     /// after an in-place reformulation when the `Vec` returned by
-    /// [`Self::reformulate_sos`] is no longer available.
+    /// [`Model::reformulate_sos`](crate::Model::reformulate_sos) is no longer available.
     #[must_use]
     pub fn sos_reformulations(&self) -> Ref<'_, [SosReformulationArtifacts]> {
         Ref::map(self.sos_reformulations.borrow(), |value| {
@@ -221,7 +221,7 @@ fn validate_options(options: SosReformulationOptions) -> Result<(), Reformulatio
 
 impl SosReformulationPlan {
     fn for_one(
-        model: &Model,
+        model: &ModelCore,
         id: SosConstraintId,
         options: SosReformulationOptions,
     ) -> Result<Self, ReformulationError> {
@@ -240,7 +240,7 @@ impl SosReformulationPlan {
     }
 
     fn for_all(
-        model: &Model,
+        model: &ModelCore,
         options: SosReformulationOptions,
     ) -> Result<Self, ReformulationError> {
         validate_options(options)?;
@@ -273,7 +273,7 @@ impl SosReformulationPlan {
         Self { entries, additional_variables, additional_constraints, additional_expr_nodes }
     }
 
-    fn apply(self, model: &Model) -> Vec<SosReformulationArtifacts> {
+    fn apply(self, model: &ModelCore) -> Vec<SosReformulationArtifacts> {
         if self.additional_variables != 0 {
             model.variables.borrow_mut().reserve_exact(self.additional_variables);
             model.var_names.borrow_mut().reserve(self.additional_variables);
@@ -291,8 +291,11 @@ impl SosReformulationPlan {
             artifacts.push(entry.apply(model));
         }
         if !artifacts.is_empty() {
-            model.invalidate_kind();
+            model.invalidate_signature();
             model.sos_reformulations.borrow_mut().extend(artifacts.iter().cloned());
+            model.reformulated_sources.borrow_mut().extend(
+                artifacts.iter().map(|a| crate::SemanticConstraintId::SpecialOrderedSet(a.source)),
+            );
         }
         artifacts
     }
@@ -327,7 +330,7 @@ impl PlannedSos {
         (activation_count, constraints, expr_nodes)
     }
 
-    fn apply(self, model: &Model) -> SosReformulationArtifacts {
+    fn apply(self, model: &ModelCore) -> SosReformulationArtifacts {
         let source = model.sos_constraints.borrow()[self.source.index()].clone();
         model
             .lock_bound_parameters(source.members.iter().map(|m| m.variable), source.name.as_str());
@@ -464,7 +467,7 @@ fn plan_one(
 }
 
 fn add_binary_activations<'a>(
-    model: &'a Model,
+    model: &'a ModelCore,
     sos_id: SosConstraintId,
     count: usize,
     label: &str,
@@ -474,7 +477,7 @@ fn add_binary_activations<'a>(
         .map(|index| {
             let base = format!("__oximo_sos{}_{}_{}", sos_id.index(), label, index);
             let name = unique_variable_name(model, &base);
-            let expression = model.__var(name).binary().build();
+            let expression = model.__untyped_var(name).binary().build();
             generated.push(expression.var_id().expect("new activation is a variable"));
             expression.as_dynamic()
         })
@@ -482,7 +485,7 @@ fn add_binary_activations<'a>(
 }
 
 fn add_at_most_one(
-    model: &Model,
+    model: &ModelCore,
     sos_id: SosConstraintId,
     activations: &[Expr<'_>],
     generated: &mut Vec<ConstraintId>,
@@ -493,11 +496,11 @@ fn add_at_most_one(
         .reduce(|left, right| left + right)
         .expect("nontrivial SOS has at least one activation");
     let name = unique_constraint_name(model, &format!("__oximo_sos{}_select", sos_id.index()));
-    generated.push(model.__add_constraint(name, sum.le(1.0)).row_id());
+    generated.push(model.__core_add_constraint(name, sum.le(1.0)).row_id());
 }
 
 fn add_planned_member_gates(
-    model: &Model,
+    model: &ModelCore,
     sos_id: SosConstraintId,
     planned: &PlannedMember,
     activation: Expr<'_>,
@@ -518,7 +521,7 @@ fn add_planned_member_gates(
         );
         generated.push(
             model
-                .__add_constraint(lower_name, variable.ge(planned.lower * activation.clone()))
+                .__core_add_constraint(lower_name, variable.ge(planned.lower * activation.clone()))
                 .row_id(),
         );
     }
@@ -528,7 +531,9 @@ fn add_planned_member_gates(
             &format!("__oximo_sos{}_member_{}_upper", sos_id.index(), planned.member_index),
         );
         generated.push(
-            model.__add_constraint(upper_name, variable.le(planned.upper * activation)).row_id(),
+            model
+                .__core_add_constraint(upper_name, variable.le(planned.upper * activation))
+                .row_id(),
         );
     }
 }

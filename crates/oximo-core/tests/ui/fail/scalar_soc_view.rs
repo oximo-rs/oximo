@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     let row = constraint!(model, x <= 1.0);
     let _ = row.soc_id();

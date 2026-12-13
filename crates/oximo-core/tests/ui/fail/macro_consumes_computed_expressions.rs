@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let m = Model::new("normal ownership");
+    let m = Model::untyped("normal ownership");
     variable!(m, x);
     variable!(m, y);
     let e = x + y;

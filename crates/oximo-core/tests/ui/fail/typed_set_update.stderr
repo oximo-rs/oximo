@@ -9,7 +9,7 @@ error[E0308]: mismatched types
   = note: expected struct `LessThan`
              found struct `oximo_core::GreaterThan<{float}>`
 note: method defined here
- --> src/model/semantic.rs
+ --> src/model/typed.rs
   |
-  |     pub fn set_constraint_set<F: crate::SemanticFunction, S: crate::function_set::Set>(
+  |     pub fn set_constraint_set<F, S>(
   |            ^^^^^^^^^^^^^^^^^^

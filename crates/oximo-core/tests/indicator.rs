@@ -2,7 +2,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn scalar_ranges_and_display() {
-    let m = Model::new("indicators");
+    let m = Model::untyped("indicators");
     variable!(m, b, Binary);
     variable!(m, x);
     let le = indicator_constraint!(m, cap, b == 1 => x <= 4.0);
@@ -16,7 +16,7 @@ fn scalar_ranges_and_display() {
 
 #[test]
 fn anonymous_computed_and_indexed_forms() {
-    let m = Model::new("families");
+    let m = Model::untyped("families");
     variable!(m, b[i in 0..3], Binary);
     variable!(m, x[i in 0..3]);
     indicator_constraint!(m, b[0] == 1 => x[0] == 2.0);
@@ -32,7 +32,7 @@ fn anonymous_computed_and_indexed_forms() {
 #[test]
 #[should_panic(expected = "binary domain")]
 fn rejects_non_binary_trigger() {
-    let m = Model::new("bad");
+    let m = Model::untyped("bad");
     variable!(m, b);
     variable!(m, x);
     indicator_constraint!(m, bad, b == 1 => x <= 1.0);
@@ -40,7 +40,7 @@ fn rejects_non_binary_trigger() {
 
 #[test]
 fn explicit_narrowing_rejects_nonlinear_consequent() {
-    let m = Model::new("bad");
+    let m = Model::untyped("bad");
     variable!(m, x);
     assert!(x.powi(2).as_affine().is_err());
     assert_eq!(m.num_indicator_constraints(), 0);
@@ -48,7 +48,7 @@ fn explicit_narrowing_rejects_nonlinear_consequent() {
 
 #[test]
 fn split_range_name_collision_does_not_partially_register() {
-    let m = Model::new("atomic_split");
+    let m = Model::untyped("atomic_split");
     variable!(m, b, Binary);
     variable!(m, x);
     variable!(m, lo);
@@ -66,7 +66,7 @@ fn split_range_name_collision_does_not_partially_register() {
 
 #[test]
 fn indexed_name_collision_does_not_partially_register() {
-    let m = Model::new("atomic_family");
+    let m = Model::untyped("atomic_family");
     variable!(m, b[i in 0..3], Binary);
     variable!(m, x[i in 0..3]);
     indicator_constraint!(m, name = "cap[1]", b[1] == 1 => x[1] <= 10.0);
@@ -84,7 +84,7 @@ fn indexed_name_collision_does_not_partially_register() {
 
 #[test]
 fn indexed_split_range_collision_does_not_partially_register() {
-    let m = Model::new("atomic_range_family");
+    let m = Model::untyped("atomic_range_family");
     variable!(m, b[i in 0..3], Binary);
     variable!(m, x[i in 0..3]);
     variable!(m, lo[i in 0..3]);

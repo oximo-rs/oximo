@@ -3,7 +3,7 @@ use oximo_expr::extract_linear;
 
 #[test]
 fn derives_tight_m_and_preserves_history_and_ids() {
-    let model = Model::new("indicator_big_m");
+    let model = Model::untyped("indicator_big_m");
     variable!(model, b, Binary);
     variable!(model, 0.0 <= x <= 10.0);
     variable!(model, -2.0 <= y <= 4.0);
@@ -32,7 +32,7 @@ fn derives_tight_m_and_preserves_history_and_ids() {
 
 #[test]
 fn trigger_zero_range_and_zero_m_sides() {
-    let model = Model::new("indicator_sides");
+    let model = Model::untyped("indicator_sides");
     variable!(model, b, Binary);
     variable!(model, -3.0 <= x <= 5.0);
     indicator_constraint!(model, range, b == 0 => -2.0 <= x <= 4.0);
@@ -57,7 +57,7 @@ fn trigger_zero_range_and_zero_m_sides() {
 
 #[test]
 fn exact_equality_rows_and_trigger_in_body() {
-    let model = Model::new("indicator_equality");
+    let model = Model::untyped("indicator_equality");
     variable!(model, b, Binary);
     variable!(model, -1.0 <= x <= 3.0);
     let row = indicator_constraint!(model, equal, b == 1 => x + 2.0 * b == 1.0);
@@ -73,7 +73,7 @@ fn exact_equality_rows_and_trigger_in_body() {
 
 #[test]
 fn semi_variable_effective_bounds_and_nonfinite_body() {
-    let model = Model::new("indicator_semi");
+    let model = Model::untyped("indicator_semi");
     variable!(model, b, Binary);
     variable!(model, x <= 10.0, SemiCont(2.0));
     indicator_constraint!(model, cap, b == 1 => x <= 1.0);
@@ -83,7 +83,7 @@ fn semi_variable_effective_bounds_and_nonfinite_body() {
     let row = extract_linear(&arena, transformed.constraints().algebraic()[0].lhs).unwrap();
     assert_eq!(row.coeffs.iter().find(|(id, _)| id.index() == 0).unwrap().1, 9.0);
 
-    let invalid = Model::new("indicator_nonfinite");
+    let invalid = Model::untyped("indicator_nonfinite");
     variable!(invalid, trigger, Binary);
     variable!(invalid, value);
     indicator_constraint!(invalid, bad, trigger == 1 => f64::INFINITY * value <= 1.0);
@@ -95,7 +95,7 @@ fn semi_variable_effective_bounds_and_nonfinite_body() {
 
 #[test]
 fn failures_are_atomic_and_fallback_is_a_row_m() {
-    let model = Model::new("indicator_errors");
+    let model = Model::untyped("indicator_errors");
     variable!(model, b, Binary);
     variable!(model, x);
     let first = indicator_constraint!(model, first, b == 1 => x <= 2.0);
@@ -137,7 +137,7 @@ fn failures_are_atomic_and_fallback_is_a_row_m() {
 
 #[test]
 fn collision_safe_names_and_inactive_sources_are_stable() {
-    let model = Model::new("indicator_names");
+    let model = Model::untyped("indicator_names");
     variable!(model, b, Binary);
     variable!(model, -1.0 <= x <= 1.0);
     constraint!(model, __oximo_indicator0_upper, x <= 1.0);
@@ -154,7 +154,7 @@ fn collision_safe_names_and_inactive_sources_are_stable() {
 
 #[test]
 fn in_place_history_prevents_bound_changes_and_chains_with_sos() {
-    let model = Model::new("indicator_chain");
+    let model = Model::untyped("indicator_chain");
     variable!(model, b, Binary);
     variable!(model, -2.0 <= x <= 5.0);
     variable!(model, -1.0 <= y <= 1.0);

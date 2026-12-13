@@ -8,7 +8,7 @@ use super::helpers::{raw_effective_bounds, unique_constraint_name};
 use super::{ReformulatedModel, ReformulationError};
 use crate::constraint::Relate;
 use crate::indicator::{IndicatorConstraint, IndicatorConstraintHandle, IndicatorConstraintId};
-use crate::model::Model;
+use crate::model::ModelCore;
 use crate::var::ResolvedVariable;
 
 /// Settings for explicit indicator-to-MILP reformulation.
@@ -45,7 +45,7 @@ impl IndicatorReformulationArtifacts {
     /// # Panics
     /// Formatting panics for unknown IDs or conflicting mutable registry or arena borrows.
     #[must_use]
-    pub fn display<'a>(&'a self, model: &'a Model) -> super::ReformulationDisplay<'a> {
+    pub fn display<'a>(&'a self, model: &'a ModelCore) -> super::ReformulationDisplay<'a> {
         super::ReformulationDisplay::indicator(self, model)
     }
 }
@@ -62,7 +62,7 @@ struct IndicatorPlan(Vec<PlannedIndicator>);
 
 impl IndicatorPlan {
     fn one(
-        model: &Model,
+        model: &ModelCore,
         id: IndicatorConstraintId,
         options: IndicatorReformulationOptions,
     ) -> Result<Self, ReformulationError> {
@@ -82,7 +82,7 @@ impl IndicatorPlan {
     }
 
     fn all(
-        model: &Model,
+        model: &ModelCore,
         options: IndicatorReformulationOptions,
     ) -> Result<Self, ReformulationError> {
         validate_options(options)?;
@@ -107,14 +107,18 @@ impl IndicatorPlan {
         Ok(Self(entries))
     }
 
-    fn apply(self, model: &Model) -> Vec<IndicatorReformulationArtifacts> {
+    fn apply(self, model: &ModelCore) -> Vec<IndicatorReformulationArtifacts> {
         let mut artifacts = Vec::with_capacity(self.0.len());
         for planned in self.0 {
             artifacts.push(planned.apply(model));
         }
         if !artifacts.is_empty() {
-            model.invalidate_kind();
+            model.invalidate_signature();
             model.indicator_reformulations.borrow_mut().extend(artifacts.iter().cloned());
+            model
+                .reformulated_sources
+                .borrow_mut()
+                .extend(artifacts.iter().map(|a| crate::SemanticConstraintId::Indicator(a.source)));
         }
         artifacts
     }
@@ -226,7 +230,7 @@ fn contains_parameter(arena: &oximo_expr::ExprArena, root: ExprId) -> bool {
 }
 
 impl PlannedIndicator {
-    fn apply(self, model: &Model) -> IndicatorReformulationArtifacts {
+    fn apply(self, model: &ModelCore) -> IndicatorReformulationArtifacts {
         let source = model.indicator_constraints.borrow()[self.source.index()].clone();
         let variables = extract_linear(&model.arena(), source.lhs)
             .expect("validated indicator")
@@ -248,7 +252,10 @@ impl PlannedIndicator {
             );
             generated.push(
                 model
-                    .__add_constraint(name, lhs.clone().ge(source.lower - big_m * inactive.clone()))
+                    .__core_add_constraint(
+                        name,
+                        lhs.clone().ge(source.lower - big_m * inactive.clone()),
+                    )
                     .row_id(),
             );
         }
@@ -258,7 +265,7 @@ impl PlannedIndicator {
                 &format!("__oximo_indicator{}_upper", self.source.index()),
             );
             generated.push(
-                model.__add_constraint(name, lhs.le(source.upper + big_m * inactive)).row_id(),
+                model.__core_add_constraint(name, lhs.le(source.upper + big_m * inactive)).row_id(),
             );
         }
         for &row in &generated {
@@ -286,11 +293,14 @@ impl IndicatorConstraintHandle {
     ///
     /// # Errors
     /// Returns a reformulation error if the body, bounds, or options are invalid.
-    pub fn to_reformulated_model(
+    pub fn to_reformulated_model<T>(
         self,
-        model: &Model,
+        model: &crate::Model<T>,
         options: IndicatorReformulationOptions,
-    ) -> Result<ReformulatedModel, ReformulationError> {
+    ) -> Result<ReformulatedModel<T>, ReformulationError>
+    where
+        T: crate::target::CanApply<crate::target::reformulations::IndicatorBigM>,
+    {
         model.ensure_model_id(self.model_id())?;
         model.to_reformulated_indicator_constraint_model(self.indicator_id(), options)
     }
@@ -299,17 +309,20 @@ impl IndicatorConstraintHandle {
     ///
     /// # Errors
     /// Returns an error before mutation if the selected indicator is invalid.
-    pub fn reformulate(
+    pub fn reformulate<T>(
         self,
-        model: &Model,
+        model: &crate::Model<T>,
         options: IndicatorReformulationOptions,
-    ) -> Result<Option<IndicatorReformulationArtifacts>, ReformulationError> {
+    ) -> Result<Option<IndicatorReformulationArtifacts>, ReformulationError>
+    where
+        T: crate::target::CanApply<crate::target::reformulations::IndicatorBigM>,
+    {
         model.ensure_model_id(self.model_id())?;
         model.reformulate_indicator_constraint(self.indicator_id(), options)
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Clone the model and replace one indicator while preserving its source ID.
     ///
     /// # Errors
@@ -322,7 +335,7 @@ impl Model {
         let plan = IndicatorPlan::one(self, id, options)?;
         let model = self.clone_preserving_ids_with_capacity(0, plan.0.len() * 2, plan.0.len() * 8);
         plan.apply(&model);
-        Ok(ReformulatedModel::__from_model(model))
+        Ok(ReformulatedModel::__from_model(crate::Model::from(model)))
     }
 
     /// Replace one indicator in place after validating its complete reformulation.
@@ -330,7 +343,7 @@ impl Model {
     ///
     /// # Errors
     /// Returns an error before mutation if the selected indicator is invalid.
-    pub fn reformulate_indicator_constraint(
+    pub(crate) fn untyped_reformulate_indicator_constraint(
         &self,
         id: IndicatorConstraintId,
         options: IndicatorReformulationOptions,
@@ -350,14 +363,14 @@ impl Model {
         let plan = IndicatorPlan::all(self, options)?;
         let model = self.clone_preserving_ids_with_capacity(0, plan.0.len() * 2, plan.0.len() * 8);
         plan.apply(&model);
-        Ok(ReformulatedModel::__from_model(model))
+        Ok(ReformulatedModel::__from_model(crate::Model::from(model)))
     }
 
     /// Replace every active indicator after validating the complete model plan.
     ///
     /// # Errors
     /// Returns an error without mutating the model if any indicator is invalid.
-    pub fn reformulate_indicators(
+    pub(crate) fn untyped_reformulate_indicators(
         &self,
         options: IndicatorReformulationOptions,
     ) -> Result<Vec<IndicatorReformulationArtifacts>, ReformulationError> {

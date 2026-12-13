@@ -1,6 +1,6 @@
 //! Scalar variable and parameter registries and mutations.
 
-use super::{Model, validate_batch_names};
+use super::{ModelCore, validate_batch_names};
 use crate::SymmetricMatrix;
 use crate::domain::Domain;
 use crate::param::Parameter;
@@ -56,13 +56,13 @@ fn prepare_batch_names<'a, I: Copy>(
     Some(names)
 }
 
-impl Model {
+impl ModelCore {
     // Variables
 
     /// Macro-facing entry point backing the `variable!` macro. Not part of the
     /// stable public API.
     #[doc(hidden)]
-    pub fn __var(&self, name: impl Into<SmolStr>) -> VarBuilder<'_> {
+    pub(crate) fn __untyped_var(&self, name: impl Into<SmolStr>) -> VarBuilder<'_> {
         VarBuilder {
             model: self,
             name: name.into(),
@@ -70,6 +70,7 @@ impl Model {
             ub: Bound::Constant(f64::INFINITY),
             domain: Domain::Real,
             initial: None,
+            target: std::marker::PhantomData,
         }
     }
 
@@ -110,7 +111,7 @@ impl Model {
         name_entry.insert(id);
         drop(vars);
         drop(names);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         drop(arena);
         Expr::from_var(&self.arena, id)
     }
@@ -181,7 +182,7 @@ impl Model {
             *names = prepared_names;
         }
 
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         handles
     }
 
@@ -260,7 +261,7 @@ impl Model {
         v.lb = Bound::Constant(value);
         v.ub = Bound::Constant(value);
         arena.__set_bound_check(id, v.lb, v.ub);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         Ok(())
     }
 
@@ -352,7 +353,7 @@ impl Model {
         v.ub = ub;
         drop(vars);
         arena.__set_bound_check(id, lb, ub);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         Ok(())
     }
 
@@ -450,7 +451,7 @@ impl Model {
         };
         self.parameters.borrow_mut().push(Parameter { id, name });
         entry.insert(id);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         handle
     }
 
@@ -531,7 +532,7 @@ impl Model {
     /// Rejects unknown or frozen entities and invalid numerical assignments.
     pub fn set_param_id(&self, id: ParamId, value: f64) -> Result<(), ModelError> {
         self.arena.borrow_mut().set_param_value(id, value)?;
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         Ok(())
     }
 
@@ -542,7 +543,7 @@ impl Model {
     /// leaving every value unchanged.
     pub fn set_param_ids(&self, updates: &[(ParamId, f64)]) -> Result<(), ModelError> {
         self.arena.borrow_mut().set_param_values(updates)?;
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         Ok(())
     }
 
@@ -609,7 +610,7 @@ impl Model {
     /// directly or through other forks/reformulations.
     /// Use [`Self::inherited_prefix`] to check which ancestor declarations were inherited.
     #[must_use]
-    pub fn inherits_from(&self, ancestor: &Model) -> bool {
+    pub fn inherits_from(&self, ancestor: &ModelCore) -> bool {
         self.id() == ancestor.id() || self.lineage.iter().any(|(id, _)| id == ancestor.id())
     }
 
@@ -632,7 +633,7 @@ impl Model {
     /// Returns current counts for the same model, or `None` if this model is not
     /// a descendant of `ancestor`.
     #[must_use]
-    pub fn inherited_prefix(&self, ancestor: &Model) -> Option<super::ModelPrefix> {
+    pub fn inherited_prefix(&self, ancestor: &ModelCore) -> Option<super::ModelPrefix> {
         if self.id() == ancestor.id() {
             return Some(self.lineage_prefix());
         }
@@ -644,7 +645,7 @@ impl Model {
     ///
     /// Returns `None` for independently constructed models.
     #[must_use]
-    pub fn shared_parameter_prefix(&self, other: &Model) -> Option<usize> {
+    pub fn shared_parameter_prefix(&self, other: &ModelCore) -> Option<usize> {
         if self.id() == other.id() {
             return Some(self.parameters.borrow().len());
         }

@@ -3,7 +3,7 @@ use oximo_expr::{ExprClass, ExprNode, QuadraticBuildError, evaluate, extract_qua
 
 #[test]
 fn checked_quadratic_ingestion_composes_compact_and_factored_inputs() {
-    let model = Model::new("checked polynomial composition");
+    let model = Model::untyped("checked polynomial composition");
     variable!(model, x);
     variable!(model, y);
     let compact = x * x + 2.0 * x * y + 3.0 * x + 4.0;
@@ -27,8 +27,8 @@ fn checked_quadratic_ingestion_composes_compact_and_factored_inputs() {
 
 #[test]
 fn checked_quadratic_ingestion_rejects_foreign_and_symbolic_inputs_even_at_zero_scale() {
-    let model = Model::new("checked polynomial provenance");
-    let other = Model::new("foreign polynomial");
+    let model = Model::untyped("checked polynomial provenance");
+    let other = Model::untyped("foreign polynomial");
     variable!(model, x);
     variable!(other, foreign);
     param!(model, p = 2.0);
@@ -71,7 +71,7 @@ fn checked_quadratic_ingestion_rejects_foreign_and_symbolic_inputs_even_at_zero_
 
 #[test]
 fn checked_quadratic_ingestion_rejects_numeric_failures_atomically() {
-    let model = Model::new("checked polynomial validation");
+    let model = Model::untyped("checked polynomial validation");
     variable!(model, x);
     variable!(model, y);
     let huge = f64::MAX * x * x + y + 1.0;
@@ -117,7 +117,7 @@ fn checked_quadratic_ingestion_rejects_numeric_failures_atomically() {
 
 #[test]
 fn registered_soc_sources_survive_consuming_arithmetic() {
-    let model = Model::new("SOC publication");
+    let model = Model::untyped("SOC publication");
     variable!(model, x);
     let term = 2.0 * x + 1.0;
     let bound = 3.0 * x + 2.0;
@@ -140,7 +140,7 @@ fn registered_soc_sources_survive_consuming_arithmetic() {
 
 #[test]
 fn registered_psd_sources_survive_consuming_the_matrix() {
-    let model = Model::new("PSD publication");
+    let model = Model::untyped("PSD publication");
     variable!(model, x);
     let matrix = SymmetricMatrix::from_upper_triangle(2, [x + 1.0, 2.0 * x, x + 4.0]);
     let cone = model.add_psd_constraint("cone", &matrix);
@@ -164,7 +164,7 @@ fn registered_psd_sources_survive_consuming_the_matrix() {
 
 #[test]
 fn registered_indicator_source_survives_consuming_arithmetic() {
-    let model = Model::new("indicator publication");
+    let model = Model::untyped("indicator publication");
     variable!(model, x);
     variable!(model, enabled, Binary);
     let source = 2.0 * x + 1.0;
@@ -186,7 +186,7 @@ fn registered_indicator_source_survives_consuming_arithmetic() {
 
 #[test]
 fn registered_objective_source_cannot_be_reused_in_place() {
-    let model = Model::new("objective publication");
+    let model = Model::untyped("objective publication");
     variable!(model, x);
     let source = x * x;
     objective!(model, Min, &source);
@@ -204,7 +204,7 @@ fn registered_objective_source_cannot_be_reused_in_place() {
 
 #[test]
 fn semantic_publication_protects_ids_before_model_registration() {
-    let model = Model::new("published function metadata");
+    let model = Model::untyped("published function metadata");
     variable!(model, x);
     let function = (x * x).into_function();
     let metadata = function.semantic_data();
@@ -223,10 +223,10 @@ fn semantic_publication_protects_ids_before_model_registration() {
 
 #[test]
 fn variable_coefficients_reject_foreign_id_collisions_without_changing_pending_terms() {
-    let model = Model::new("checked coefficients");
+    let model = Model::untyped("checked coefficients");
     variable!(model, x);
     variable!(model, y);
-    let other = Model::new("foreign coefficients");
+    let other = Model::untyped("foreign coefficients");
     variable!(other, foreign);
     assert_eq!(x.var_id(), foreign.var_id(), "raw variable IDs collide across models");
 
@@ -273,7 +273,7 @@ fn variable_coefficients_reject_foreign_id_collisions_without_changing_pending_t
 
 #[test]
 fn checked_variable_coefficients_reject_nonfinite_input_and_overflow_atomically() {
-    let model = Model::new("coefficient validation");
+    let model = Model::untyped("coefficient validation");
     variable!(model, x);
     let mut builder = model.quadratic_builder();
     builder.add_linear(f64::MAX, x).unwrap();
@@ -306,7 +306,7 @@ fn checked_variable_coefficients_reject_nonfinite_input_and_overflow_atomically(
 
 #[test]
 fn coefficients_expand_affine_products_and_reuse_builder() {
-    let m = Model::new("numeric quadratic");
+    let m = Model::untyped("numeric quadratic");
     variable!(m, x);
     variable!(m, y);
     let left = 2.0 * x + 3.0;
@@ -342,8 +342,8 @@ fn coefficients_expand_affine_products_and_reuse_builder() {
 
 #[test]
 fn validation_is_atomic_and_parameters_are_never_snapshotted() {
-    let m = Model::new("validation");
-    let other = Model::new("foreign");
+    let m = Model::untyped("validation");
+    let other = Model::untyped("foreign");
     variable!(m, x);
     variable!(other, y);
     param!(m, p = 2.0);
@@ -383,7 +383,7 @@ fn validation_is_atomic_and_parameters_are_never_snapshotted() {
 
 #[test]
 fn macro_arithmetic_reuses_handles_without_caller_clones() {
-    let m = Model::new("ergonomics");
+    let m = Model::untyped("ergonomics");
     variable!(m, x);
     variable!(m, y);
     param!(m, p = 2.0);
@@ -402,7 +402,7 @@ fn macro_arithmetic_reuses_handles_without_caller_clones() {
 
 #[test]
 fn cancellation_and_large_products_follow_construction_policy() {
-    let m = Model::new("thresholds");
+    let m = Model::untyped("thresholds");
     variable!(m, x[i in 0..34]);
     let mut builder = m.quadratic_builder();
     builder.add_product(2.0, x[0], x[1]).unwrap();
@@ -423,7 +423,7 @@ fn cancellation_and_large_products_follow_construction_policy() {
 
 #[test]
 fn macro_sums_keep_fresh_quadratics_unique_and_reused_roots_identical() {
-    let m = Model::new("sum ownership");
+    let m = Model::untyped("sum ownership");
     variable!(m, x);
     for filtered in [false, true] {
         let before = m.arena().len();
@@ -453,7 +453,7 @@ fn macro_sums_keep_fresh_quadratics_unique_and_reused_roots_identical() {
 
 #[test]
 fn builders_ingest_hessians_and_check_dynamic_affine_inputs_without_nodes() {
-    let m = Model::new("coefficient inputs");
+    let m = Model::untyped("coefficient inputs");
     variable!(m, x);
     let tiny = f64::from_bits(1);
     let v = x.var_id().unwrap();

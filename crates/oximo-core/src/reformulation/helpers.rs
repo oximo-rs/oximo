@@ -3,7 +3,7 @@
 use smol_str::SmolStr;
 
 use crate::domain::Domain;
-use crate::model::Model;
+use crate::model::ModelCore;
 use crate::var::ResolvedVariable as Variable;
 
 /// Bounds of the variable's domain, including the zero branch of semi-domains.
@@ -16,11 +16,11 @@ pub(crate) fn raw_effective_bounds(variable: &Variable) -> (f64, f64) {
     }
 }
 
-pub(crate) fn unique_variable_name(model: &Model, base: &str) -> SmolStr {
+pub(crate) fn unique_variable_name(model: &ModelCore, base: &str) -> SmolStr {
     unique_name(base, |candidate| model.variable_id(candidate).is_some())
 }
 
-pub(crate) fn unique_constraint_name(model: &Model, base: &str) -> SmolStr {
+pub(crate) fn unique_constraint_name(model: &ModelCore, base: &str) -> SmolStr {
     unique_name(base, |candidate| model.constraint_id(candidate).is_some())
 }
 

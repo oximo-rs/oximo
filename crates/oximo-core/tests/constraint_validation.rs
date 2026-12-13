@@ -14,7 +14,7 @@ fn assert_panics_with<R>(f: impl FnOnce() -> R, expected: &str) {
 
 #[test]
 fn invalid_bounds_are_rejected_without_consuming_names_or_ids() {
-    let m = Model::new("bounds");
+    let m = Model::untyped("bounds");
     variable!(m, x);
     for (lower, upper) in [
         (f64::NAN, 1.0),
@@ -57,8 +57,8 @@ fn invalid_bounds_are_rejected_without_consuming_names_or_ids() {
 
 #[test]
 fn foreign_scalar_and_soc_registration_panic_before_registering() {
-    let m = Model::new("local");
-    let other = Model::new("foreign");
+    let m = Model::untyped("local");
+    let other = Model::untyped("foreign");
     variable!(m, x);
     variable!(other, y);
     assert_panics_with(|| constraint!(m, row, y <= 1.0), "model");
@@ -75,7 +75,7 @@ fn foreign_scalar_and_soc_registration_panic_before_registering() {
 
 #[test]
 fn soc_checks_dimensions_and_dynamic_degree_before_registering() {
-    let m = Model::new("cones");
+    let m = Model::untyped("cones");
     variable!(m, x);
     variable!(m, t);
     let vector = VectorAffineFunction::new([t.into_function(), x.into_function()]);
@@ -106,7 +106,7 @@ fn soc_checks_dimensions_and_dynamic_degree_before_registering() {
 
 #[test]
 fn affine_powers_extract_and_rebind_without_freezing_parameters() {
-    let m = Model::new("affine powers");
+    let m = Model::untyped("affine powers");
     variable!(m, x);
     param!(m, p = 2.0);
     let expressions = [x.powi(0), x.powi(1), p.powi(3) * x.powi(1), x.sin().powi(0)];
@@ -133,7 +133,7 @@ fn affine_powers_extract_and_rebind_without_freezing_parameters() {
 
 #[test]
 fn scalar_zero_division_is_rejected_before_emitting_nodes() {
-    let m = Model::new("division");
+    let m = Model::untyped("division");
     variable!(m, x);
     let quadratic = x.square();
     let before = m.arena().len();
@@ -150,8 +150,8 @@ fn scalar_zero_division_is_rejected_before_emitting_nodes() {
 
 #[test]
 fn indicator_inputs_are_checked_before_registration() {
-    let m = Model::new("indicators");
-    let other = Model::new("other");
+    let m = Model::untyped("indicators");
+    let other = Model::untyped("other");
     variable!(m, b, Binary);
     variable!(m, x);
     variable!(other, y);
@@ -171,7 +171,7 @@ fn indicator_inputs_are_checked_before_registration() {
 #[test]
 fn indexed_invalid_infinity_rolls_back_worker_nodes_and_rows() {
     rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap().install(|| {
-        let m = Model::new("batch bounds");
+        let m = Model::untyped("batch bounds");
         variable!(m, x[i in 0..2048]);
         let mut bounds = [1.0; 2048];
         bounds[1000] = f64::NEG_INFINITY;

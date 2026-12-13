@@ -5,7 +5,7 @@ fn first<const N: usize>(values: [f64; N]) -> f64 {
 }
 
 fn main() {
-    let m = Model::new("constant contexts");
+    let m = Model::untyped("constant contexts");
     variable!(m, x);
     // Model-context rewriting leaves constant contexts untouched.
     objective!(m, Min, {

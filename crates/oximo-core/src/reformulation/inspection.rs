@@ -2,10 +2,10 @@
 
 use std::cell::Ref;
 
-use crate::{Model, Variable};
+use crate::{ModelCore, Variable};
 
 pub(crate) fn variables<'model>(
-    model: &'model Model,
+    model: &'model ModelCore,
     indices: impl ExactSizeIterator<Item = usize>,
 ) -> impl ExactSizeIterator<Item = Ref<'model, Variable>> {
     let variables = model.variables();

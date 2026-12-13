@@ -16,7 +16,7 @@ fn median(mut sample: impl FnMut() -> u128) -> u128 {
 }
 
 fn shared_rows(width: usize, dynamic: bool, indexed: bool) -> u128 {
-    let model = Model::new("shared");
+    let model = Model::untyped("shared");
     variable!(model, x[i in 0..width]);
     let expr = sum!(model, x[i].square() for i in 0..width);
     let keys = Set::range(0..4096usize);
@@ -38,7 +38,7 @@ fn shared_rows(width: usize, dynamic: bool, indexed: bool) -> u128 {
 }
 
 fn unique_rows(dynamic: bool) -> u128 {
-    let model = Model::new("unique");
+    let model = Model::untyped("unique");
     variable!(model, x);
     let expressions: Vec<_> = (0..8192).map(|_| x.square()).collect();
     let start = Instant::now();

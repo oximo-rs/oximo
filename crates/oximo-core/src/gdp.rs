@@ -17,7 +17,11 @@ use crate::function_set::{
     ScalarConstraintInput, SocHeadInput, SocMember,
 };
 use crate::set::SetData;
-use crate::{FromIndexKey, LookupKey, Model, ReformulatedModel, Set};
+use crate::target::{Supports, Target, Untyped};
+use crate::{
+    Binary, FromIndexKey, LookupKey, ModelCore, ReformulatedModel, RotatedSecondOrderCone,
+    SecondOrderCone, Set, SingleVariable, VectorAffineData,
+};
 
 macro_rules! gdp_id {
     ($name:ident) => {
@@ -39,16 +43,50 @@ gdp_id!(DisjunctSocConstraintId);
 gdp_id!(LogicalConstraintId);
 
 /// A logical decision with an explicit algebraic binary counterpart.
-#[derive(Clone, Copy, Debug)]
-pub struct BooleanHandle<'a> {
-    model: &'a Model,
+///
+/// The handle carries the model's compile-time target `T`.
+/// Rows added through its [`context`](Self::context) are checked against `T`,
+/// as rows added to the model are.
+pub struct BooleanHandle<'a, T: Target = Untyped> {
+    model: &'a ModelCore,
     id: BooleanId,
+    target: PhantomData<fn() -> T>,
+}
+
+impl<T: Target> Clone for BooleanHandle<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Target> Copy for BooleanHandle<'_, T> {}
+
+impl<T: Target> std::fmt::Debug for BooleanHandle<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BooleanHandle").field("model", &self.model).field("id", &self.id).finish()
+    }
 }
 
 /// A disjunct is the group of conditional rows attached to a Boolean decision.
-pub type DisjunctHandle<'a> = BooleanHandle<'a>;
+pub type DisjunctHandle<'a, T = Untyped> = BooleanHandle<'a, T>;
 
 impl<'a> BooleanHandle<'a> {
+    const fn new(model: &'a ModelCore, id: BooleanId) -> Self {
+        Self { model, id, target: PhantomData }
+    }
+}
+
+impl<'a, T: Target> BooleanHandle<'a, T> {
+    /// Forget the target, for registration code that is already checked.
+    pub(crate) const fn untyped(self) -> BooleanHandle<'a> {
+        BooleanHandle::new(self.model, self.id)
+    }
+
+    /// Attach the target `U` without checks.
+    pub(crate) const fn with_target<U: Target>(self) -> BooleanHandle<'a, U> {
+        BooleanHandle { model: self.model, id: self.id, target: PhantomData }
+    }
+
     pub const fn id(self) -> BooleanId {
         self.id
     }
@@ -65,8 +103,9 @@ impl<'a> BooleanHandle<'a> {
         self.model.variable_handle(self.model.gdp.borrow().booleans[self.id.index()].binary)
     }
 
-    pub fn context(self) -> DisjunctContext<'a> {
-        DisjunctContext { model: self.model, indicator: self.id }
+    /// The constraint receiver of this disjunct, checked against the target.
+    pub fn context(self) -> DisjunctContext<'a, T> {
+        DisjunctContext { model: self.model, indicator: self.id, target: PhantomData }
     }
 
     pub fn implies(self, other: impl Into<LogicalExpr>) -> LogicalExpr {
@@ -78,13 +117,13 @@ impl<'a> BooleanHandle<'a> {
     }
 }
 
-impl From<BooleanHandle<'_>> for BooleanId {
-    fn from(value: BooleanHandle<'_>) -> Self {
+impl<T: Target> From<BooleanHandle<'_, T>> for BooleanId {
+    fn from(value: BooleanHandle<'_, T>) -> Self {
         value.id
     }
 }
 
-impl std::fmt::Display for BooleanHandle<'_> {
+impl<T: Target> std::fmt::Display for BooleanHandle<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.model.gdp.borrow().booleans[self.id.index()].name)
     }
@@ -210,14 +249,14 @@ impl From<bool> for LogicalExpr {
     }
 }
 
-impl From<BooleanHandle<'_>> for LogicalExpr {
-    fn from(value: BooleanHandle<'_>) -> Self {
+impl<T: Target> From<BooleanHandle<'_, T>> for LogicalExpr {
+    fn from(value: BooleanHandle<'_, T>) -> Self {
         Self::Boolean { id: value.id, model_id: value.model.id() }
     }
 }
 
-impl From<&BooleanHandle<'_>> for LogicalExpr {
-    fn from(value: &BooleanHandle<'_>) -> Self {
+impl<T: Target> From<&BooleanHandle<'_, T>> for LogicalExpr {
+    fn from(value: &BooleanHandle<'_, T>) -> Self {
         (*value).into()
     }
 }
@@ -233,8 +272,8 @@ impl LogicalExpr {
 }
 
 macro_rules! logical_ops {
-    ($ty:ty) => {
-        impl Not for $ty {
+    ([$($g:tt)*] $ty:ty) => {
+        impl<$($g)*> Not for $ty {
             type Output = LogicalExpr;
 
             fn not(self) -> Self::Output {
@@ -242,7 +281,7 @@ macro_rules! logical_ops {
             }
         }
 
-        impl<R: Into<LogicalExpr>> BitAnd<R> for $ty {
+        impl<R: Into<LogicalExpr>, $($g)*> BitAnd<R> for $ty {
             type Output = LogicalExpr;
 
             fn bitand(self, rhs: R) -> Self::Output {
@@ -250,7 +289,7 @@ macro_rules! logical_ops {
             }
         }
 
-        impl<R: Into<LogicalExpr>> BitOr<R> for $ty {
+        impl<R: Into<LogicalExpr>, $($g)*> BitOr<R> for $ty {
             type Output = LogicalExpr;
 
             fn bitor(self, rhs: R) -> Self::Output {
@@ -258,7 +297,7 @@ macro_rules! logical_ops {
             }
         }
 
-        impl<R: Into<LogicalExpr>> BitXor<R> for $ty {
+        impl<R: Into<LogicalExpr>, $($g)*> BitXor<R> for $ty {
             type Output = LogicalExpr;
 
             fn bitxor(self, rhs: R) -> Self::Output {
@@ -267,12 +306,12 @@ macro_rules! logical_ops {
         }
     };
 }
-logical_ops!(BooleanHandle<'_>);
-logical_ops!(LogicalExpr);
+logical_ops!([T: Target] BooleanHandle<'_, T>);
+logical_ops!([] LogicalExpr);
 
 macro_rules! bool_left_ops {
-    ($ty:ty) => {
-        impl BitAnd<$ty> for bool {
+    ([$($g:tt)*] $ty:ty) => {
+        impl<$($g)*> BitAnd<$ty> for bool {
             type Output = LogicalExpr;
 
             fn bitand(self, rhs: $ty) -> LogicalExpr {
@@ -280,7 +319,7 @@ macro_rules! bool_left_ops {
             }
         }
 
-        impl BitOr<$ty> for bool {
+        impl<$($g)*> BitOr<$ty> for bool {
             type Output = LogicalExpr;
 
             fn bitor(self, rhs: $ty) -> LogicalExpr {
@@ -288,7 +327,7 @@ macro_rules! bool_left_ops {
             }
         }
 
-        impl BitXor<$ty> for bool {
+        impl<$($g)*> BitXor<$ty> for bool {
             type Output = LogicalExpr;
 
             fn bitxor(self, rhs: $ty) -> LogicalExpr {
@@ -297,8 +336,8 @@ macro_rules! bool_left_ops {
         }
     };
 }
-bool_left_ops!(BooleanHandle<'_>);
-bool_left_ops!(LogicalExpr);
+bool_left_ops!([T: Target] BooleanHandle<'_, T>);
+bool_left_ops!([] LogicalExpr);
 
 pub fn implies(a: impl Into<LogicalExpr>, b: impl Into<LogicalExpr>) -> LogicalExpr {
     LogicalExpr::Implies(Box::new(a.into()), Box::new(b.into()))
@@ -843,7 +882,7 @@ impl GdpHullQuadraticFallback {
     #[must_use]
     pub const fn display<'a>(
         &'a self,
-        model: &'a crate::Model,
+        model: &'a crate::ModelCore,
     ) -> crate::display::GdpHullQuadraticFallbackDisplay<'a> {
         crate::display::GdpHullQuadraticFallbackDisplay::new(model, self)
     }
@@ -1067,7 +1106,7 @@ impl GdpReformulationReport {
     #[must_use]
     pub fn display<'a>(
         &'a self,
-        model: &'a crate::Model,
+        model: &'a crate::ModelCore,
     ) -> crate::reformulation::ReformulationDisplay<'a> {
         self.assert_model(model);
         crate::reformulation::ReformulationDisplay::gdp(self, model)
@@ -1081,13 +1120,13 @@ impl GdpReformulationReport {
     /// Panics for a foreign model, an unknown variable ID, or a mutably borrowed registry.
     pub fn generated_variables<'model>(
         &self,
-        model: &'model crate::Model,
+        model: &'model crate::ModelCore,
     ) -> impl ExactSizeIterator<Item = Ref<'model, crate::Variable>> + use<'model> {
         self.assert_model(model);
         crate::reformulation::inspection::variables(model, self.0.generated_variables.clone())
     }
 
-    fn assert_model(&self, model: &crate::Model) {
+    fn assert_model(&self, model: &crate::ModelCore) {
         assert!(
             self.model_id().is_none_or(|owner| owner == model.id()),
             "reformulation report belongs to a different model"
@@ -1172,7 +1211,7 @@ pub struct GdpSnapshot {
 }
 
 /// Borrowed inspection of GDP source records. Holds an immutable registry borrow
-/// until dropped. Use [`Model::gdp_snapshot`] to retain an independent copy.
+/// until dropped. Use [`Model::gdp_snapshot`](crate::ModelCore::gdp_snapshot) to retain an independent copy.
 #[derive(Debug)]
 pub struct GdpView<'a> {
     data: Ref<'a, GdpSnapshot>,
@@ -1417,6 +1456,40 @@ impl GdpData {
         }
     }
 
+    /// Whether `report` lists every pending row, cone, disjunction, and logical
+    /// constraint exactly once, with no other sources.
+    fn covers_pending(&self, report: &GdpReformulationReport) -> bool {
+        fn covers(pending: std::ops::Range<usize>, sources: impl Iterator<Item = usize>) -> bool {
+            let mut seen = vec![false; pending.len()];
+            for source in sources {
+                let Some(slot) = source.checked_sub(pending.start).and_then(|i| seen.get_mut(i))
+                else {
+                    return false;
+                };
+                if std::mem::replace(slot, true) {
+                    return false;
+                }
+            }
+
+            seen.into_iter().all(|covered| covered)
+        }
+
+        let starts = self.pending_starts;
+        covers(starts.rows..self.rows.len(), report.rows.iter().map(|a| a.source.index()))
+            && covers(
+                starts.soc_constraints..self.soc_constraints.len(),
+                report.soc_constraints.iter().map(|a| a.source.index()),
+            )
+            && covers(
+                starts.disjunctions..self.disjunctions.len(),
+                report.disjunctions.iter().map(|a| a.source.index()),
+            )
+            && covers(
+                starts.logical_constraints..self.logical_constraints.len(),
+                report.logical_constraints.iter().map(|a| a.source.index()),
+            )
+    }
+
     #[inline]
     pub(crate) fn has_pending(&self) -> bool {
         // Check the cheap incremental assertion path first.
@@ -1437,7 +1510,7 @@ impl GdpData {
 
 macro_rules! component_lookup {
     ($id_method:ident, $named:ident, $rebind:ident, $field:ident, $id:ident, $handle:ident) => {
-        impl Model {
+        impl ModelCore {
             pub fn $id_method(&self, name: &str) -> Option<$id> {
                 self.gdp
                     .borrow()
@@ -1494,7 +1567,7 @@ component_lookup!(
     LogicalConstraintHandle
 );
 
-fn check_logic(model: &Model, expression: &LogicalExpr) {
+fn check_logic(model: &ModelCore, expression: &LogicalExpr) {
     let mut stack = vec![expression];
 
     while let Some(e) = stack.pop() {
@@ -1520,7 +1593,7 @@ fn check_logic(model: &Model, expression: &LogicalExpr) {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Inspect the logical and conditional source representation.
     pub fn gdp(&self) -> GdpView<'_> {
         GdpView { data: Ref::map(self.gdp.borrow(), |d| &d.snapshot) }
@@ -1580,53 +1653,47 @@ impl Model {
     ///
     /// # Panics
     /// Panics for duplicate GDP names or numeric ID exhaustion.
-    pub fn add_boolean(&self, name: impl Into<SmolStr>) -> BooleanHandle<'_> {
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_boolean(&self, name: impl Into<SmolStr>) -> BooleanHandle<'_> {
         let name = name.into();
         assert!(!self.gdp.borrow().names.contains(&name), "GDP name {name:?} already registered");
         let index = u32::try_from(self.gdp.borrow().booleans.len()).expect("Boolean ID overflow");
         let binary_name = self.__gdp_unique_variable_name(&format!("__oximo_gdp_boolean{index}"));
-        let binary = self.__var(binary_name).binary().build().var_id().expect("binary variable");
+        let binary =
+            self.__untyped_var(binary_name).binary().build().var_id().expect("binary variable");
         self.gdp.borrow_mut().register_boolean(name, binary);
-        BooleanHandle { model: self, id: BooleanId(index) }
+        BooleanHandle::new(self, BooleanId(index))
     }
 
     /// Rebind a numeric Boolean ID to this model, including an independent clone.
     ///
     /// # Panics
     /// Panics if the ID is not registered on this model.
-    pub fn boolean_handle(&self, id: BooleanId) -> BooleanHandle<'_> {
+    pub(crate) fn boolean_handle(&self, id: BooleanId) -> BooleanHandle<'_> {
         assert!(id.index() < self.gdp.borrow().booleans.len(), "unknown Boolean ID");
-        BooleanHandle { model: self, id }
+        BooleanHandle::new(self, id)
     }
 
-    pub fn boolean_handle_by_name(&self, name: &str) -> Option<BooleanHandle<'_>> {
+    pub(crate) fn boolean_handle_by_name(&self, name: &str) -> Option<BooleanHandle<'_>> {
         self.boolean_id(name).and_then(|id| self.boolean_handle_from_id(id))
     }
 
     /// Bind a model-local numeric ID without panicking for an unknown ID.
-    pub fn boolean_handle_from_id(&self, id: BooleanId) -> Option<BooleanHandle<'_>> {
-        (id.index() < self.gdp.borrow().booleans.len()).then_some(BooleanHandle { model: self, id })
+    pub(crate) fn boolean_handle_from_id(&self, id: BooleanId) -> Option<BooleanHandle<'_>> {
+        (id.index() < self.gdp.borrow().booleans.len()).then_some(BooleanHandle::new(self, id))
     }
 
     #[doc(hidden)]
-    pub fn __gdp_context<'a>(&'a self, indicator: BooleanHandle<'a>) -> DisjunctContext<'a> {
+    pub fn __gdp_context<'a, T: Target>(
+        &'a self,
+        indicator: BooleanHandle<'a, T>,
+    ) -> DisjunctContext<'a, T> {
         assert_eq!(indicator.model_id(), self.id(), "foreign GDP indicator");
         indicator.context()
     }
 
     #[doc(hidden)]
-    pub fn __gdp_disjunct<'a>(
-        &'a self,
-        name: impl Into<SmolStr>,
-        rule: impl FnOnce(DisjunctContext<'a>),
-    ) -> BooleanHandle<'a> {
-        let indicator = self.add_boolean(name);
-        rule(indicator.context());
-        indicator
-    }
-
-    #[doc(hidden)]
-    pub fn __gdp_disjunction<'a>(
+    pub(crate) fn __untyped_gdp_disjunction<'a>(
         &'a self,
         name: impl Into<SmolStr>,
         branches: impl IntoIterator<Item = BooleanHandle<'a>>,
@@ -1654,8 +1721,7 @@ impl Model {
         DisjunctionHandle { id, model_id: self.id() }
     }
 
-    #[doc(hidden)]
-    pub fn __gdp_logic(
+    pub(crate) fn __untyped_gdp_logic(
         &self,
         name: impl Into<SmolStr>,
         expression: impl Into<LogicalExpr>,
@@ -1722,7 +1788,7 @@ impl Model {
     }
 
     #[doc(hidden)]
-    pub fn __gdp_clone(&self) -> Model {
+    pub fn __gdp_clone(&self) -> ModelCore {
         self.clone_preserving_ids_with_capacity(0, 0, 0)
     }
 
@@ -1735,6 +1801,15 @@ impl Model {
         self.arena.borrow_mut().__reserve_nodes(nodes);
     }
 
+    /// Record a completed GDP reformulation. Used by `oximo-gdp`.
+    ///
+    /// This hook is trusted and cannot verify that the reported artifacts
+    /// correctly reformulate their sources. Only `oximo-gdp` should call it.
+    ///
+    /// # Panics
+    /// Panics before modifying the model if `report` does not list every pending
+    /// GDP row, cone, disjunction, and logical constraint exactly once, or if any
+    /// variable in `variables` does not belong to the model.
     #[doc(hidden)]
     pub fn __gdp_finish(
         &self,
@@ -1743,6 +1818,16 @@ impl Model {
         parameters: Vec<ParamId>,
         constraints: Vec<ConstraintId>,
     ) {
+        assert!(
+            self.gdp.borrow().covers_pending(&report),
+            "a GDP reformulation report must name every pending GDP source exactly once, \
+             and no other source"
+        );
+        let num_variables = self.num_variables();
+        assert!(
+            variables.iter().all(|id| id.index() < num_variables),
+            "a GDP reformulation report names a variable the model does not have"
+        );
         self.lock_bound_parameters(variables.iter().copied(), "GDP");
         self.gdp.borrow_mut().finish(report, variables, constraints);
         self.arena.borrow_mut().__lock_parameters(parameters);
@@ -1765,13 +1850,33 @@ impl ReformulatedModel {
 /// Constraint receiver for a disjunct block.
 /// This does not dereference to `Model`, so variables and
 /// objectives cannot accidentally become conditional.
-#[derive(Clone, Copy, Debug)]
-pub struct DisjunctContext<'a> {
-    model: &'a Model,
+///
+/// Rows and cones added here need the same function-in-set support from the
+/// target `T` as rows added to the model.
+pub struct DisjunctContext<'a, T: Target = Untyped> {
+    model: &'a ModelCore,
     indicator: BooleanId,
+    target: PhantomData<fn() -> T>,
 }
 
-impl<'a> DisjunctContext<'a> {
+impl<T: Target> Clone for DisjunctContext<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Target> Copy for DisjunctContext<'_, T> {}
+
+impl<T: Target> std::fmt::Debug for DisjunctContext<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DisjunctContext")
+            .field("model", &self.model)
+            .field("indicator", &self.indicator)
+            .finish()
+    }
+}
+
+impl<'a, T: Target> DisjunctContext<'a, T> {
     fn qualify(&self, name: &str) -> String {
         format!("{}::{name}", self.model.gdp.borrow().booleans[self.indicator.index()].name)
     }
@@ -1786,7 +1891,18 @@ impl<'a> DisjunctContext<'a> {
     /// # Panics
     /// Panics for foreign expressions, duplicate names, invalid bounds, ID
     /// exhaustion, or edits to an already transformed disjunct.
-    pub fn add_constraint(
+    pub fn add_constraint<C: ScalarConstraintInput>(
+        &self,
+        name: impl Into<SmolStr>,
+        c: C,
+    ) -> DisjunctConstraintHandle
+    where
+        T: Supports<C::Function, C::Set>,
+    {
+        self.row(name, c)
+    }
+
+    fn row(
         &self,
         name: impl Into<SmolStr>,
         c: impl ScalarConstraintInput,
@@ -1799,23 +1915,29 @@ impl<'a> DisjunctContext<'a> {
     }
 
     #[doc(hidden)]
-    pub fn __add_constraint_auto(&self, c: impl ScalarConstraintInput) -> DisjunctConstraintHandle {
-        self.add_constraint(self.__gdp_auto_name("c"), c)
+    pub fn __add_constraint_auto<C: ScalarConstraintInput>(&self, c: C) -> DisjunctConstraintHandle
+    where
+        T: Supports<C::Function, C::Set>,
+    {
+        self.row(self.__gdp_auto_name("c"), c)
     }
 
     /// Register a conditional explicit cone `||terms||_2 <= t`, with names
     /// scoped to this disjunct.
     ///
     /// # Panics
-    /// Panics under the conditions of [`Model::add_soc_constraint`], for
+    /// Panics under the conditions of [`Model::add_soc_constraint`](crate::Model::add_soc_constraint), for
     /// duplicate GDP names, or for edits to an already transformed disjunct.
     pub fn add_soc_constraint<A: IntoAffineFunction<'a>, B: SocMember<'a>>(
         &self,
         name: impl Into<SmolStr>,
         terms: impl IntoIterator<Item = A>,
         t: B,
-    ) -> DisjunctSocConstraintHandle {
-        self.__add_soc_constraint_head(name, terms, t)
+    ) -> DisjunctSocConstraintHandle
+    where
+        T: Supports<VectorAffineData, SecondOrderCone>,
+    {
+        self.cone(name, terms, t)
     }
 
     /// Register a conditional rotated cone `||terms||_2^2 <= 2 u v`,
@@ -1833,13 +1955,28 @@ impl<'a> DisjunctContext<'a> {
         terms: impl IntoIterator<Item = A>,
         u: U,
         v: V,
-    ) -> DisjunctSocConstraintHandle {
-        self.__add_soc_constraint_head(name, terms, RotatedHead(u, v))
+    ) -> DisjunctSocConstraintHandle
+    where
+        T: Supports<VectorAffineData, RotatedSecondOrderCone>,
+    {
+        self.cone(name, terms, RotatedHead(u, v))
     }
 
     /// Backs `soc_constraint!` inside a disjunct body.
     #[doc(hidden)]
     pub fn __add_soc_constraint_head<A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+        &self,
+        name: impl Into<SmolStr>,
+        terms: impl IntoIterator<Item = A>,
+        head: B,
+    ) -> DisjunctSocConstraintHandle
+    where
+        T: Supports<VectorAffineData, B::Set>,
+    {
+        self.cone(name, terms, head)
+    }
+
+    fn cone<A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
         &self,
         name: impl Into<SmolStr>,
         terms: impl IntoIterator<Item = A>,
@@ -1861,26 +1998,30 @@ impl<'a> DisjunctContext<'a> {
         &self,
         terms: impl IntoIterator<Item = A>,
         head: B,
-    ) -> DisjunctSocConstraintHandle {
-        self.__add_soc_constraint_head(self.__gdp_auto_name("soc"), terms, head)
+    ) -> DisjunctSocConstraintHandle
+    where
+        T: Supports<VectorAffineData, B::Set>,
+    {
+        self.cone(self.__gdp_auto_name("soc"), terms, head)
     }
 
     #[doc(hidden)]
-    pub fn __add_soc_constraints_over<K, T, A, B>(
+    pub fn __add_soc_constraints_over<K, I, A, B>(
         &self,
         prefix: &str,
         set: &Set<K>,
-        rule: impl Fn(K) -> (T, B),
+        rule: impl Fn(K) -> (I, B),
     ) -> GdpFamily<K, DisjunctSocConstraintHandle>
     where
         K: FromIndexKey,
-        T: IntoIterator<Item = A>,
+        I: IntoIterator<Item = A>,
         A: IntoAffineFunction<'a>,
         B: SocHeadInput<'a>,
+        T: Supports<VectorAffineData, B::Set>,
     {
         self.model.__gdp_family_over(prefix, set, |k, name| {
             let (terms, head) = rule(k);
-            self.__add_soc_constraint_head(name, terms, head)
+            self.cone(name, terms, head)
         })
     }
 
@@ -1891,16 +2032,29 @@ impl<'a> DisjunctContext<'a> {
         mid: Expr<'a, D>,
         lo: B1,
         hi: B2,
+    ) -> GdpRangeHandles
+    where
+        T: crate::target::SupportsRange<'a, D, B1, B2, crate::target::DisjunctRange>,
+    {
+        self.range(name, mid, lo, hi)
+    }
+
+    fn range<D: FunctionDegree, B1: IntoRhs<'a, D>, B2: IntoRhs<'a, D>>(
+        &self,
+        name: &str,
+        mid: Expr<'a, D>,
+        lo: B1,
+        hi: B2,
     ) -> GdpRangeHandles {
         if let (Some(lower), Some(upper)) = (lo.const_bound(), hi.const_bound()) {
-            GdpRangeHandles::Interval(self.add_constraint(
+            GdpRangeHandles::Interval(self.row(
                 name,
                 crate::Constraint::new(mid.into_function(), crate::Interval { lower, upper }),
             ))
         } else {
             GdpRangeHandles::Split {
-                lower: self.add_constraint(format!("{name}_lo"), mid.clone().ge(lo)),
-                upper: self.add_constraint(format!("{name}_hi"), mid.le(hi)),
+                lower: self.row(format!("{name}_lo"), mid.clone().ge(lo)),
+                upper: self.row(format!("{name}_hi"), mid.le(hi)),
             }
         }
     }
@@ -1911,13 +2065,16 @@ impl<'a> DisjunctContext<'a> {
         mid: Expr<'a, D>,
         lo: B1,
         hi: B2,
-    ) -> GdpRangeHandles {
+    ) -> GdpRangeHandles
+    where
+        T: crate::target::SupportsRange<'a, D, B1, B2, crate::target::DisjunctRange>,
+    {
         if lo.const_bound().is_some() && hi.const_bound().is_some() {
-            self.__add_range(&self.__gdp_auto_name("c"), mid, lo, hi)
+            self.range(&self.__gdp_auto_name("c"), mid, lo, hi)
         } else {
             GdpRangeHandles::Split {
-                lower: self.__add_constraint_auto(mid.clone().ge(lo)),
-                upper: self.__add_constraint_auto(mid.le(hi)),
+                lower: self.row(self.__gdp_auto_name("c"), mid.clone().ge(lo)),
+                upper: self.row(self.__gdp_auto_name("c"), mid.le(hi)),
             }
         }
     }
@@ -1928,8 +2085,11 @@ impl<'a> DisjunctContext<'a> {
         prefix: &str,
         set: &Set<K>,
         rule: impl Fn(K) -> C,
-    ) -> GdpFamily<K, DisjunctConstraintHandle> {
-        self.model.__gdp_family_over(prefix, set, |k, name| self.add_constraint(name, rule(k)))
+    ) -> GdpFamily<K, DisjunctConstraintHandle>
+    where
+        T: Supports<C::Function, C::Set>,
+    {
+        self.model.__gdp_family_over(prefix, set, |k, name| self.row(name, rule(k)))
     }
 
     #[doc(hidden)]
@@ -1943,20 +2103,23 @@ impl<'a> DisjunctContext<'a> {
         prefix: &str,
         set: &Set<K>,
         rule: impl Fn(K) -> (Expr<'a, D>, B1, B2),
-    ) -> GdpFamily<K, GdpRangeHandles> {
+    ) -> GdpFamily<K, GdpRangeHandles>
+    where
+        T: crate::target::SupportsRange<'a, D, B1, B2, crate::target::DisjunctRange>,
+    {
         self.model.__gdp_family_over(prefix, set, |k, name| {
             let (mid, lo, hi) = rule(k);
-            self.__add_range(&name, mid, lo, hi)
+            self.range(&name, mid, lo, hi)
         })
     }
 
     #[doc(hidden)]
-    pub fn __gdp_family_over<K: FromIndexKey, T>(
+    pub fn __gdp_family_over<K: FromIndexKey, V>(
         &self,
         prefix: &str,
         set: &Set<K>,
-        rule: impl FnMut(K, String) -> T,
-    ) -> GdpFamily<K, T> {
+        rule: impl FnMut(K, String) -> V,
+    ) -> GdpFamily<K, V> {
         self.model.__gdp_family_over(prefix, set, rule)
     }
 
@@ -1969,20 +2132,26 @@ impl<'a> DisjunctContext<'a> {
     ///
     /// # Panics
     /// Panics for duplicate names, ID exhaustion, or a transformed context.
-    pub fn add_boolean(&self, name: impl Into<SmolStr>) -> BooleanHandle<'a> {
+    pub fn add_boolean(&self, name: impl Into<SmolStr>) -> BooleanHandle<'a, T>
+    where
+        T: Supports<SingleVariable, Binary>,
+    {
         assert!(
             self.model.gdp.borrow().booleans[self.indicator.index()].state == DisjunctState::Open,
             "cannot edit a transformed disjunct"
         );
-        self.model.add_boolean(self.qualify(&name.into()))
+        self.model.__untyped_add_boolean(self.qualify(&name.into())).with_target()
     }
 
     #[doc(hidden)]
     pub fn __gdp_disjunct(
         &self,
         name: impl Into<SmolStr>,
-        rule: impl FnOnce(DisjunctContext<'a>),
-    ) -> BooleanHandle<'a> {
+        rule: impl FnOnce(DisjunctContext<'a, T>),
+    ) -> BooleanHandle<'a, T>
+    where
+        T: Supports<SingleVariable, Binary>,
+    {
         let indicator = self.add_boolean(name);
         rule(indicator.context());
         indicator
@@ -1992,12 +2161,15 @@ impl<'a> DisjunctContext<'a> {
     pub fn __gdp_disjunction(
         &self,
         name: impl Into<SmolStr>,
-        branches: impl IntoIterator<Item = BooleanHandle<'a>>,
+        branches: impl IntoIterator<Item = BooleanHandle<'a, T>>,
         kind: DisjunctionKind,
-    ) -> DisjunctionHandle {
+    ) -> DisjunctionHandle
+    where
+        T: Supports<SingleVariable, Binary>,
+    {
         self.model.register_disjunction(
             self.qualify(&name.into()).into(),
-            branches.into_iter().collect(),
+            branches.into_iter().map(BooleanHandle::untyped).collect(),
             kind,
             Some(self.indicator),
         )
@@ -2008,7 +2180,10 @@ impl<'a> DisjunctContext<'a> {
         &self,
         name: impl Into<SmolStr>,
         expression: impl Into<LogicalExpr>,
-    ) -> LogicalConstraintHandle {
+    ) -> LogicalConstraintHandle
+    where
+        T: Supports<SingleVariable, Binary>,
+    {
         self.model.register_logic(
             self.qualify(&name.into()).into(),
             expression.into(),
@@ -2022,12 +2197,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_finish_report_must_cover_every_pending_source() {
+        use crate::prelude::*;
+        let model = Model::untyped("pending");
+        variable!(model, x);
+        let a = disjunct!(model, a, |d| {
+            constraint!(d, x >= 1.0);
+        });
+        let b = disjunct!(model, b, |d| {
+            constraint!(d, x <= 0.0);
+        });
+        disjunction!(model, choose, [a, b]);
+        let forged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.__gdp_finish(GdpReformulationReport::default(), vec![], vec![], vec![]);
+        }));
+        assert!(forged.is_err());
+        assert!(model.has_unreformulated_gdp());
+    }
+
+    #[test]
+    fn a_finish_report_naming_a_source_twice_or_out_of_range_changes_nothing() {
+        use crate::prelude::*;
+        let model = Model::untyped("malformed report");
+        variable!(model, x);
+        disjunct!(model, a, |d| {
+            constraint!(d, x >= 1.0);
+        });
+        let row = |index| GdpRowArtifacts {
+            source: DisjunctConstraintId(index),
+            constraints: Vec::new(),
+            lower_m: None,
+            upper_m: None,
+            hierarchical_m: Vec::new(),
+        };
+        for rows in [vec![row(0), row(0)], vec![row(0), row(7)]] {
+            let report: GdpReformulationReport =
+                GdpReformulationReportData { rows, ..Default::default() }.into();
+            let forged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                model.__gdp_finish(report, vec![], vec![], vec![]);
+            }));
+            assert!(forged.is_err());
+            assert!(model.has_unreformulated_gdp());
+            assert_eq!(
+                model.gdp().rows[0].state,
+                ReformulationState::Pending,
+                "the malformed report changed the model"
+            );
+        }
+    }
+
+    #[test]
     #[expect(
         clippy::redundant_clone,
         reason = "the regression verifies Clone preserves logical expressions"
     )]
     fn logical_clone_preserves_variants_child_order_and_provenance() {
-        let model = Model::new("logical cloning");
+        let model = crate::Model::untyped("logical cloning");
         let a = model.add_boolean("a");
         let b = model.add_boolean("b");
         let expression = logical_and([
@@ -2052,7 +2277,7 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(128 * 1024)
             .spawn(|| {
-                let model = Model::new("mixed deep logic");
+                let model = crate::Model::untyped("mixed deep logic");
                 let a = model.add_boolean("a");
                 let b = model.add_boolean("b");
                 let mut expression: LogicalExpr = a.into();

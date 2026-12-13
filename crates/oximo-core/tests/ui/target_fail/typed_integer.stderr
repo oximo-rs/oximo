@@ -1,0 +1,34 @@
+error[E0277]: `AffineOnly` cannot solve `SingleVariable`-in-`oximo_core::Integer`
+ --> tests/ui/target_fail/typed_integer.rs:8:5
+  |
+8 |     variable!(m, x, Int);
+  |     ^^^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+  |
+help: the trait `oximo_core::Supports<SingleVariable, oximo_core::Integer>` is not implemented for `AffineOnly`
+ --> tests/ui/target_fail/../common/affine_only.rs
+  |
+  | pub enum AffineOnly {}
+  | ^^^^^^^^^^^^^^^^^^^
+  = note: see the generated support table in the documentation of `AffineOnly`
+  = note: or build the model with `Model::untyped` to defer the check to solve time
+help: `AffineOnly` implements trait `oximo_core::Supports<F, S>`
+ --> tests/ui/target_fail/../common/affine_only.rs
+  |
+  | impl Supports<ScalarFunctionData<Affine>, LessThan> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+...
+  | impl Supports<ScalarFunctionData<Affine>, GreaterThan> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::GreaterThan>`
+...
+  | impl Supports<ScalarFunctionData<Affine>, Interval> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::Interval>`
+note: required by a bound in `VarBuilder::<'a, T>::integer`
+ --> src/var.rs
+  |
+  | impl<'a, T: crate::Target> VarBuilder<'a, T> {
+...
+  |     pub fn integer(mut self) -> Self
+  |     where
+  |         T: crate::Supports<crate::SingleVariable, crate::Integer>,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `VarBuilder::<'a, T>::integer`
+  = note: this error originates in the macro `variable` (in Nightly builds, run with -Z macro-backtrace for more info)

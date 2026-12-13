@@ -31,7 +31,7 @@ fn same_coefficients(left: &QuadraticTerms, right: &QuadraticTerms) {
 
 #[test]
 fn hinted_and_unhinted_streams_match_bits_for_sparse_duplicate_and_cancelled_outputs() {
-    let m = Model::new("conservative quadratic hints");
+    let m = Model::untyped("conservative quadratic hints");
     variable!(m, x[i in 0..1024]);
 
     for (coefficient, weight, distinct, cancel) in [
@@ -73,7 +73,7 @@ fn hinted_and_unhinted_streams_match_bits_for_sparse_duplicate_and_cancelled_out
 
 #[test]
 fn quadratic_hints_keep_temporary_and_dependent_domains_evaluated_once() {
-    let m = Model::new("quadratic hint domains");
+    let m = Model::untyped("quadratic hint domains");
     variable!(m, x);
     let domains = RefCell::new(Vec::new());
     let visited = RefCell::new(Vec::new());
@@ -100,7 +100,7 @@ fn quadratic_hints_keep_temporary_and_dependent_domains_evaluated_once() {
 #[test]
 fn common_spellings_emit_one_node_and_match_the_builder() {
     for count in [1_usize, 8, 1024] {
-        let m = Model::new("monomial fusion");
+        let m = Model::untyped("monomial fusion");
         variable!(m, x[i in 0..8]);
         let mut builder = m.quadratic_builder();
         for i in 0..count {
@@ -133,7 +133,7 @@ fn common_spellings_emit_one_node_and_match_the_builder() {
 
 #[test]
 fn affine_offsets_borrows_and_consuming_inputs_expand_without_product_nodes() {
-    let m = Model::new("affine factors");
+    let m = Model::untyped("affine factors");
     variable!(m, x);
     variable!(m, y);
     let left = x + 3.0;
@@ -160,7 +160,7 @@ fn affine_offsets_borrows_and_consuming_inputs_expand_without_product_nodes() {
 
 #[test]
 fn pair_orientation_diagonals_and_cancellation_match_numeric_builder() {
-    let m = Model::new("pairs");
+    let m = Model::untyped("pairs");
     variable!(m, x[i in 0..3]);
     let data = [(2.0, 0, 1), (-2.0, 1, 0), (3.0, 2, 2), (0.0, 0, 0)];
     let fused = one_node(&m, || sum!(m, data[i].0 * x[data[i].1] * x[data[i].2] for i in 0..4));
@@ -172,7 +172,7 @@ fn pair_orientation_diagonals_and_cancellation_match_numeric_builder() {
 
 #[test]
 fn shared_non_monomial_squares_retain_their_factors() {
-    let m = Model::new("shared affine squares");
+    let m = Model::untyped("shared affine squares");
     variable!(m, x);
     variable!(m, y);
 
@@ -218,7 +218,7 @@ fn shared_non_monomial_squares_retain_their_factors() {
 
 #[test]
 fn independently_built_add_factors_with_identical_ordered_terms_stay_factored() {
-    let m = Model::new("independent compound factors");
+    let m = Model::untyped("independent compound factors");
     variable!(m, x[i in 0..2]);
     let left = sum!(m, x[i] for i in 0..2);
     let right = sum!(m, x[i] for i in 0..2);
@@ -255,7 +255,7 @@ fn independently_built_add_factors_with_identical_ordered_terms_stay_factored() 
 
 #[test]
 fn square_checks_ignore_zero_coefficients_without_reordering_factors() {
-    let m = Model::new("zero coefficients in square factors");
+    let m = Model::untyped("zero coefficients in square factors");
     variable!(m, x[i in 0..4]);
     let indices = [2, 0, 3, 1, 2, 3];
     let weights = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0];
@@ -292,7 +292,7 @@ fn square_checks_ignore_zero_coefficients_without_reordering_factors() {
 
 #[test]
 fn matched_squares_evaluate_their_normalized_factors() {
-    let m = Model::new("normalized square factors");
+    let m = Model::untyped("normalized square factors");
     variable!(m, x[i in 0..2]);
     let indices = [0, 0, 0, 1];
     let weights = [f64::MAX, -f64::MAX, 1.0, 1.0];
@@ -328,7 +328,7 @@ fn matched_squares_evaluate_their_normalized_factors() {
 
 #[test]
 fn normalized_squares_preserve_weight_placement() {
-    let m = Model::new("normalized square weight placement");
+    let m = Model::untyped("normalized square weight placement");
     variable!(m, x[i in 0..2]);
     let weights = [f64::MAX, -f64::MAX];
     let factor = sum!(m, unfused: weights[i] * x[i] for i in 0..2);
@@ -358,7 +358,7 @@ fn oversized_weighted_factors_keep_ordinary_scalar_overflow_and_underflow() {
         ),
         ([f64::from_bits(1); 6], 0.5, [2.0; 12]),
     ] {
-        let m = Model::new("oversized scalar multiplication order");
+        let m = Model::untyped("oversized scalar multiplication order");
         variable!(m, x[i in 0..12]);
         let factor = sum!(m, unfused: coefficients[i] * x[i] for i in 0..6);
         let other = sum!(m, x[i] for i in 6..12);
@@ -400,7 +400,7 @@ fn oversized_weighted_factors_keep_ordinary_scalar_overflow_and_underflow() {
 #[test]
 fn oversized_products_reuse_normalized_unweighted_affine_factors() {
     for mode in 0..3 {
-        let m = Model::new("oversized shared factors");
+        let m = Model::untyped("oversized shared factors");
         variable!(m, x[i in 0..13]);
         let (left, right, normalized_roots, expected) = match mode {
             0 => (sum!(m, x[i] for i in 0..8), sum!(m, x[i] for i in 8..13), 2, 6080.0),
@@ -442,7 +442,7 @@ fn oversized_products_reuse_normalized_unweighted_affine_factors() {
 
 #[test]
 fn oversized_nonfinite_weights_keep_the_existing_symbolic_fallback() {
-    let m = Model::new("oversized nonfinite fallback");
+    let m = Model::untyped("oversized nonfinite fallback");
     variable!(m, x[i in 0..13]);
     let left = sum!(m, x[i] for i in 0..8);
     let right = sum!(m, x[i] for i in 8..13);
@@ -458,7 +458,7 @@ fn oversized_nonfinite_weights_keep_the_existing_symbolic_fallback() {
 
 #[test]
 fn domains_empty_sums_and_enclosing_macros_keep_their_behavior() {
-    let m = Model::new("domains");
+    let m = Model::untyped("domains");
     variable!(m, x[i in 0..4]);
     let flat = one_node(&m, || sum!(m, 2.0 * x[i] * x[j] for i in 0..4, j in 0..4));
     assert_eq!(value(&flat, &[1.0; 4]), 32.0);
@@ -482,7 +482,7 @@ fn domains_empty_sums_and_enclosing_macros_keep_their_behavior() {
 
 #[test]
 fn static_degrees_and_parameters_remain_live_across_numeric_segments() {
-    let m = Model::new("symbolic products");
+    let m = Model::untyped("symbolic products");
     variable!(m, x);
     param!(m, p = 2.0);
     let constant: Expr<'_, Constant> = sum!(m, 2.0 * p * p for _i in 0..2);
@@ -506,7 +506,7 @@ fn static_degrees_and_parameters_remain_live_across_numeric_segments() {
 
 #[test]
 fn numeric_rejection_falls_back_without_panics_or_losing_prefixes() {
-    let m = Model::new("numeric fallback");
+    let m = Model::untyped("numeric fallback");
     variable!(m, x);
 
     for weights in [
@@ -533,7 +533,7 @@ fn numeric_rejection_falls_back_without_panics_or_losing_prefixes() {
 
 #[test]
 fn right_weighted_products_preserve_coefficient_overflow_and_underflow() {
-    let m = Model::new("right-weighted coefficient order");
+    let m = Model::untyped("right-weighted coefficient order");
     variable!(m, x);
     variable!(m, y);
 
@@ -557,7 +557,7 @@ fn right_weighted_products_preserve_coefficient_overflow_and_underflow() {
 
 #[test]
 fn outer_weights_do_not_mask_inner_coefficient_overflow_or_underflow() {
-    let m = Model::new("outer-weighted coefficient order");
+    let m = Model::untyped("outer-weighted coefficient order");
     variable!(m, x);
     variable!(m, y);
 
@@ -578,8 +578,8 @@ fn outer_weights_do_not_mask_inner_coefficient_overflow_or_underflow() {
 
 #[test]
 fn foreign_factors_finish_callbacks_without_emitting_collector_nodes() {
-    let m = Model::new("local");
-    let other = Model::new("foreign");
+    let m = Model::untyped("local");
+    let other = Model::untyped("foreign");
     variable!(m, x);
     variable!(other, y);
     param!(m, p = 2.0);
@@ -643,7 +643,7 @@ fn custom_inner_multiplication_runs_before_the_third_operand_and_guard_drop() {
         }
     }
 
-    let m = Model::new("custom stages");
+    let m = Model::untyped("custom stages");
     variable!(m, x);
     let events = RefCell::new(Vec::new());
     let fused = sum!(m, Guard(&events).weight() * x * { events.borrow_mut().push("third"); x }
@@ -664,7 +664,7 @@ fn deferred_left_products_materialize_before_custom_rhs_acquires_an_arena_guard(
         }
     }
 
-    let m = Model::new("materialization before RHS");
+    let m = Model::untyped("materialization before RHS");
     variable!(m, x);
     let rhs = || Rhs(m.__sum_context().borrow_mut());
     let reference = sum!(m, unfused: 2.0 * x * rhs() for _i in 0..2);
@@ -709,7 +709,7 @@ fn deferred_left_products_materialize_before_custom_rhs_acquires_an_arena_guard(
 
 #[test]
 fn filtered_product_control_flow_keeps_its_original_loop_scope() {
-    let m = Model::new("product break/continue");
+    let m = Model::untyped("product break/continue");
     variable!(m, x);
     let mut visited = Vec::new();
     let total = sum!(m, 2.0 * x * {
@@ -724,7 +724,7 @@ fn filtered_product_control_flow_keeps_its_original_loop_scope() {
 
 #[test]
 fn nonlinear_dynamic_long_chains_and_unfused_keep_ordinary_results() {
-    let m = Model::new("fallback");
+    let m = Model::untyped("fallback");
     variable!(m, x);
     let nonlinear: Expr<'_, Nonlinear> = sum!(m, 2.0 * x * x.sin() for _i in 0..2);
     let cubic: Expr<'_, Nonlinear> = sum!(m, x * x * x for _i in 0..2);
@@ -743,7 +743,7 @@ fn nonlinear_dynamic_long_chains_and_unfused_keep_ordinary_results() {
 
 #[test]
 fn two_weights_keep_the_existing_affine_accumulation_path() {
-    let m = Model::new("two weights");
+    let m = Model::untyped("two weights");
     variable!(m, x);
     param!(m, p = 2.0);
     let before = m.arena().len();
@@ -764,7 +764,7 @@ fn two_weights_keep_the_existing_affine_accumulation_path() {
 fn quadratic_sums_work_in_serial_and_parallel_forks() {
     for threads in [1, 4] {
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
-            let m = Model::new("forks");
+            let m = Model::untyped("forks");
             variable!(m, x[j in 0..4]);
             constraint!(m, rows[i in 0..1024], sum!(2.0 * x[j] * x[j] for j in 0..i % 5) <= 10.0);
             let arena = m.arena();
@@ -780,7 +780,7 @@ fn quadratic_sums_work_in_serial_and_parallel_forks() {
 
 #[test]
 fn sum_of_products_bodies_emit_one_node_with_unfused_coefficient_bits() {
-    let m = Model::new("mixed bodies");
+    let m = Model::untyped("mixed bodies");
     variable!(m, x[j in 0..8]);
     let li: Vec<usize> = (0..256).map(|k| (k * 7 + 1) % 8).collect();
     let lj: Vec<usize> = (0..256).map(|k| (k * 3 + 2) % 8).collect();
@@ -835,7 +835,7 @@ fn sum_of_products_bodies_emit_one_node_with_unfused_coefficient_bits() {
 
 #[test]
 fn symbolic_parts_keep_the_source_operators_and_numeric_prefixes() {
-    let m = Model::new("symbolic parts");
+    let m = Model::untyped("symbolic parts");
     variable!(m, x[j in 0..4]);
     param!(m, p = 2.0);
     let parameterized = sum!(m, p * x[i] * x[i] + x[i] for i in 0..4);
@@ -868,8 +868,8 @@ fn symbolic_parts_keep_the_source_operators_and_numeric_prefixes() {
 
 #[test]
 fn foreign_parts_finish_callbacks_without_emitting_collector_nodes() {
-    let m = Model::new("local");
-    let other = Model::new("foreign");
+    let m = Model::untyped("local");
+    let other = Model::untyped("foreign");
     variable!(m, x);
     variable!(other, y);
     param!(m, p = 2.0);
@@ -900,7 +900,7 @@ fn custom_part_types_fall_back_to_their_own_operators() {
         }
     }
 
-    let m = Model::new("custom parts");
+    let m = Model::untyped("custom parts");
     variable!(m, x[j in 0..3]);
     let shifted = sum!(m, x[i] * x[i] + Shift(2.0 * x[i]) for i in 0..3);
     let point = [1.0, 2.0, 3.0];
@@ -929,7 +929,7 @@ fn custom_part_operators_run_before_later_parts() {
         }
     }
 
-    let m = Model::new("operator order");
+    let m = Model::untyped("operator order");
     variable!(m, x);
     let flag = Cell::new(0.0);
     let called = sum!(m, x * x + Mark(&flag) + flag.get() for _i in 0..1);
@@ -943,7 +943,7 @@ fn custom_part_operators_run_before_later_parts() {
 
 #[test]
 fn leading_integer_parts_add_as_integers() {
-    let m = Model::new("integer parts");
+    let m = Model::untyped("integer parts");
     variable!(m, x);
     let (k, offset) = (1_i32, 2_i32);
     let small = sum!(m, k + offset + x * x for _i in 0..2);
@@ -960,7 +960,7 @@ fn leading_integer_parts_add_as_integers() {
 
 #[test]
 fn the_eager_limit_applies_per_addition_as_in_the_operators() {
-    let m = Model::new("per addition");
+    let m = Model::untyped("per addition");
     variable!(m, x[j in 0..24]);
     let weights: Vec<f64> = (0..25).map(|j| 0.3 + 0.1 * f64::from(j)).collect();
     let shared = sum!(m, weights[j] * x[j] for j in 0..12);

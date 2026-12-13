@@ -32,7 +32,7 @@ fn register<'a, F: ScalarFunction<'a>>(model: &Model, function: F) {
 }
 
 fn main() {
-    let model = Model::new("scalar without lowering");
+    let model = Model::untyped("scalar without lowering");
     variable!(model, x);
     register(&model, Scalar(x.into()));
 }

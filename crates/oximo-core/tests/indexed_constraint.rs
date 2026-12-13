@@ -4,7 +4,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn scalar_relations_still_return_ids() {
-    let m = Model::new("scalar_ids");
+    let m = Model::untyped("scalar_ids");
     variable!(m, x);
     let named: ConstraintHandle<_, _> = constraint!(m, capacity, x <= 10.0);
     let anonymous: ConstraintHandle<_, _> = constraint!(m, x >= 0.0);
@@ -17,7 +17,7 @@ fn scalar_relations_still_return_ids() {
 #[test]
 fn dense_family_returns_actual_ids_and_owns_its_entries() {
     let cover = {
-        let m = Model::new("dense_ids");
+        let m = Model::untyped("dense_ids");
         variable!(m, x);
         constraint!(m, prior, x >= 0.0);
         let cover: IndexedConstraint<usize, _, _> = constraint!(m, cover[_i in 3..6], x <= 10.0);
@@ -44,7 +44,7 @@ fn dense_family_returns_actual_ids_and_owns_its_entries() {
 
 #[test]
 fn dense_tuple_lookup_uses_each_axis_offset() {
-    let m = Model::new("grid_ids");
+    let m = Model::untyped("grid_ids");
     variable!(m, x);
     let grid: IndexedConstraint<(usize, usize), _, _> =
         constraint!(m, grid[_i in 2..4, _j in 5..8], x <= 1.0);
@@ -61,7 +61,7 @@ fn dense_tuple_lookup_uses_each_axis_offset() {
 
 #[test]
 fn sparse_and_filtered_domains_preserve_order() {
-    let m = Model::new("sparse_ids");
+    let m = Model::untyped("sparse_ids");
     variable!(m, x);
     let indices = Set::from_ints([7, 3, 20]);
     let sparse: IndexedConstraint<usize, _, _> = constraint!(m, sparse[_i in indices], x <= 5.0);
@@ -79,7 +79,7 @@ fn sparse_and_filtered_domains_preserve_order() {
 
 #[test]
 fn string_and_filtered_tuple_domains_support_lookup() {
-    let m = Model::new("string_ids");
+    let m = Model::untyped("string_ids");
     variable!(m, x);
     let plants = Set::strings(["west", "skip", "east"]);
     let supply: IndexedConstraint<String, _, _> =
@@ -102,7 +102,7 @@ fn string_and_filtered_tuple_domains_support_lookup() {
 
 #[test]
 fn empty_domains_return_empty_handles() {
-    let m = Model::new("empty_ids");
+    let m = Model::untyped("empty_ids");
     variable!(m, x);
     let empty = constraint!(m, empty[_i in 0..0], x <= 1.0);
     let filtered = constraint!(m, filtered[i in 0..3 if i > 5], x <= 1.0);
@@ -121,7 +121,7 @@ fn empty_domains_return_empty_handles() {
 
 #[test]
 fn scalar_ranges_return_named_and_anonymous_groups() {
-    let m = Model::new("range_ids");
+    let m = Model::untyped("range_ids");
     variable!(m, x);
     param!(m, lo = 0.0);
     let band: RangeConstraintHandles = constraint!(m, band, 0.0 <= x <= 4.0);
@@ -181,7 +181,7 @@ fn scalar_ranges_return_named_and_anonymous_groups() {
 
 #[test]
 fn range_family_can_mix_interval_and_split_entries() {
-    let m = Model::new("mixed_range_ids");
+    let m = Model::untyped("mixed_range_ids");
     variable!(m, x);
     constraint!(m, prior, x >= 0.0);
     let bodies = [x.as_dynamic(), x.powi(2), (x + 1.0).as_dynamic()];
@@ -218,7 +218,7 @@ fn range_family_can_mix_interval_and_split_entries() {
 
 #[test]
 fn index_used_only_in_format_string_still_binds() {
-    let m = Model::new("fmt_ids");
+    let m = Model::untyped("fmt_ids");
     variable!(m, x);
     let f: IndexedConstraint<usize, _, _> =
         constraint!(m, f[i in 0..2], x <= format!("{i}").parse::<f64>().unwrap());
@@ -230,7 +230,7 @@ fn index_used_only_in_format_string_still_binds() {
 
 #[test]
 fn tuple_bindings_can_move_string_keys_after_generated_borrow() {
-    let m = Model::new("moved_keys");
+    let m = Model::untyped("moved_keys");
     variable!(m, x);
     let keys = Set::strings(["2", "3"]);
     let domain = &keys * &Set::range(0..2);
@@ -248,7 +248,7 @@ fn tuple_bindings_can_move_string_keys_after_generated_borrow() {
 
 #[test]
 fn sums_acknowledge_unused_bindings_and_allow_moves() {
-    let m = Model::new("sum_bindings");
+    let m = Model::untyped("sum_bindings");
     variable!(m, x);
     let keys = Set::strings(["2", "3"]);
     let domain = &keys * &Set::range(0..2);
@@ -269,7 +269,7 @@ fn sums_acknowledge_unused_bindings_and_allow_moves() {
 
 #[test]
 fn gapped_and_contiguous_int_domains_support_lookup() {
-    let m = Model::new("int_ids");
+    let m = Model::untyped("int_ids");
     variable!(m, x);
     let gaps = Set::from_ints([4, 0, 2]);
     let gapped: IndexedConstraint<usize, _, _> = constraint!(m, gapped[_i in gaps], x <= 5.0);
@@ -295,7 +295,7 @@ fn gapped_and_contiguous_int_domains_support_lookup() {
 #[test]
 #[expect(clippy::needless_borrows_for_generic_args, reason = "checks the reference key forms")]
 fn every_key_form_reaches_the_same_entry() {
-    let m = Model::new("key_forms");
+    let m = Model::untyped("key_forms");
     let names = Set::strings(["west", "a_plant_name_longer_than_twenty_three"]);
     variable!(m, x[_p in names] >= 0.0);
     param!(m, cap[_p in names] = 1.0);
@@ -338,7 +338,7 @@ fn every_key_form_reaches_the_same_entry() {
 #[test]
 #[expect(clippy::needless_borrows_for_generic_args, reason = "checks the reference key forms")]
 fn integer_and_tuple_keys_by_value_or_reference() {
-    let model = Model::new("int_tuple_keys");
+    let model = Model::untyped("int_tuple_keys");
     let idx: Vec<usize> = vec![0, 2, 4];
     let gapped = Set::from_ints(idx.iter().copied());
     variable!(model, y[_i in gapped]);
@@ -371,7 +371,7 @@ fn integer_and_tuple_keys_by_value_or_reference() {
 
 #[test]
 fn one_tuple_keys_are_rejected_whether_or_not_the_set_is_dense() {
-    let m = Model::new("one_tuples");
+    let m = Model::untyped("one_tuples");
     let dense = Set::from_ints([3, 4, 5]);
     let gapped = Set::from_ints([3, 5, 7]);
     variable!(m, d[_i in dense]);
@@ -386,7 +386,7 @@ fn one_tuple_keys_are_rejected_whether_or_not_the_set_is_dense() {
 
 #[test]
 fn consuming_filter_on_a_set_a_family_shares_keeps_the_family_intact() {
-    let m = Model::new("shared_filter");
+    let m = Model::untyped("shared_filter");
     let s = Set::strings(["a", "b", "c", "d"]);
     variable!(m, x[_k in s]);
     let kept = s.clone().into_filter(|k| k.as_str() != Some("b"));

@@ -1,6 +1,6 @@
 # oximo-core
 
-Core modeling types for [oximo](https://github.com/oximo-rs/oximo): `Model`, `Variable`, `Set`, `Constraint`, `Objective`, `Parameter`, `IndexedVar`, `Domain`, and `ModelKind`.
+Core modeling types for [oximo](https://github.com/oximo-rs/oximo): `Model`, `Variable`, `Set`, `Constraint`, `Objective`, `Parameter`, `IndexedVar`, `Domain`, and `ModelSignature`.
 
 Re-exports `oximo-expr` types (`Expr`, `ExprArena`, `ExprId`, `ExprNode`, `UnaryOp`, `Children`, `ParamId`, `VarId`) so downstream code does not need a separate `oximo-expr` import. End users typically depend on the umbrella `oximo` crate rather than this one directly.
 
@@ -23,7 +23,7 @@ oximo = "0.7.0"
 ```rust
 use oximo_core::prelude::*;
 
-let m = Model::new("transport");
+let m = Model::untyped("transport"); // Or select a backend with `Model::new` and `Backend` trait impl
 
 // Scalar variables
 variable!(m, x >= 0.0);
@@ -36,8 +36,6 @@ constraint!(m, band, 1.0 <= x + y <= 12.0);
 
 // Objective (or `objective!(m, Feasibility)` for a pure feasibility problem)
 objective!(m, Max, 3.0 * x + 4.0 * y);
-
-println!("kind = {:?}", m.kind()); // LP
 ```
 
 ## Modeling API
@@ -51,7 +49,7 @@ variables/constraints, and the `variable!`-introduced bindings (`x`, `y`, ...) a
 locals you can use immediately.
 
 ```rust,ignore
-let m = Model::new("my_model");
+let m = Model::untyped("my_model");
 variable!(m, x >= 0.0);        // binds a reusable Copy VariableHandle
 constraint!(m, cap, x <= 5.0); // uses x while holding &m
 ```
@@ -70,7 +68,7 @@ m.constraints().second_order_cones() // typed explicit-SOC registry
 m.constraints().special_ordered_sets() // typed SOS registry
 m.constraints().indicators()         // typed indicator registry
 m.arena()          // ExprArenaSnapshot<'_>
-m.kind()           // ModelKind, cached, invalidated on change
+m.signature()      // ModelSignature: function-in-set facts, cached, invalidated on change
 m.try_objective()  // Result<Objective, Error>
 m.variable_id("x") // Option<VarId>
 m.constraint_id("cap")      // Option<ConstraintId> (algebraic)
@@ -81,11 +79,6 @@ m.sos_constraint_id("choice") // Option<SosConstraintId>
 `m.constraints()` provides the built-in algebraic and conic views. Use
 `m.semantic_constraints_ref().iter()` to inspect the original function/set types,
 data, activity, and provenance of all registered declarations.
-SOC-shaped quadratic constraints declared with `constraint!` (`sum p_i x_i^2 <= n t^2`
-or `sum p_i x_i^2 <= c y z` with nonnegative heads, written with `<=` or `>=`)
-classify the model as `SOCP` but remain algebraic
-entries; only constraints declared with `soc_constraint!` or
-`add_soc_constraint` appear in `second_order_cones()`.
 
 Owned `SemanticFunction` implementations can expose solver-independent structure
 through `representation()`: scalar expressions, affine vectors/matrices, variable
@@ -199,7 +192,7 @@ also register one directly with `m.add_constraint(name, Constraint::new(function
 ```rust
 use oximo_core::prelude::*;
 
-let m = Model::new("capacity");
+let m = Model::untyped("capacity");
 variable!(m, x >= 0.0);
 let cap = constraint!(m, cap, x <= 5.0);
 m.set_constraint_set(cap, LessThan(8.0)).unwrap();
@@ -230,7 +223,7 @@ Capture the macro result to query rows without reconstructing their names:
 ```rust
 use oximo_core::prelude::*;
 
-let m = Model::new("constraint_handles");
+let m = Model::untyped("constraint_handles");
 variable!(m, x[i in 0..4] >= 0.0);
 let capacity = constraint!(m, capacity, x[0] <= 10.0);
 let cover = constraint!(m, cover[i in 0..4 if i % 2 == 0], x[i] >= 1.0);
@@ -329,7 +322,7 @@ names, generated variable bounds, and algebraic rows with `report.display(&model
 ```rust
 use oximo_core::prelude::*;
 
-let model = Model::new("inspect SOS reformulation");
+let model = Model::untyped("inspect SOS reformulation");
 
 variable!(model, 0.0 <= x <= 2.0);
 variable!(model, 0.0 <= y <= 3.0);
@@ -439,20 +432,49 @@ m.set_param_idx(&cost, 1, 9.0)?; // ...or by key on the model
 m.param_value_idx(&cost, 1);    // -> Some(9.0)
 ```
 
-## Model kind
+## Model signature
 
-Inferred automatically from variables and expressions, cached and invalidated
-on change. The decision ladder runs top-down. Any integer/binary variable
-picks the `MI*` variant of the row that matches:
+`model.signature()` summarizes which function-in-set pairs are active.
+Backends use its predicates (`is_linear`, `has_discrete_variables`,
+`is_second_order_conic`, `has_psd`, `has_nonlinear`, ...) to pick a native
+problem type.
 
-| Kind (continuous/integer) | Conditions                                                       |
-|---------------------------|------------------------------------------------------------------|
-| `NLP`/`MINLP`             | Any nonlinear expression (degree > 2, transcendentals, division) |
-| `QCP`/`MIQCP`             | Any quadratic constraint not recognized as a second-order cone   |
-| `SDP`/`MISDP`             | Active affine PSD matrix constraints                             |
-| `SOCP`/`MISOCP`           | Second-order cones present (explicit or detected)                |
-| `QP`/`MIQP`               | Quadratic objective, linear constraints                          |
-| `LP`/`MILP`               | Everything linear                                                |
+```rust
+use oximo_core::prelude::*;
+
+let model = Model::untyped("signature");
+variable!(model, x, Int);
+constraint!(model, cap, 2.0 * x <= 7.0);
+objective!(model, Max, x);
+
+let signature = model.signature();
+assert!(signature.is_linear());
+assert!(signature.has_discrete_variables());
+```
+
+## Typed models
+
+`Model::<B>::new(name)` builds a model for the backend type `B`.
+`Model::untyped(name)` builds a `Model<Untyped>` where every pair is
+accepted and checked when solving. Every method that adds a function-in-set pair
+requires `B: Supports<F, S>`, so an unsupported pair is a compile error:
+
+```text
+error[E0277]: `Highs` cannot solve `VectorAffineData`-in-`SecondOrderCone`
+  |     model.add_soc_constraint("cone", [x], t);
+  |           ^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+```
+
+Pairs an existing explicit reformulation turns into supported pairs (indicator
+Big-M, SOS-to-binary) are admitted; solving still requires calling the
+reformulation first. `Model<T>` holds every method that adds or rewrites a
+pair (constraints, domains, objectives, SOS, indicators, in-place
+reformulations, function/set updates), each bounded on `T`.
+
+Macros that add variables with domains, constraints or objectives (`variable!`,
+`constraint!`, `objective!`, `soc_constraint!`, `psd_constraint!`,
+`sos_constraint!`, the GDP macros, ...) expand to `Model<T>` or
+`DisjunctContext<T>` methods.
 
 ## Symmetric matrices and PSD constraints
 
