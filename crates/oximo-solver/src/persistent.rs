@@ -8,10 +8,10 @@ use crate::solver::Solver;
 /// documents which edits can update the resident model and whether it retains
 /// a basis, search state, or an incumbent start. Unsupported edits rebuild
 /// transparently, preserving the semantics of a one-shot solve.
-pub trait PersistentSolver: Solver {
+pub trait PersistentSolver: Solver + oximo_core::Target {
     /// The stateful, resident handle. Solving the same (or a structurally identical)
     /// model on it repeatedly reuses the build.
-    type Handle: Solver<Options = Self::Options>;
+    type Handle: Solver<Options = Self::Options> + oximo_core::target::SolverHandle<Base = Self>;
 
     /// Create a fresh resident handle with no model loaded yet.
     /// The first [`solve`](Solver::solve) builds it.

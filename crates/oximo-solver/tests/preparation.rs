@@ -7,7 +7,7 @@ use oximo_solver::prepare::{AffineTerms, Extracted, LoweringContext, row_sides, 
 
 #[test]
 fn preparation_freezes_parameters_and_shares_compound_decompositions() {
-    let model = Model::new("snapshot");
+    let model = Model::untyped("snapshot");
     variable!(model, x);
     param!(model, p = 2.0);
     objective!(model, Max, p * x + x.powi(2) + 3.0);
@@ -26,7 +26,7 @@ fn preparation_freezes_parameters_and_shares_compound_decompositions() {
 
 #[test]
 fn affine_rows_keep_bounds_constants_and_borrowed_storage() {
-    let model = Model::new("rows");
+    let model = Model::untyped("rows");
     variable!(model, x);
     constraint!(model, range, 1.0 <= 2.0 * x + 3.0 <= 5.0);
     objective!(model, Min, x);
@@ -46,7 +46,7 @@ fn affine_rows_keep_bounds_constants_and_borrowed_storage() {
 
 #[test]
 fn all_model_families_retain_original_entities() {
-    let model = Model::new("families");
+    let model = Model::untyped("families");
     variable!(model, x);
     variable!(model, t >= 0.0);
     let algebraic = constraint!(model, detected, x.powi(2) <= t.powi(2));
@@ -72,7 +72,7 @@ fn all_model_families_retain_original_entities() {
 
 #[test]
 fn feasibility_is_distinct_from_a_missing_objective_declaration() {
-    let model = Model::new("feasibility");
+    let model = Model::untyped("feasibility");
     assert!(LoweringContext::new(&model).is_err());
     model.__feasibility();
     let prepared = LoweringContext::new(&model).unwrap();
@@ -82,7 +82,7 @@ fn feasibility_is_distinct_from_a_missing_objective_declaration() {
 
 #[test]
 fn successful_extraction_never_formats_error_context() {
-    let model = Model::new("lazy_errors");
+    let model = Model::untyped("lazy_errors");
     variable!(model, x);
     objective!(model, Min, x);
     let prepared = LoweringContext::new(&model).unwrap();
@@ -95,7 +95,7 @@ fn successful_extraction_never_formats_error_context() {
 
 #[test]
 fn failed_extraction_preserves_named_error_context() {
-    let model = Model::new("named_errors");
+    let model = Model::untyped("named_errors");
     variable!(model, x);
     objective!(model, Min, x.exp());
     let prepared = LoweringContext::new(&model).unwrap();
@@ -108,7 +108,7 @@ fn failed_extraction_preserves_named_error_context() {
 
 #[test]
 fn explicit_form_recovers_affine_rows() {
-    let model = Model::new("soc");
+    let model = Model::untyped("soc");
     variable!(model, x);
     variable!(model, y);
     variable!(model, t >= 0.0);
@@ -124,7 +124,7 @@ fn explicit_form_recovers_affine_rows() {
 
 #[test]
 fn typed_soc_extracts_compound_constants_and_live_parameter_coefficients() {
-    let model = Model::new("compound coefficients");
+    let model = Model::untyped("compound coefficients");
     variable!(model, x);
     variable!(model, t >= 0.0);
     param!(model, p = 2.0);
@@ -145,7 +145,7 @@ fn typed_soc_extracts_compound_constants_and_live_parameter_coefficients() {
 
 #[test]
 fn explicit_cones_use_the_same_parameter_snapshot_as_polynomials() {
-    let model = Model::new("cone_snapshot");
+    let model = Model::untyped("cone_snapshot");
     variable!(model, x);
     variable!(model, t >= 0.0);
     param!(model, p = 2.0);

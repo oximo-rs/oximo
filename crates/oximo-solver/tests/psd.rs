@@ -1,54 +1,46 @@
 use oximo_core::prelude::*;
 use oximo_solver::{DualStatus, Solver, SolverError, SolverResult, snapshot};
 
-#[derive(Debug)]
-struct ScalarOnly;
+oximo_solver::profile! {
+    /// Scalar rows and objectives of every degree, with integer and binary variables.
+    #[derive(Debug)]
+    struct ScalarOnly;
+    name = "scalar";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
 impl Solver for ScalarOnly {
     type Options = ();
     fn name(&self) -> &str {
-        "scalar"
+        Self::NAME
     }
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([
-                    oximo_expr::ExprClass::Linear,
-                    oximo_expr::ExprClass::Quadratic,
-                    oximo_expr::ExprClass::Nonlinear,
-                ])
-                .with_scalar_objectives([
-                    oximo_expr::ExprClass::Linear,
-                    oximo_expr::ExprClass::Quadratic,
-                    oximo_expr::ExprClass::Nonlinear,
-                ])
-                .with_kinds(oximo_solver::MODEL_KINDS)
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-        })
+        std::borrow::Cow::Borrowed(Self::static_profile())
     }
-    fn solve(&mut self, _: &Model, (): &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, _: &ModelCore, (): &()) -> Result<SolverResult, SolverError> {
         unreachable!()
     }
 }
 
 #[test]
 fn psd_capability_is_independent_of_model_kind() {
-    let m = Model::new("nonlinear and psd");
+    let m = Model::untyped("nonlinear and psd");
     variable!(m, x);
     psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [x]));
     objective!(m, Min, x.exp());
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     assert!(!ScalarOnly.validate_model(&m, &()).is_supported());
     assert!(matches!(snapshot(&m), Err(SolverError::UnsupportedConstraint("PSD"))));
 }
 
 #[test]
 fn psd_lowering_uses_live_parameters_and_rejects_nonfinite_entries() {
-    let m = Model::new("rebind");
+    let m = Model::untyped("rebind");
     variable!(m, x);
     param!(m, p = 2.0);
     let cone = psd_constraint!(m, positivity, SymmetricMatrix::from_upper_triangle(1, [p * x + p]));
@@ -72,10 +64,10 @@ fn psd_lowering_uses_live_parameters_and_rejects_nonfinite_entries() {
 
 #[test]
 fn matrix_readback_checks_ownership_missing_entries_and_dual_status() {
-    let m = Model::new("source");
+    let m = Model::untyped("source");
     symmetric_variable!(m, x[2]);
     let handle = psd_constraint!(m, &x);
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     symmetric_variable!(foreign, y[2]);
     let foreign_handle = psd_constraint!(foreign, &y);
     let mut result = SolverResult::for_model(&m);
@@ -105,7 +97,7 @@ fn matrix_readback_checks_ownership_missing_entries_and_dual_status() {
 
 #[test]
 fn matrix_readback_distinguishes_saved_and_current_parameters_and_checks_all_owners() {
-    let m = Model::new("readback");
+    let m = Model::untyped("readback");
     variable!(m, x);
     variable!(m, missing);
     param!(m, p = 2.0);
@@ -120,7 +112,7 @@ fn matrix_readback_distinguishes_saved_and_current_parameters_and_checks_all_own
         point.value_of_matrix_with_current_parameters(&matrix).unwrap().unwrap().upper_triangle(),
         &[13.0, 12.0, 3.0]
     );
-    let other = Model::new("other");
+    let other = Model::untyped("other");
     variable!(other, foreign);
     let mixed = SymmetricMatrix::from_upper_triangle(2, [missing, x, foreign]);
     assert!(point.value_of_matrix(&mixed).is_err());

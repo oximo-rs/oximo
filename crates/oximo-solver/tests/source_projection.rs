@@ -8,7 +8,7 @@ use oximo_solver::{DualStatus, PrimalStatus, SolutionPoint, SolverResult};
 
 #[test]
 fn descendant_projection_rejects_late_source_variable_collisions_before_reevaluation() {
-    let source = Model::new("late source variable");
+    let source = Model::untyped("late source variable");
 
     variable!(source, x);
     let plan = SourceProjectionPlan::capture(&source);
@@ -62,7 +62,7 @@ fn descendant_projection_rejects_late_source_variable_collisions_before_reevalua
 
 #[test]
 fn descendant_projection_rejects_late_source_row_collisions_for_prefix_and_explicit_plans() {
-    let source = Model::new("late source row");
+    let source = Model::untyped("late source row");
 
     variable!(source, x);
     let inherited_row = constraint!(source, x <= 10.0);
@@ -101,7 +101,7 @@ fn descendant_projection_rejects_late_source_row_collisions_for_prefix_and_expli
 
 #[test]
 fn descendant_projection_rejects_late_source_cones() {
-    let source = Model::new("late source cones");
+    let source = Model::untyped("late source cones");
 
     variable!(source, x);
     variable!(source, t >= 0.0);
@@ -131,10 +131,10 @@ fn descendant_projection_rejects_late_source_cones() {
 
 #[test]
 fn projection_rejects_unrelated_parameterless_models_with_matching_coordinate_counts() {
-    let source = Model::new("parameterless source");
+    let source = Model::untyped("parameterless source");
 
     variable!(source, x);
-    let transformed = Model::new("unrelated parameterless native");
+    let transformed = Model::untyped("unrelated parameterless native");
     variable!(transformed, z);
     assert_eq!(x.var_id(), z.var_id());
 
@@ -152,7 +152,7 @@ fn projection_rejects_unrelated_parameterless_models_with_matching_coordinate_co
 
 #[test]
 fn projection_rejects_sibling_forks_with_colliding_variable_and_row_ids() {
-    let root = Model::new("sibling root");
+    let root = Model::untyped("sibling root");
 
     param!(root, _p = 2.0);
     variable!(root, x);
@@ -183,7 +183,7 @@ fn projection_rejects_sibling_forks_with_colliding_variable_and_row_ids() {
 
 #[test]
 fn projection_rejects_a_transformed_model_that_is_an_ancestor_of_the_source() {
-    let transformed = Model::new("native ancestor");
+    let transformed = Model::untyped("native ancestor");
 
     param!(transformed, _p = 2.0);
     variable!(transformed, x);
@@ -201,7 +201,7 @@ fn projection_rejects_a_transformed_model_that_is_an_ancestor_of_the_source() {
 
 #[test]
 fn projection_accepts_a_transitive_descendant_and_uses_its_shared_parameter_values() {
-    let source = Model::new("descendant source");
+    let source = Model::untyped("descendant source");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -228,7 +228,7 @@ fn projection_accepts_a_transitive_descendant_and_uses_its_shared_parameter_valu
 
 #[test]
 fn captured_plan_debug_summarizes_large_parameter_registries() {
-    let source = Model::new("compact plan debug");
+    let source = Model::untyped("compact plan debug");
 
     param!(source, _debug_parameter[i in 0..600] = 2.0);
     let plan = SourceProjectionPlan::capture(&source);
@@ -243,7 +243,7 @@ fn captured_plan_debug_summarizes_large_parameter_registries() {
 fn projection_validates_every_point_before_rebinding_or_evaluating() {
     use std::cell::Cell;
 
-    let source = Model::new("source");
+    let source = Model::untyped("source");
 
     param!(source, _p = 2.0);
     variable!(source, x);
@@ -286,7 +286,7 @@ fn projection_validates_every_point_before_rebinding_or_evaluating() {
 fn projection_returns_parameter_mismatches_before_objective_evaluation() {
     use std::cell::Cell;
 
-    let source = Model::new("conflicting point parameters");
+    let source = Model::untyped("conflicting point parameters");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -324,7 +324,7 @@ fn projection_returns_parameter_mismatches_before_objective_evaluation() {
 
 #[test]
 fn detached_points_inherit_solve_parameters_before_objective_evaluation() {
-    let source = Model::new("detached projection");
+    let source = Model::untyped("detached projection");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -346,7 +346,7 @@ fn detached_points_inherit_solve_parameters_before_objective_evaluation() {
 
 #[test]
 fn expression_projection_keeps_the_captured_function_and_solve_parameters() {
-    let source = Model::new("captured source objective");
+    let source = Model::untyped("captured source objective");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -376,10 +376,10 @@ fn expression_projection_keeps_the_captured_function_and_solve_parameters() {
 
 #[test]
 fn expression_projection_rejects_foreign_expressions_at_registration() {
-    let source = Model::new("expression owner");
+    let source = Model::untyped("expression owner");
 
     variable!(source, _x);
-    let foreign = Model::new("foreign expression owner");
+    let foreign = Model::untyped("foreign expression owner");
     variable!(foreign, y);
 
     let error = SourceProjection::capture(&source).reevaluate_objective_expr(y).unwrap_err();
@@ -391,11 +391,11 @@ fn expression_projection_rejects_foreign_expressions_at_registration() {
 
 #[test]
 fn projection_rejects_aliased_parameters_and_preserves_the_result_during_preflight() {
-    let source = Model::new("source parameter meanings");
+    let source = Model::untyped("source parameter meanings");
 
     param!(source, p = 2.0);
     variable!(source, x);
-    let transformed = Model::new("unrelated parameter meanings");
+    let transformed = Model::untyped("unrelated parameter meanings");
     param!(transformed, q = 7.0);
     variable!(transformed, x2);
     assert_eq!(p.param_id(), q.param_id());
@@ -421,11 +421,11 @@ fn projection_rejects_aliased_parameters_and_preserves_the_result_during_preflig
 
 #[test]
 fn transformed_parameter_prefix_requires_all_source_ids_but_allows_generated_suffixes() {
-    let source = Model::new("source prefix");
+    let source = Model::untyped("source prefix");
 
     param!(source, p = 2.0);
     variable!(source, x);
-    let missing = Model::new("missing parameter");
+    let missing = Model::untyped("missing parameter");
     let projection = SourceProjection::capture(&source).from_transformed(&missing);
     assert_eq!(
         projection.validate(&SolverResult::for_model(&missing)),
@@ -455,7 +455,7 @@ fn transformed_parameter_prefix_requires_all_source_ids_but_allows_generated_suf
 
 #[test]
 fn projection_rejects_an_empty_result_snapshot_and_allows_repair_after_preflight() {
-    let source = Model::new("empty result snapshot");
+    let source = Model::untyped("empty result snapshot");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -480,7 +480,7 @@ fn projection_rejects_an_empty_result_snapshot_and_allows_repair_after_preflight
 
 #[test]
 fn late_source_parameters_are_unavailable_after_a_fork_even_with_a_late_projector() {
-    let source = Model::new("late source parameter");
+    let source = Model::untyped("late source parameter");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -505,7 +505,7 @@ fn late_source_parameters_are_unavailable_after_a_fork_even_with_a_late_projecto
 
 #[test]
 fn late_same_named_source_parameters_do_not_alias_a_generated_fork_suffix() {
-    let source = Model::new("same names after divergence");
+    let source = Model::untyped("same names after divergence");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -532,7 +532,7 @@ fn late_same_named_source_parameters_do_not_alias_a_generated_fork_suffix() {
 
 #[test]
 fn captured_plans_freeze_parameters_and_reject_a_different_source_owner() {
-    let source = Model::new("captured plan parameters");
+    let source = Model::untyped("captured plan parameters");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -560,11 +560,11 @@ fn captured_plans_freeze_parameters_and_reject_a_different_source_owner() {
 
 #[test]
 fn independently_registered_same_named_parameters_are_not_shared_lineage() {
-    let source = Model::new("independent source");
+    let source = Model::untyped("independent source");
 
     let early_fork = source.fork();
     param!(source, _p = 2.0);
-    let native = Model::new("independent native");
+    let native = Model::untyped("independent native");
     param!(native, _p = 7.0);
 
     let error = SourceProjection::capture(&source)
@@ -583,7 +583,7 @@ fn independently_registered_same_named_parameters_are_not_shared_lineage() {
 
 #[test]
 fn callbacks_observe_restored_objectives_and_can_explicitly_return_unavailable() {
-    let source = Model::new("callback objective convention");
+    let source = Model::untyped("callback objective convention");
 
     variable!(source, x);
     let mut result = SolverResult::for_model(&source);
@@ -606,7 +606,7 @@ fn callbacks_observe_restored_objectives_and_can_explicitly_return_unavailable()
 
 #[test]
 fn mismatch_diagnostics_identify_changed_ids_in_equal_length_snapshots() {
-    let source = Model::new("snapshot bit diagnostics");
+    let source = Model::untyped("snapshot bit diagnostics");
 
     param!(source, zero = 0.0);
     param!(source, weight = 2.0);
@@ -634,7 +634,7 @@ fn mismatch_diagnostics_identify_changed_ids_in_equal_length_snapshots() {
 
 #[test]
 fn projection_preserves_matching_nondetached_snapshot_storage() {
-    let source = Model::new("independent matching snapshots");
+    let source = Model::untyped("independent matching snapshots");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -661,7 +661,7 @@ fn projection_preserves_matching_nondetached_snapshot_storage() {
 
 #[test]
 fn captured_expression_queries_validate_point_ownership_and_saved_parameters() {
-    let source = Model::new("mutable source graph");
+    let source = Model::untyped("mutable source graph");
 
     param!(source, p = 2.0);
     variable!(source, x);
@@ -693,9 +693,9 @@ fn builder_errors_convert_to_projection_errors_for_question_mark_chains() {
         SourceProjection::capture(source).reevaluate_objective_expr(expression)?.project(result)
     }
 
-    let source = Model::new("source");
+    let source = Model::untyped("source");
     variable!(source, x);
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     variable!(foreign, y);
 
     let error = oximo_core::ModelMismatchError::new(source.id(), foreign.id());
@@ -709,7 +709,7 @@ fn builder_errors_convert_to_projection_errors_for_question_mark_chains() {
 
 #[test]
 fn expression_projection_does_not_fall_back_to_current_parameters_or_native_values() {
-    let source = Model::new("missing saved parameter");
+    let source = Model::untyped("missing saved parameter");
 
     variable!(source, x);
     let mut result = SolverResult::for_model(&source);
@@ -727,7 +727,7 @@ fn expression_projection_does_not_fall_back_to_current_parameters_or_native_valu
 
 #[test]
 fn expression_projection_reports_nonfinite_objectives_as_unavailable() {
-    let source = Model::new("undefined source objective");
+    let source = Model::untyped("undefined source objective");
 
     variable!(source, x);
     let mut result = SolverResult::for_model(&source);
@@ -743,7 +743,7 @@ fn expression_projection_reports_nonfinite_objectives_as_unavailable() {
 
 #[test]
 fn borrowed_plan_preserves_interleaved_source_rows_and_reuses_membership() {
-    let source = Model::new("reusable projection plan");
+    let source = Model::untyped("reusable projection plan");
     variable!(source, x);
     variable!(source, generated);
     variable!(source, z);
@@ -808,7 +808,7 @@ fn borrowed_plan_preserves_interleaved_source_rows_and_reuses_membership() {
 
 #[test]
 fn explicit_source_rows_validate_indices_instead_of_only_set_length() {
-    let source = Model::new("explicit source row bounds");
+    let source = Model::untyped("explicit source row bounds");
     variable!(source, x);
     constraint!(source, row, x <= 1.0);
     let error = SourceProjection::capture(&source)
@@ -823,7 +823,7 @@ fn explicit_source_rows_validate_indices_instead_of_only_set_length() {
 
 #[test]
 fn projection_filters_generated_entities_and_rebuilds_the_source_objective() {
-    let source = Model::new("source projection");
+    let source = Model::untyped("source projection");
     variable!(source, 0.0 <= x <= 1.0);
     variable!(source, 0.0 <= y <= 1.0);
     param!(source, weight = 1.0);
@@ -899,7 +899,7 @@ fn projection_filters_generated_entities_and_rebuilds_the_source_objective() {
 
 #[test]
 fn projection_restores_the_objective_convention() {
-    let source = Model::new("objective restore");
+    let source = Model::untyped("objective restore");
     variable!(source, x);
 
     let mut result = SolverResult::for_model(&source);
@@ -917,7 +917,7 @@ fn projection_restores_the_objective_convention() {
 
 #[test]
 fn projection_rejects_coordinates_larger_than_the_source() {
-    let source = Model::new("source bounds");
+    let source = Model::untyped("source bounds");
     variable!(source, _x);
 
     let coordinates = SourceCoordinates { variables: 2, ..SourceCoordinates::capture(&source) };
@@ -933,8 +933,8 @@ fn projection_rejects_coordinates_larger_than_the_source() {
 
 #[test]
 fn projection_rejects_a_result_from_another_model() {
-    let source = Model::new("projection source");
-    let transformed = Model::new("unrelated transformed model");
+    let source = Model::untyped("projection source");
+    let transformed = Model::untyped("unrelated transformed model");
 
     let error = SourceProjection::capture(&source)
         .from_transformed(&transformed)
@@ -946,8 +946,8 @@ fn projection_rejects_a_result_from_another_model() {
 
 #[test]
 fn projection_rejects_a_foreign_result_without_a_transformed_model() {
-    let source = Model::new("in-place source");
-    let foreign = Model::new("foreign model");
+    let source = Model::untyped("in-place source");
+    let foreign = Model::untyped("foreign model");
 
     let error =
         SourceProjection::capture(&source).project(SolverResult::for_model(&foreign)).unwrap_err();
@@ -961,7 +961,7 @@ fn projection_rejects_a_foreign_result_without_a_transformed_model() {
 
 #[test]
 fn in_place_reformulation_projects_without_cloning() {
-    let source = Model::new("in place projection");
+    let source = Model::untyped("in place projection");
     variable!(source, 0.0 <= x <= 1.0);
     variable!(source, 0.0 <= y <= 1.0);
     sos_constraint!(source, choice, SOS1, [x, y]);
@@ -1007,7 +1007,7 @@ fn in_place_reformulation_projects_without_cloning() {
 
 #[test]
 fn projection_preserves_every_valid_solution_point() {
-    let source = Model::new("multi point projection");
+    let source = Model::untyped("multi point projection");
     variable!(source, x);
     variable!(source, y);
     objective!(source, Min, x + y);
@@ -1039,7 +1039,7 @@ fn projection_preserves_every_valid_solution_point() {
 
 #[test]
 fn projection_retains_explicitly_requested_generated_variables() {
-    let source = Model::new("retained projection");
+    let source = Model::untyped("retained projection");
     variable!(source, x);
     variable!(source, y);
 
@@ -1068,7 +1068,7 @@ fn projection_retains_explicitly_requested_generated_variables() {
 
 #[test]
 fn projection_drops_non_finite_retained_values() {
-    let source = Model::new("non-finite retained projection");
+    let source = Model::untyped("non-finite retained projection");
     variable!(source, x);
 
     let x_id = x.var_id().unwrap();
@@ -1089,7 +1089,7 @@ fn projection_drops_non_finite_retained_values() {
 
 #[test]
 fn projection_still_requires_every_source_variable_when_retaining() {
-    let source = Model::new("incomplete retained projection");
+    let source = Model::untyped("incomplete retained projection");
     variable!(source, x);
     variable!(source, _y);
 
@@ -1110,7 +1110,7 @@ fn projection_still_requires_every_source_variable_when_retaining() {
 
 #[test]
 fn explicit_source_variables_can_interleave_with_generated_ids() {
-    let source = Model::new("interleaved source projection");
+    let source = Model::untyped("interleaved source projection");
     variable!(source, x);
     variable!(source, y);
     variable!(source, z);
@@ -1145,7 +1145,7 @@ fn explicit_source_variables_can_interleave_with_generated_ids() {
 
 #[test]
 fn explicit_source_variables_still_require_complete_source_points() {
-    let source = Model::new("incomplete explicit projection");
+    let source = Model::untyped("incomplete explicit projection");
     variable!(source, x);
     variable!(source, _y);
     variable!(source, z);
@@ -1168,7 +1168,7 @@ fn explicit_source_variables_still_require_complete_source_points() {
 
 #[test]
 fn explicit_source_variables_must_belong_to_the_source_model() {
-    let source = Model::new("explicit source bounds");
+    let source = Model::untyped("explicit source bounds");
     variable!(source, _x);
 
     let error = SourceProjection::capture(&source)
@@ -1184,7 +1184,7 @@ fn explicit_source_variables_must_belong_to_the_source_model() {
 
 #[test]
 fn projection_filters_generated_cone_duals() {
-    let source = Model::new("cone dual projection");
+    let source = Model::untyped("cone dual projection");
     variable!(source, x);
     variable!(source, t >= 0.0);
     let cone = soc_constraint!(source, cone, [x] <= t);
@@ -1236,7 +1236,7 @@ fn projection_filters_generated_cone_duals() {
 
 #[test]
 fn projection_without_source_rows_preserves_non_algebraic_semantic_mappings() {
-    let model = Model::new("cone semantics without scalar source rows");
+    let model = Model::untyped("cone semantics without scalar source rows");
 
     variable!(model, x);
     variable!(model, t);

@@ -14,7 +14,7 @@ fn references<'ctx, F, S>(
 }
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     let function = ScalarFunctionData::from_expression(x);
     let set = LessThan(1.0);

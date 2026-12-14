@@ -1,0 +1,5 @@
+error: declare `VariableVector in [Sos1]` and `VariableVector in [Sos2]`; the `SpecialOrderedSet` pair is generated from them
+ --> tests/ui/fail/profile_special_ordered_set_path.rs:7:24
+  |
+7 |     VariableVector in [oximo_core::SpecialOrderedSet] => native;
+  |                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

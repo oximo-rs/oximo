@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 use oximo_solver::{AffineRowTranslator, TranslationContext};
 fn main() {
-    let m = Model::new("typed translation");
+    let m = Model::untyped("typed translation");
     variable!(m, x);
     let quadratic = Function::semantic_data(&x.square().into_function());
     TranslationContext::new(&m)

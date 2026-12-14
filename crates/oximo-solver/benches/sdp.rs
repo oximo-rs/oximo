@@ -36,7 +36,7 @@ fn bench(c: &mut Criterion) {
 
     let mut readback = c.benchmark_group("sdp/readback");
     for n in [8, 32, 128] {
-        let model = Model::new("readback");
+        let model = Model::untyped("readback");
         let x = model.add_symmetric_variable("X", n);
         param!(model, p = 2.0);
         let affine = x.map(|entry| p * entry + 1.0);
@@ -57,7 +57,7 @@ fn bench(c: &mut Criterion) {
 
     let mut lowering = c.benchmark_group("sdp/lowering");
     for n in [8, 32, 128] {
-        let model = Model::new("lowering");
+        let model = Model::untyped("lowering");
         variable!(model, x);
         variable!(model, y);
         let shared = x + 2.0 * y + 1.0;

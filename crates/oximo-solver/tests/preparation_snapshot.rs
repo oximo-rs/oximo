@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn concurrent_parameter_writes_keep_prepared_bounds_coefficients_and_kind_consistent() {
-    let model = Model::new("consistent preparation");
+    let model = Model::untyped("consistent preparation");
     param!(model, floor = 0.0);
     variable!(model, x);
     variable!(model, t[i in 0..16] >= floor);
@@ -28,9 +28,10 @@ fn concurrent_parameter_writes_keep_prepared_bounds_coefficients_and_kind_consis
         let consistent = (0..512).all(|_| {
             let prepared = LoweringContext::new(&model).unwrap();
             let value = prepared.arena().param_value(floor.param_id().unwrap());
-            let expected_kind = if value >= 0.0 { ModelKind::SOCP } else { ModelKind::QCP };
+            let expected_cone = value >= 0.0;
             prepared.variables().iter().skip(1).all(|v| v.lb.to_bits() == value.to_bits())
-                && prepared.kind() == expected_kind
+                && prepared.signature().has_recognized_cones() == expected_cone
+                && prepared.signature().has_quadratic_rows() != expected_cone
         });
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
@@ -40,7 +41,7 @@ fn concurrent_parameter_writes_keep_prepared_bounds_coefficients_and_kind_consis
 
 #[test]
 fn preparation_retains_bounds_and_classification_after_later_updates() {
-    let model = Model::new("saved preparation");
+    let model = Model::untyped("saved preparation");
     param!(model, floor = 0.0);
     variable!(model, x);
     variable!(model, t >= floor);
@@ -51,8 +52,11 @@ fn preparation_retains_bounds_and_classification_after_later_updates() {
     floor.set_param_value(-1.0).unwrap();
     assert_eq!(prepared.variables()[1].lb, 0.0);
     assert_eq!(prepared.arena().param_value(floor.param_id().unwrap()), 0.0);
-    assert_eq!(prepared.kind(), ModelKind::SOCP);
+    assert!(prepared.signature().is_second_order_conic());
+    assert!(!prepared.signature().has_discrete_variables());
     let next = LoweringContext::new(&model).unwrap();
     assert_eq!(next.variables()[1].lb, -1.0);
-    assert_eq!(next.kind(), ModelKind::QCP);
+    assert!(next.signature().has_quadratic_rows());
+    assert!(!next.signature().has_nonlinear());
+    assert!(!next.signature().has_discrete_variables());
 }

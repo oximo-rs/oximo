@@ -3,7 +3,7 @@ use oximo_solver::{SolutionPoint, SolverResult, reconstruct::finalize_result};
 
 #[test]
 fn captured_result_queries_check_both_owners_and_use_the_best_saved_point() {
-    let model = Model::new("captured result query");
+    let model = Model::untyped("captured result query");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -12,7 +12,7 @@ fn captured_result_queries_check_both_owners_and_use_the_best_saved_point() {
     let mut result = SolverResult::for_model(&model);
     assert_eq!(result.value_of_captured(&captured), Ok(None));
 
-    let foreign = Model::new("foreign captured query");
+    let foreign = Model::untyped("foreign captured query");
 
     variable!(foreign, other);
     let foreign_captured = other.capture();
@@ -39,7 +39,7 @@ fn captured_result_queries_check_both_owners_and_use_the_best_saved_point() {
 
 #[test]
 fn added_solutions_use_the_results_snapshot_even_after_the_model_changes() {
-    let model = Model::new("result assembly");
+    let model = Model::untyped("result assembly");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -66,7 +66,7 @@ fn added_solutions_use_the_results_snapshot_even_after_the_model_changes() {
 
 #[test]
 fn scalar_queries_preserve_saved_parameters_and_allow_explicit_scenarios() {
-    let model = Model::new("parameters");
+    let model = Model::untyped("parameters");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -110,7 +110,7 @@ fn scalar_queries_preserve_saved_parameters_and_allow_explicit_scenarios() {
 
 #[test]
 fn constraint_and_soc_queries_use_saved_or_current_parameters_at_each_point() {
-    let model = Model::new("feasibility");
+    let model = Model::untyped("feasibility");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -177,7 +177,7 @@ fn constraint_and_soc_queries_use_saved_or_current_parameters_at_each_point() {
 
 #[test]
 fn both_modes_validate_ownership_including_empty_results_and_inconsistent_points() {
-    let model = Model::new("source");
+    let model = Model::untyped("source");
 
     variable!(model, x);
     let row = constraint!(model, row, x <= 1.0);
@@ -208,7 +208,7 @@ fn both_modes_validate_ownership_including_empty_results_and_inconsistent_points
 
 #[test]
 fn normalization_shares_original_parameters_with_all_points_and_is_repeatable() {
-    let model = Model::new("pool");
+    let model = Model::untyped("pool");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -232,8 +232,8 @@ fn normalization_shares_original_parameters_with_all_points_and_is_repeatable() 
 #[test]
 fn normalization_rejects_foreign_points_even_when_parameter_snapshots_match() {
     for with_parameters in [false, true] {
-        let model = Model::new("result owner");
-        let other = Model::new("foreign point owner");
+        let model = Model::untyped("result owner");
+        let other = Model::untyped("foreign point owner");
         if with_parameters {
             param!(model, _p = 2.0);
             param!(other, _q = 2.0);
@@ -265,7 +265,7 @@ fn normalization_rejects_foreign_points_even_when_parameter_snapshots_match() {
 
 #[test]
 fn normalization_retags_unassigned_points_with_matching_parameter_snapshots() {
-    let model = Model::new("detached adapter point");
+    let model = Model::untyped("detached adapter point");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -283,7 +283,7 @@ fn normalization_retags_unassigned_points_with_matching_parameter_snapshots() {
 #[test]
 #[should_panic(expected = "parameter snapshot mismatch for solution 0")]
 fn normalization_rejects_an_empty_result_snapshot_instead_of_erasing_point_parameters() {
-    let model = Model::new("missing result snapshot");
+    let model = Model::untyped("missing result snapshot");
 
     param!(model, p = 2.0);
     variable!(model, x);
@@ -301,7 +301,7 @@ fn normalization_rejects_conflicting_parameter_bits_even_for_detached_points() {
     let finite = 1.25_f64;
     for (before, after) in [(2.0, 4.0), (0.0, -0.0), (finite, f64::from_bits(finite.to_bits() + 1))]
     {
-        let model = Model::new("conflicting snapshots");
+        let model = Model::untyped("conflicting snapshots");
         param!(model, p = before);
         variable!(model, x);
         let mut result = SolverResult::for_model(&model);
@@ -334,7 +334,7 @@ fn normalization_rejects_conflicting_parameter_bits_even_for_detached_points() {
 
 #[test]
 fn normalization_preserves_independent_snapshots_with_identical_finite_and_signed_zero_bits() {
-    let model = Model::new("equivalent snapshots");
+    let model = Model::untyped("equivalent snapshots");
 
     let finite = 1.25_f64;
     param!(model, p = finite);
@@ -363,7 +363,7 @@ fn normalization_preserves_independent_snapshots_with_identical_finite_and_signe
 
 #[test]
 fn incremental_coefficients_and_parameters_are_captured_together() {
-    let model = Model::new("incremental snapshot");
+    let model = Model::untyped("incremental snapshot");
 
     param!(model, p = 2.0);
     param!(model, unused = 7.0);

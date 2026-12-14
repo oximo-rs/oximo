@@ -1,5 +1,6 @@
 //! Solver-independent model snapshots and cached expression extraction.
 
+use oximo_core::ModelCore;
 use std::cell::Ref;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use oximo_core::{
-    AlgebraicConstraint, Model, ModelConstraints, ModelKind, Objective, ObjectiveSense,
+    AlgebraicConstraint, ModelConstraints, ModelSignature, Objective, ObjectiveSense,
     ResolvedVariable, Sense, SocConstraint, SocForm,
 };
 use oximo_expr::{
@@ -78,6 +79,33 @@ impl<T> Deref for Extracted<T> {
     }
 }
 
+/// Items a backend translation must lower. See [`LoweringContext::ensure_lowers`].
+///
+/// Rows and objectives are omitted because extraction already errors on
+/// unsupported degrees.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "one flag per structure kind")]
+pub struct Lowers {
+    pub discrete: bool,
+    pub semicontinuous: bool,
+    pub sos: bool,
+    pub indicators: bool,
+    pub explicit_soc: bool,
+    pub psd: bool,
+}
+
+impl Lowers {
+    pub const ALL: Self = Self {
+        discrete: true,
+        semicontinuous: true,
+        sos: true,
+        indicators: true,
+        explicit_soc: true,
+        psd: true,
+    };
+}
+
 /// Model metadata and expression analysis for one solve.
 /// Recreate after model or parameter changes. Adapters own native solver state.
 #[derive(Debug)]
@@ -87,7 +115,7 @@ pub struct LoweringContext<'a> {
     variables: PreparedVariables,
     constraints: ModelConstraints<'a>,
     objective: Ref<'a, Option<Objective>>,
-    kind: ModelKind,
+    signature: ModelSignature,
     semantic: oximo_core::SemanticConstraints<'a>,
 }
 
@@ -320,7 +348,7 @@ impl<'a> LoweringContext<'a> {
     ///
     /// # Errors
     /// Returns a core error for unreformulated GDP or a missing objective declaration.
-    pub fn new(model: &'a Model) -> Result<Self, SolverError> {
+    pub fn new(model: &'a ModelCore) -> Result<Self, SolverError> {
         model.ensure_gdp_reformulated()?;
         model.ensure_objective_declared()?;
         let arena = model.arena();
@@ -328,9 +356,10 @@ impl<'a> LoweringContext<'a> {
         let expressions = PreparedExpressions::for_preparation((*arena).clone());
 
         // Share classification results with compatibility checks and lowering.
-        let kind = model.__kind_with_quadratic_at(expressions.arena(), &variables, &|root| {
-            expressions.quadratic(root)
-        });
+        let signature =
+            model.__signature_with_quadratic_at(expressions.arena(), &variables, &|root| {
+                expressions.quadratic(root)
+            });
 
         Ok(Self {
             key: model.__update_key(),
@@ -338,17 +367,17 @@ impl<'a> LoweringContext<'a> {
             variables: PreparedVariables::Owned(variables),
             constraints: model.constraints(),
             objective: model.objective(),
-            kind,
+            signature,
             semantic: model.semantic_constraints_ref(),
         })
     }
 
     /// Combine resident expression analysis and resolved variables with model metadata.
     pub(crate) fn resident(
-        model: &'a Model,
+        model: &'a ModelCore,
         expressions: PreparedExpressions,
         variables: Arc<Vec<ResolvedVariable>>,
-        kind: ModelKind,
+        signature: ModelSignature,
     ) -> Self {
         Self {
             key: model.__update_key(),
@@ -356,13 +385,13 @@ impl<'a> LoweringContext<'a> {
             variables: PreparedVariables::Shared(variables),
             constraints: model.constraints(),
             objective: model.objective(),
-            kind,
+            signature,
             semantic: model.semantic_constraints_ref(),
         }
     }
 
     /// Reject a different model or changed model state or parameter values.
-    pub(crate) fn ensure_matches(&self, model: &Model) -> Result<(), SolverError> {
+    pub(crate) fn ensure_matches(&self, model: &ModelCore) -> Result<(), SolverError> {
         if self.key != model.__update_key()
             || !self.arena().parameter_snapshot().same_bits(&model.arena().parameter_snapshot())
         {
@@ -415,9 +444,46 @@ impl<'a> LoweringContext<'a> {
     pub fn objective(&self) -> Option<&Objective> {
         self.objective.as_ref()
     }
-    pub fn kind(&self) -> ModelKind {
-        self.kind
+    /// The classified function-in-set pairs of the captured model.
+    pub fn signature(&self) -> ModelSignature {
+        self.signature
     }
+
+    /// Reject structure that the translation would otherwise drop.
+    ///
+    /// Used by build paths that rely on an earlier profile check.
+    ///
+    /// # Errors
+    /// Returns [`SolverError::UnsupportedConstraint`] naming the first
+    /// structure `lowers` excludes.
+    #[doc(hidden)]
+    pub fn ensure_lowers(&self, lowers: Lowers) -> Result<(), SolverError> {
+        let signature = self.signature;
+        let discrete = signature.has_discrete_variables();
+        let rejected = [
+            (signature.has_sos() && !lowers.sos, "SOS"),
+            (signature.has_indicators() && !lowers.indicators, "indicator"),
+            (signature.has_explicit_soc() && !lowers.explicit_soc, "second-order cone"),
+            (signature.has_psd() && !lowers.psd, "PSD"),
+            (
+                discrete
+                    && !lowers.semicontinuous
+                    && self.variables().iter().any(|v| v.domain.semi_threshold().is_some()),
+                "semicontinuous or semi-integer variable",
+            ),
+            (
+                discrete
+                    && !lowers.discrete
+                    && self.variables().iter().any(|v| v.domain.is_integer()),
+                "integer variable",
+            ),
+        ];
+        rejected
+            .into_iter()
+            .find_map(|(rejected, name)| rejected.then_some(name))
+            .map_or(Ok(()), |name| Err(SolverError::UnsupportedConstraint(name)))
+    }
+
     pub fn sense(&self) -> ObjectiveSense {
         self.objective().map_or(ObjectiveSense::Minimize, |o| o.sense)
     }
@@ -894,6 +960,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ensure_lowers_names_the_first_excluded_structure() {
+        use oximo_core::prelude::*;
+        let rejected = |model: &ModelCore, lowers| match LoweringContext::new(model)
+            .unwrap()
+            .ensure_lowers(lowers)
+        {
+            Err(SolverError::UnsupportedConstraint(name)) => Some(name),
+            Ok(()) => None,
+            Err(other) => panic!("unexpected error {other:?}"),
+        };
+
+        let sos = Model::untyped("sos");
+        variable!(sos, 0.0 <= x <= 1.0);
+        variable!(sos, 0.0 <= y <= 1.0);
+        sos_constraint!(sos, choice, SOS1, [x, y]);
+        objective!(sos, Min, x + y);
+        assert_eq!(rejected(&sos, Lowers::ALL), None);
+        assert_eq!(rejected(&sos, Lowers { sos: false, ..Lowers::ALL }), Some("SOS"));
+
+        let semi = Model::untyped("semi");
+        variable!(semi, x <= 10.0, SemiCont(2.0));
+        objective!(semi, Min, x);
+        let continuous = Lowers { discrete: false, semicontinuous: false, ..Lowers::ALL };
+        assert_eq!(rejected(&semi, continuous), Some("semicontinuous or semi-integer variable"));
+        assert_eq!(rejected(&semi, Lowers { discrete: false, ..Lowers::ALL }), None);
+
+        let integer = Model::untyped("integer");
+        variable!(integer, 0.0 <= n <= 3.0, Integer);
+        objective!(integer, Min, n);
+        assert_eq!(rejected(&integer, continuous), Some("integer variable"));
+        assert_eq!(rejected(&integer, Lowers { semicontinuous: false, ..Lowers::ALL }), None);
+    }
+
+    #[test]
     fn affine_borrowability_evicts_by_capacity_without_aliasing_child_ids() {
         let cache = AffineBorrowability::default();
         for child in 0..16 {
@@ -1059,7 +1159,7 @@ mod tests {
     fn scalar_sum_polynomials_reject_nonfinite_coefficients_and_duplicate_overflow() {
         use oximo_core::prelude::*;
 
-        let model = Model::new("invalid wrapped polynomial coefficients");
+        let model = Model::untyped("invalid wrapped polynomial coefficients");
         variable!(model, x);
         objective!(model, Min, x);
 
@@ -1093,7 +1193,7 @@ mod tests {
     fn scalar_sum_polynomials_merge_duplicate_coefficients_before_upload() {
         use oximo_core::prelude::*;
 
-        let model = Model::new("duplicate wrapped polynomial coefficients");
+        let model = Model::untyped("duplicate wrapped polynomial coefficients");
         variable!(model, x);
         objective!(model, Min, x);
 
@@ -1295,7 +1395,7 @@ mod tests {
         use oximo_core::prelude::*;
 
         for quadratic in [false, true] {
-            let model = Model::new("scalar sum entry points");
+            let model = Model::untyped("scalar sum entry points");
             variable!(model, x);
             param!(model, p = 1.0);
             constraint!(model, parameter_row, x <= p);
@@ -1381,7 +1481,7 @@ mod tests {
     fn scalar_sum_polynomial_fallback_keeps_nonfinite_result_rejection() {
         use oximo_core::prelude::*;
 
-        let model = Model::new("nonfinite scalar sum");
+        let model = Model::untyped("nonfinite scalar sum");
         variable!(model, x);
         objective!(model, Min, x);
 
@@ -1574,7 +1674,7 @@ mod tests {
         use crate::resident::PersistentPreparation;
         use oximo_core::prelude::*;
 
-        let model = Model::new("cached numeric affinity");
+        let model = Model::untyped("cached numeric affinity");
         variable!(model, x);
         param!(model, p = 1.0);
         let root = p * x * x + 3.0 * x + p;
@@ -1632,7 +1732,7 @@ mod tests {
     #[test]
     fn classification_matching_and_translation_share_one_snapshot_extraction() {
         use oximo_core::prelude::*;
-        let model = Model::new("shared analysis");
+        let model = Model::untyped("shared analysis");
         variable!(model, x >= 0.0);
         variable!(model, t >= 0.0);
         param!(model, p = 1.0);
@@ -1641,7 +1741,8 @@ mod tests {
         objective!(model, Min, t);
 
         let prepared = LoweringContext::new(&model).unwrap();
-        assert_eq!(prepared.kind(), ModelKind::SOCP);
+        assert!(prepared.signature().is_second_order_conic());
+        assert!(!prepared.signature().has_discrete_variables());
 
         let expected = crate::ModelRequirements::infer(&model);
         let profile = crate::SolverProfile::new("unsupported");
@@ -1661,7 +1762,9 @@ mod tests {
 
         drop(prepared);
         let prepared = LoweringContext::new(&model).unwrap();
-        assert_eq!(prepared.kind(), ModelKind::QCP);
+        assert!(prepared.signature().has_quadratic_rows());
+        assert!(!prepared.signature().has_nonlinear());
+        assert!(!prepared.signature().has_discrete_variables());
         assert_eq!(prepared.quadratic(root.id()).unwrap().quadratic().len(), 1);
         assert_eq!(prepared.quadratic_analysis_stats().attempts, 1);
     }
@@ -1669,7 +1772,7 @@ mod tests {
     #[test]
     fn nonlinear_translation_roots_skip_speculative_coefficient_folds() {
         use oximo_core::prelude::*;
-        let model = Model::new("streamed nonlinear failure");
+        let model = Model::untyped("streamed nonlinear failure");
         variable!(model, x);
         objective!(model, Min, x * x + x.sin());
 
@@ -1689,28 +1792,32 @@ mod tests {
     #[test]
     fn bounds_activity_and_objectives_are_reclassified_without_cross_model_reuse() {
         use oximo_core::prelude::*;
-        let model = Model::new("snapshot validity");
+        let model = Model::untyped("snapshot validity");
         variable!(model, x);
         variable!(model, t >= 0.0);
         let row = constraint!(model, cone, x * x <= t * t);
         objective!(model, Min, t);
-        assert_eq!(LoweringContext::new(&model).unwrap().kind(), ModelKind::SOCP);
+        let signature = || LoweringContext::new(&model).unwrap().signature();
+        assert!(signature().is_second_order_conic());
 
         model.set_bounds(t, -1.0, 2.0).unwrap();
-        assert_eq!(LoweringContext::new(&model).unwrap().kind(), ModelKind::QCP);
+        assert!(signature().has_quadratic_rows());
+        assert!(!signature().has_nonlinear());
 
         model.set_constraint_active(row, false).unwrap();
-        assert_eq!(LoweringContext::new(&model).unwrap().kind(), ModelKind::LP);
+        assert!(signature().is_linear());
 
         objective!(model, Min, x * x);
-        assert_eq!(LoweringContext::new(&model).unwrap().kind(), ModelKind::QP);
+        assert!(signature().is_quadratic_objective_only());
+        assert!(!signature().has_discrete_variables());
 
-        let other = Model::new("another snapshot");
+        let other = Model::untyped("another snapshot");
         let y = other.__var("y").integer().build();
         objective!(other, Min, y * y + 7.0);
 
         let prepared = LoweringContext::new(&other).unwrap();
-        assert_eq!(prepared.kind(), ModelKind::MIQP);
+        assert!(prepared.signature().is_quadratic_objective_only());
+        assert!(prepared.signature().has_discrete_variables());
         assert!(prepared.ensure_matches(&model).is_err());
 
         let root = other.objective().as_ref().unwrap().expr;

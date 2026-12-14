@@ -7,7 +7,7 @@ use oximo_solver::{
 };
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     let result = SolverResult::for_model(&model);
     let _ = oximo_solver::reconstruct::SourceProjection::capture(&model)
