@@ -9,7 +9,7 @@ use oximo_io::{to_lp_string, to_mps_string};
 
 /// max x + y  s.t.  1 <= x + y <= 4.
 fn range_model() -> Model {
-    let m = Model::new("rng");
+    let m = Model::untyped("rng");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, band, 1.0 <= x + y <= 4.0);

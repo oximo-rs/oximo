@@ -69,7 +69,7 @@ fn write_and_solve(m: &Model, expected_obj: f64, tol: f64) {
 #[test]
 fn rosenbrock_via_solver() {
     // min (1-x0)^2 + 100 (x1 - x0^2)^2, minimum 0 at (1, 1).
-    let m = Model::new("rosenbrock");
+    let m = Model::untyped("rosenbrock");
     variable!(m, -5.0 <= x0 <= 5.0);
     variable!(m, -5.0 <= x1 <= 5.0);
     m.set_initial(x0, -1.2).unwrap();
@@ -84,7 +84,7 @@ fn small_lp_via_solver() {
     // s.t. x0 + x1 >= 3
     //      0 <= x0, x1 <= 10
     // Optimal: x0=3, x1=0, obj=3.
-    let m = Model::new("smalllp");
+    let m = Model::untyped("smalllp");
     variable!(m, 0.0 <= x0 <= 10.0);
     variable!(m, 0.0 <= x1 <= 10.0);
     objective!(m, Min, x0 + 2.0 * x1);

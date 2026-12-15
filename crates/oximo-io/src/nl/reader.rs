@@ -9,6 +9,7 @@
 
 const MAX_EXPRESSION_DEPTH: usize = 256;
 
+use oximo_core::ModelCore;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -758,7 +759,7 @@ fn build_model(
             stem.and_then(|x| x.file_stem()).and_then(|x| x.to_str()).map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| "nl_model".into());
-    let m = Model::new(model_name);
+    let m = Model::untyped(model_name);
     let domains = domains(&h);
     let starts = start_values(&p.starts, h.n_var);
     let mut vars = Vec::with_capacity(h.n_var);
@@ -821,7 +822,12 @@ fn build_model(
     Ok(m)
 }
 
-fn lower<'a>(m: &'a Model, vars: &[Expr<'a>], n: Node, depth: usize) -> Result<Expr<'a>, IoError> {
+fn lower<'a>(
+    m: &'a ModelCore,
+    vars: &[Expr<'a>],
+    n: Node,
+    depth: usize,
+) -> Result<Expr<'a>, IoError> {
     match n {
         Node::Const(x) => Ok(m.__constant(x).as_dynamic()),
         Node::Var(i) => {
@@ -1074,13 +1080,13 @@ mod tests {
             let m = read_nl_file(path).expect("MINLP fixture should parse");
             assert!(m.num_variables() > 0);
             assert!(m.num_constraints() > 0);
-            assert!(!matches!(m.kind(), oximo_core::ModelKind::LP | oximo_core::ModelKind::MILP));
+            assert!(!m.signature().is_linear());
         }
     }
 
     #[test]
     fn reads_binary_writer_output() {
-        let m = Model::new("binary");
+        let m = Model::untyped("binary");
         let x = m.__var("x").bounds(0.0, 10.0).build().as_dynamic();
         let y = m.__var("y").bounds(-2.0, 2.0).build().as_dynamic();
         m.__add_constraint("row", (x.sin() + 2.0 * y.clone()).le(4.0));
@@ -1095,7 +1101,7 @@ mod tests {
 
     #[test]
     fn preserves_range_rows() {
-        let m = Model::new("range");
+        let m = Model::untyped("range");
         let x = m.__var("x").bounds(-10.0, 10.0).build().as_dynamic();
         m.__add_range("band", x.clone(), -1.0, 2.0);
         m.__minimize(x);
@@ -1107,7 +1113,7 @@ mod tests {
 
     #[test]
     fn restores_integer_domain_buckets() {
-        let m = Model::new("integer");
+        let m = Model::untyped("integer");
         let x = m.__var("x").binary().build().as_dynamic();
         let y = m.__var("y").integer().bounds(-3.0, 3.0).build().as_dynamic();
         m.__add_constraint("row", (x.clone() + y.clone()).ge(0.0));

@@ -34,7 +34,7 @@ oximo-core = "0.7.0"
 use oximo::prelude::*;
 use oximo::io::{to_mps_string, to_lp_string};
 
-let m = Model::new("knapsack");
+let m = Model::untyped("knapsack");
 variable!(m, x >= 0.0);
 variable!(m, 0.0 <= y <= 4.0);
 
@@ -144,7 +144,7 @@ use std::io::BufWriter;
 use std::path::Path;
 
 // Rosenbrock: min (1 - x)^2 + 100 (y - x^2)^2
-let m = Model::new("rosen");
+let m = Model::untyped("rosen");
 variable!(m, -5.0 <= x <= 5.0);
 variable!(m, -5.0 <= y <= 5.0);
 objective!(m, Min, (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2));

@@ -75,7 +75,7 @@ mod tests {
 
     #[test]
     fn selected_refresh_rejects_changed_nonlinear_membership_with_the_same_hessian() {
-        let m = Model::new("nonlinear tape membership");
+        let m = Model::untyped("nonlinear tape membership");
         variable!(m, x);
         objective!(m, Min, x * x);
         let expr = m.objective().as_ref().unwrap().expr;
@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn selected_refresh_preserves_unselected_slots_and_checks_zero_crossings() {
-        let m = Model::new("selected derivative slots");
+        let m = Model::untyped("selected derivative slots");
 
         param!(m, p = 1.0);
         variable!(m, x);
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn selected_refresh_rejects_new_jacobian_support_and_unsupported_targets() {
-        let m = Model::new("changed Jacobian");
+        let m = Model::untyped("changed Jacobian");
 
         param!(m, p = 0.0);
         variable!(m, x);

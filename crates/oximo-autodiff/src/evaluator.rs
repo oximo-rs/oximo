@@ -6,6 +6,7 @@
 //! Built once from a [`Model`], owns compiled tapes, sparsity patterns, and
 //! scratch buffers, so evaluation never touches the model's `RefCell`s again.
 
+use oximo_core::ModelCore;
 use std::cell::RefCell;
 
 use oximo_core::Model;
@@ -298,14 +299,17 @@ impl NlpEvaluator {
     ///
     /// Returns [`AutodiffError::NoObjective`] if the model declares neither an
     /// objective nor a feasibility problem.
-    pub fn new(model: &Model) -> Result<Self, AutodiffError> {
+    pub fn new(model: &ModelCore) -> Result<Self, AutodiffError> {
         let arena = model.arena();
         Self::__new_at(model, &arena)
     }
 
     /// Build against the same immutable expression snapshot as native bounds.
     #[doc(hidden)]
-    pub fn __new_at(model: &Model, arena: &oximo_expr::ExprArena) -> Result<Self, AutodiffError> {
+    pub fn __new_at(
+        model: &ModelCore,
+        arena: &oximo_expr::ExprArena,
+    ) -> Result<Self, AutodiffError> {
         let n_vars = model.num_variables();
         model.ensure_objective_declared().map_err(|_| AutodiffError::NoObjective)?;
         let objective_expr: Option<ExprId> = model.objective().as_ref().map(|o| o.expr);
@@ -414,7 +418,7 @@ impl NlpEvaluator {
     /// violated so a new quadratic entry appears outside the pattern, the
     /// `expect` in `quad_scatter_positions` panics. Use [`Self::try_refresh`]
     /// when the caller cannot guarantee representative parameters.
-    pub fn refresh_params(&mut self, model: &Model) {
+    pub fn refresh_params(&mut self, model: &ModelCore) {
         let arena = model.arena();
         self.params = arena.parameter_snapshot();
         if let Some(e) = self.objective_expr {
@@ -444,7 +448,7 @@ impl NlpEvaluator {
     /// unmodified so the caller can rebuild with [`Self::new`].
     /// Enables a resident/persistent solver to skip retaping across
     /// a parametric sweep while staying correct.
-    pub fn try_refresh(&mut self, model: &Model) -> bool {
+    pub fn try_refresh(&mut self, model: &ModelCore) -> bool {
         self.try_refresh_subset(model, None)
     }
 
@@ -453,7 +457,7 @@ impl NlpEvaluator {
     #[doc(hidden)]
     pub fn try_refresh_selected(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         targets: &[oximo_core::ParameterTarget],
     ) -> bool {
         self.try_refresh_subset(model, Some(targets))
@@ -461,7 +465,7 @@ impl NlpEvaluator {
 
     fn try_refresh_subset(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         selected: Option<&[oximo_core::ParameterTarget]>,
     ) -> bool {
         let arena = model.arena();
@@ -1029,6 +1033,7 @@ fn build_seeds(nl_pattern: &[(usize, usize)], hess_structure: &[(usize, usize)])
 #[doc(hidden)]
 #[expect(clippy::cast_precision_loss)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
     use rayon::prelude::*;
 
@@ -1047,7 +1052,7 @@ pub mod benchmark_support {
     pub const THRESHOLD: usize = 1_024;
 
     pub fn model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("enzyme_classification_bench");
+        let model = Model::untyped("enzyme_classification_bench");
         let x = model.__var("x").lb(-3.0).ub(3.0).build();
         let y = model.__var("y").lb(-3.0).ub(3.0).build();
         let z = model.__var("z").lb(-3.0).ub(3.0).build();
@@ -1063,7 +1068,7 @@ pub mod benchmark_support {
         model
     }
 
-    pub fn classify(model: &Model, parallel: bool) -> usize {
+    pub fn classify(model: &ModelCore, parallel: bool) -> usize {
         let arena = model.arena().clone();
         let exprs: Vec<_> = model.constraints().algebraic().iter().map(|c| c.lhs).collect();
         classify_slots(&arena, &exprs, parallel).iter().map(|slot| slot.support.len()).sum()
@@ -1076,14 +1081,14 @@ pub mod benchmark_support {
     }
 
     impl Refresh {
-        pub fn new(model: &Model) -> Self {
+        pub fn new(model: &ModelCore) -> Self {
             let arena = model.arena().clone();
             let exprs: Vec<_> = model.constraints().algebraic().iter().map(|c| c.lhs).collect();
             let slots = classify_slots(&arena, &exprs, false);
             Self { slots, exprs }
         }
 
-        pub fn run(&mut self, model: &Model, parallel: bool) -> usize {
+        pub fn run(&mut self, model: &ModelCore, parallel: bool) -> usize {
             let arena = model.arena().clone();
             self.slots = reclassify(&arena, &self.slots, &self.exprs, parallel);
             self.slots.iter().map(|slot| slot.support.len()).sum()
@@ -1142,7 +1147,7 @@ mod tests {
     }
 
     fn mixed_model() -> Model {
-        let m = Model::new("equiv");
+        let m = Model::untyped("equiv");
         variable!(m, -3.0 <= x <= 3.0);
         variable!(m, -3.0 <= y <= 3.0);
         variable!(m, -3.0 <= z <= 3.0);
@@ -1212,7 +1217,7 @@ mod tests {
 
     #[test]
     fn retained_workers_handle_empty_rows_refresh_and_pool_changes() {
-        let m = Model::new("retained_workers");
+        let m = Model::untyped("retained_workers");
         let n = 24;
         variable!(m, -2.0 <= x[i in 0..n] <= 2.0);
         param!(m, weight = 0.7);
@@ -1306,7 +1311,7 @@ mod tests {
 
     #[test]
     fn empty_parallel_callbacks_and_single_seed_are_supported() {
-        let m = Model::new("empty_callbacks");
+        let m = Model::untyped("empty_callbacks");
         variable!(m, -2.0 <= x <= 2.0);
         objective!(m, Min, x.sin());
         let ev = NlpEvaluator::new(&m).unwrap();
@@ -1377,7 +1382,7 @@ mod tests {
 
     #[test]
     fn wide_sparse_objective_builds_the_expected_pattern() {
-        let model = Model::new("wide_sparse");
+        let model = Model::untyped("wide_sparse");
         let vars: Vec<_> = (0..1_025).map(|i| model.__var(format!("x{i}")).build()).collect();
         let linear: oximo_expr::Expr<'_, oximo_expr::Affine> = vars.iter().sum();
         model.__minimize((&vars[0] + &vars[1_024]).sin() + linear);

@@ -8,7 +8,7 @@ use oximo_io::{
 };
 
 fn soc_model() -> Model {
-    let m = Model::new("socp");
+    let m = Model::untyped("socp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -30,7 +30,7 @@ fn mps_writer_rejects_soc_constraints() {
 
 #[test]
 fn mps_writer_rejects_soc_constraints_when_indicators_are_present() {
-    let m = Model::new("mixed_conic_indicator");
+    let m = Model::untyped("mixed_conic_indicator");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -45,7 +45,7 @@ fn mps_writer_rejects_soc_constraints_when_indicators_are_present() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn text_writers_keep_detected_cones_as_quadratic_rows() {
-    let m = Model::new("detected");
+    let m = Model::untyped("detected");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -54,7 +54,8 @@ fn text_writers_keep_detected_cones_as_quadratic_rows() {
     constraint!(m, standard, x * x <= t * t);
     constraint!(m, rotated, x * x + y * y <= 2.0 * u * v);
     objective!(m, Min, t + u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let lp = to_lp_string(&m).expect("LP export");
     assert!(lp.contains("rotated"), "{lp}");
@@ -72,7 +73,7 @@ fn nl_writer_rejects_soc_constraints() {
 }
 
 fn sos_model() -> Model {
-    let m = Model::new("sos");
+    let m = Model::untyped("sos");
     variable!(m, x);
     variable!(m, y);
     sos_constraint!(m, choice, SOS1, [x, y]);
@@ -116,11 +117,12 @@ fn text_writers_omit_reformulated_source_sos_constraints() {
 
 #[test]
 fn all_exporters_reject_psd_even_with_nonlinear_model_kind() {
-    let m = Model::new("psd");
+    let m = Model::untyped("psd");
     variable!(m, x);
     psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [x]));
     objective!(m, Min, x.exp());
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     assert!(matches!(to_lp_string(&m), Err(IoError::Conic)));
     assert!(matches!(to_mps_string(&m), Err(IoError::Conic)));
     assert!(matches!(to_nl_string(&m), Err(IoError::Conic)));
@@ -131,7 +133,8 @@ fn all_text_formats_export_the_lp_after_disabling_a_cone() {
     let model = soc_model();
     let handle = model.constraint_handle("cone").unwrap();
     model.set_constraint_active(handle, false).unwrap();
-    assert_eq!(model.kind(), ModelKind::LP);
+    assert!(model.signature().is_linear());
+    assert!(!model.signature().has_discrete_variables());
     assert!(to_lp_string(&model).is_ok());
     assert!(to_mps_string(&model).is_ok());
     assert!(to_nl_string(&model).is_ok());

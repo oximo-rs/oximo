@@ -3,7 +3,7 @@ use oximo_expr::evaluate;
 use oximo_io::{IoError, WriteOptions, read_nl, to_nl_string, write_nl_with};
 
 fn full_model() -> Model {
-    let m = Model::new("nl_functions");
+    let m = Model::untyped("nl_functions");
     variable!(m, -0.9 <= x <= 0.9);
     let positive = x + 2.0;
     let e = -x.sin()
@@ -60,7 +60,7 @@ O0 0
 fn documented_root_opcodes_are_exact() {
     macro_rules! assert_root_opcode {
         ($name:literal, $opcode:literal, |$arg:ident| $body:expr) => {{
-            let m = Model::new($name);
+            let m = Model::untyped($name);
             variable!(m, x);
             let $arg = x;
             let expression = $body;
@@ -157,7 +157,7 @@ fn documented_binary_opcodes_round_trip() {
 #[test]
 fn undocumented_unary_families_return_typed_errors() {
     for name in ["cbrt", "expm1", "log1p", "log2"] {
-        let m = Model::new(name);
+        let m = Model::untyped(name);
         variable!(m, x);
         let expr = match name {
             "cbrt" => x.cbrt(),

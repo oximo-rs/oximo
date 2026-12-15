@@ -5,7 +5,7 @@ use oximo_core::prelude::*;
 use oximo_io::{read_nl, to_lp_string, to_mps_string, to_nl_string};
 
 fn feasibility_model() -> Model {
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, c0, x + y >= 1.0);

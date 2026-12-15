@@ -49,7 +49,7 @@ pub enum IoError {
 }
 
 impl IoError {
-    pub(crate) fn soc(model: &oximo_core::Model) -> Self {
+    pub(crate) fn soc(model: &oximo_core::ModelCore) -> Self {
         if model.has_active_gdp_soc_constraints() { Self::GeneratedConic } else { Self::Conic }
     }
 }

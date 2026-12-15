@@ -4,7 +4,7 @@ use oximo_io::{NlFormat, WriteOptions, read_nl, to_nl_string, write_nl_with};
 
 #[test]
 fn deferred_affine_sum_inside_nonlinear_objective_roundtrips() {
-    let m = Model::new("deep affine NL");
+    let m = Model::untyped("deep affine NL");
     variable!(m, x[i in 0..20_000]);
     let sum = (0..20_000)
         .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))
@@ -31,7 +31,7 @@ fn deferred_affine_sum_inside_nonlinear_objective_roundtrips() {
 
 #[test]
 fn deeply_nested_nonlinear_nodes_export_without_stack_overflow() {
-    let m = Model::new("deep nonlinear NL");
+    let m = Model::untyped("deep nonlinear NL");
     variable!(m, x);
     let mut expression = x.sin();
     for _ in 0..20_000 {
@@ -45,7 +45,7 @@ fn deeply_nested_nonlinear_nodes_export_without_stack_overflow() {
 
 #[test]
 fn deferred_parameter_affine_subtree_roundtrips_after_rebinding() {
-    let m = Model::new("parameter affine NL");
+    let m = Model::untyped("parameter affine NL");
     variable!(m, x[i in 0..512]);
     param!(m, p = 2.0);
     let sum = (0..512).map(|i| p * (x[i])).reduce(|a, b| a + b).unwrap();
@@ -73,7 +73,7 @@ fn deferred_parameter_affine_subtree_roundtrips_after_rebinding() {
 
 #[test]
 fn mixed_additive_subtree_keeps_its_nonlinear_term_when_exported() {
-    let m = Model::new("mixed inline NL");
+    let m = Model::untyped("mixed inline NL");
     variable!(m, x[i in 0..512]);
     let sum = (0..512)
         .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))

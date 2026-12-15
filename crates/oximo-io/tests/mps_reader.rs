@@ -5,7 +5,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn indicator_constraints_round_trip() {
-    let model = Model::new("indicators");
+    let model = Model::untyped("indicators");
     variable!(model, b, Binary);
     variable!(model, x);
     indicator_constraint!(model, on, b == 1 => x <= 4.0);
@@ -203,7 +203,7 @@ ENDATA
 
 #[test]
 fn semi_domain_infinite_upper_bound_uses_mps_sentinel() {
-    let source = Model::new("semi");
+    let source = Model::untyped("semi");
     let s = source.__var("s").domain(Domain::SemiContinuous { threshold: 2.0 }).build();
     source.__minimize(s);
     let written = to_mps_string(&source).expect("write sentinel semi upper bound");
@@ -223,7 +223,7 @@ fn semi_domain_infinite_upper_bound_uses_mps_sentinel() {
 
 #[test]
 fn writer_round_trips_max_binary_semi_range_and_unused_variables() {
-    let model = Model::new("roundtrip");
+    let model = Model::untyped("roundtrip");
     variable!(model, x <= 8.0);
     variable!(model, b, Binary);
     variable!(model, s <= 10.0, SemiCont(2.0));
@@ -253,7 +253,7 @@ fn writer_round_trips_max_binary_semi_range_and_unused_variables() {
 
 #[test]
 fn writer_round_trips_quadratic_objective_and_constraints_for_mps_dialects() {
-    let model = Model::new("quadratic roundtrip");
+    let model = Model::untyped("quadratic roundtrip");
     let x = model.__var("x").bounds(-2.0, 4.0).build();
     let y = model.__var("y").bounds(-3.0, 5.0).build();
     model.__add_constraint("q", (x * x + 2.0 * x * y + y * y).le(10.0));
@@ -346,7 +346,7 @@ fn writer_round_trips_quadratic_objective_and_constraints_for_mps_dialects() {
 
 #[test]
 fn writer_sanitizes_and_uniquifies_mps_names() {
-    let model = Model::new("name roundtrip");
+    let model = Model::untyped("name roundtrip");
     let spaced = model.__var("*comment").build();
     let tabbed = model.__var("x\tone").build();
     let underscored = model.__var("x_one").build();
@@ -475,7 +475,7 @@ fn repeated_symmetric_records_count_each_triangle_only_once() {
 #[test]
 fn gurobi_matrix_exports_reject_inexact_cross_coefficient_scaling() {
     for bits in [1_u64, 2, 3, 4, f64::MIN_POSITIVE.to_bits() + 1] {
-        let model = Model::new("small cross coefficient");
+        let model = Model::untyped("small cross coefficient");
         variable!(model, x);
         variable!(model, y);
         let coefficient = f64::from_bits(bits);
@@ -673,7 +673,7 @@ fn sos_sections_round_trip() {
 
 #[test]
 fn sos_member_names_s1_s2_round_trip() {
-    let model = Model::new("sos_member_names");
+    let model = Model::untyped("sos_member_names");
     let s1 = model.__var("S1").build();
     let s2 = model.__var("S2").build();
     model.add_sos_constraint("set", SosType::Sos1, [(s1, 1.0), (s2, 2.0)]);
@@ -690,7 +690,7 @@ fn sos_member_names_s1_s2_round_trip() {
 
 #[test]
 fn sos_and_quadratic_sections_round_trip_in_each_dialect_order() {
-    let model = Model::new("qcp_sos");
+    let model = Model::untyped("qcp_sos");
     variable!(model, 0.0 <= x <= 1.0);
     variable!(model, 0.0 <= y <= 1.0);
     constraint!(model, disk, x.powi(2) + x * y + y.powi(2) <= 1.0);
@@ -710,7 +710,9 @@ fn sos_and_quadratic_sections_round_trip_in_each_dialect_order() {
         let read_options = MpsReadOptions { quadratic_format: format };
         let roundtrip = read_mps_with(output.as_bytes(), &read_options).expect("read QCP+SOS MPS");
         assert_eq!(roundtrip.num_sos_constraints(), 1);
-        assert_eq!(roundtrip.kind(), ModelKind::MIQCP);
+        assert!(roundtrip.signature().has_quadratic_rows());
+        assert!(!roundtrip.signature().has_nonlinear());
+        assert!(roundtrip.signature().has_discrete_variables());
     }
 }
 
