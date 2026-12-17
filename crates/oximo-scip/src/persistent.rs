@@ -3,7 +3,8 @@ use crate::{
     plugins::{Shared, SharedState},
     translate::Snapshot,
 };
-use oximo_core::{Model, ModelKind, VarId};
+use oximo_core::ModelCore;
+use oximo_core::VarId;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
@@ -69,11 +70,11 @@ impl ScipPersistent {
     /// preserve the resident state.
     pub fn solve_detailed(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &ScipOptions,
     ) -> Result<ScipSolveOutput, SolverError> {
         let profile = oximo_solver::Solver::profile(&self.solver, opts);
-        let prepared = self.preparation.prepare_checked(model, &profile, || Ok(()))?;
+        let prepared = self.preparation.prepare_checked(model, &profile)?;
         drop(profile);
 
         // Translation is also local data validation. Reuse its result rather
@@ -91,7 +92,7 @@ impl ScipPersistent {
     }
     fn run(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &ScipOptions,
     ) -> Result<ScipSolveOutput, SolverError> {
@@ -99,9 +100,6 @@ impl ScipPersistent {
             return Err(crate::backend("concurrent solving cannot copy custom Rust plugins"));
         }
         crate::check_name(&model.name).map_err(crate::translation_rejection)?;
-        if model.has_active_psd_constraints() {
-            return Err(SolverError::UnsupportedConstraint("PSD"));
-        }
         let snapshot = match &self.state {
             Some(state) => state.snapshot.refresh(model, prepared, self.preparation.change()),
             None => Snapshot::prepare_view(model, prepared).map(Arc::new),
@@ -115,7 +113,7 @@ impl ScipPersistent {
         // SCIP's subsequent presolve/optimization substantially slower than a
         // cold build.
         let coefficient_reuse =
-            !dense_edits && !matches!(snapshot.kind, ModelKind::QP | ModelKind::MIQP);
+            !dense_edits && !crate::translate::is_quadratic_program(snapshot.signature);
         let reusable = old.as_ref().is_some_and(|s| {
             self.solver.factory.is_none()
                 && s.options == *opts
@@ -155,7 +153,7 @@ impl ScipPersistent {
         }
         crate::plugins::refresh_prices(&mapping, &shared);
         if !reusable
-            && snapshot.kind == ModelKind::LP
+            && crate::translate::is_continuous_linear(snapshot.signature)
             && snapshot.columns.iter().all(|column| column.domain.semi_threshold().is_none())
             && !opts.concurrent
             && self.solver.factory.is_none()
@@ -196,17 +194,21 @@ impl Solver for ScipPersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&self.solver, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        "SCIP"
+        crate::Scip::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &ScipOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &ScipOptions,
+    ) -> Result<SolverResult, SolverError> {
         Ok(self.solve_detailed(model, opts)?.result)
     }
 }
@@ -214,7 +216,7 @@ impl Solver for ScipPersistent {
 fn add_start(
     native: &Native<ProblemCreated>,
     mapping: &ScipMapping,
-    model: &Model,
+    model: &ModelCore,
     previous: &SolutionValues<VarId>,
 ) -> Result<(), SolverError> {
     let values = model
@@ -245,7 +247,7 @@ mod tests {
 
     #[test]
     fn inverted_row_bounds_rebuild_after_coefficient_edits() {
-        let model = Model::new("inverted resident row");
+        let model = Model::untyped("inverted resident row");
         param!(model, p = 1.0);
         variable!(model, 0.0 <= x <= 3.0);
         constraint!(model, inverted, 2.0 <= p * x <= 1.0);
@@ -265,7 +267,7 @@ mod tests {
 
     #[test]
     fn unused_parameter_updates_reuse_numeric_snapshot_and_preserve_result_snapshots() {
-        let m = Model::new("resident snapshot reuse");
+        let m = Model::untyped("resident snapshot reuse");
 
         param!(m, unused = 1.0);
         variable!(m, 0.0 <= x <= 2.0);
@@ -286,7 +288,7 @@ mod tests {
     }
     #[test]
     fn preflight_rejection_preserves_the_resident_snapshot_and_build_count() {
-        let model = Model::new("retained resident");
+        let model = Model::untyped("retained resident");
         variable!(model, 1.0 <= x <= 3.0);
         objective!(model, Min, x);
 
@@ -295,7 +297,7 @@ mod tests {
         solver.solve(&model, &options).unwrap();
         let snapshot = Arc::clone(&solver.state.as_ref().unwrap().snapshot);
 
-        let rejected = Model::new("unsupported replacement");
+        let rejected = Model::untyped("unsupported replacement");
         variable!(rejected, z);
         objective!(rejected, Min, z.tan());
 
@@ -312,14 +314,14 @@ mod tests {
 
     #[test]
     fn local_preparation_rejection_preserves_native_state() {
-        let model = Model::new("retained after data validation");
+        let model = Model::untyped("retained after data validation");
         variable!(model, 1.0 <= x <= 3.0);
         objective!(model, Min, x);
 
         let options = ScipOptions::default();
         let mut solver = ScipPersistent::new();
         solver.solve(&model, &options).unwrap();
-        let invalid = Model::new("invalid semi domain");
+        let invalid = Model::untyped("invalid semi domain");
         let z = invalid
             .__var("z")
             .domain(Domain::SemiContinuous { threshold: -1.0 })

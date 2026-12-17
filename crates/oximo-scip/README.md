@@ -42,7 +42,7 @@ use oximo_core::prelude::*;
 use oximo_scip::{Scip, ScipOptions};
 use oximo_solver::Solver;
 
-let model = Model::new("box");
+let model = Model::<Scip>::new("box");
 variable!(model, 0.0 <= x <= 10.0);
 constraint!(model, limit, x.exp() <= 20.0);
 objective!(model, Max, x);
@@ -74,7 +74,7 @@ use oximo_core::prelude::*;
 use oximo_scip::{Scip, ScipOptions};
 use oximo_solver::{PersistentSolver, Solver};
 
-let model = Model::new("box");
+let model = Model::<Scip>::new("box");
 variable!(model, 0.0 <= x <= 10.0);
 objective!(model, Max, x);
 let mut solver = Scip::new().persistent();

@@ -11,7 +11,7 @@ fn options() -> ScipOptions {
         .heuristics(ScipSetting::Off)
 }
 fn model() -> (Model, VarId, VarId) {
-    let m = Model::new("plugin");
+    let m = Model::untyped("plugin");
     variable!(m, x, Bin);
     variable!(m, y, Bin);
     constraint!(m, cap, x + y <= 1.5);
@@ -251,7 +251,7 @@ impl ScipPricer for Price {
 }
 #[test]
 fn priced_columns_have_separate_ids_and_objective_contributions() {
-    let m = Model::new("pricing");
+    let m = Model::untyped("pricing");
     variable!(m, x >= 0.0);
     let row = constraint!(m, demand, x >= 1.0);
     let row_id = row.row_id();
