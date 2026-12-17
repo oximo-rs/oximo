@@ -8,7 +8,7 @@ use oximo_core::prelude::*;
 use oximo_pounce::{MuStrategy, Pounce, PounceAlgorithm, PounceOptions, PounceSolverSelection};
 use oximo_solver::{
     PersistentSolver, Requirement, RequirementEntity, Solver, SolverError, TerminationStatus,
-    UniversalOptionsExt, VariableDomain,
+    UniversalOptionsExt,
 };
 
 fn assert_close(got: f64, want: f64, tol: f64, what: &str) {
@@ -28,7 +28,7 @@ fn close(a: f64, b: f64) -> bool {
 /// Optimum approx 17.014.
 #[test]
 fn hs071() {
-    let m = Model::new("hs071");
+    let m = Model::untyped("hs071");
     variable!(m, 1.0 <= x1 <= 5.0, initial = 1.0);
     variable!(m, 1.0 <= x2 <= 5.0, initial = 5.0);
     variable!(m, 1.0 <= x3 <= 5.0, initial = 5.0);
@@ -53,7 +53,7 @@ fn hs071() {
 
 #[test]
 fn rosenbrock_unconstrained() {
-    let m = Model::new("rosenbrock");
+    let m = Model::untyped("rosenbrock");
     variable!(m, -10.0 <= x <= 10.0, initial = -1.2);
     variable!(m, -10.0 <= y <= 10.0, initial = 1.0);
     objective!(m, Min, (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2));
@@ -68,7 +68,7 @@ fn rosenbrock_unconstrained() {
 #[test]
 fn maximize_flips_sign_back() {
     // max 4x - x^2 -> x = 2, objective 4.
-    let m = Model::new("max");
+    let m = Model::untyped("max");
     variable!(m, -10.0 <= x <= 10.0);
     objective!(m, Max, 4.0 * x - x.powi(2));
 
@@ -80,7 +80,7 @@ fn maximize_flips_sign_back() {
 
 #[test]
 fn overflowed_print_level_is_rejected() {
-    let m = Model::new("overflow");
+    let m = Model::untyped("overflow");
     variable!(m, x >= 0.0);
     objective!(m, Min, x);
 
@@ -90,7 +90,7 @@ fn overflowed_print_level_is_rejected() {
 
 #[test]
 fn lp_duals_match_lp_convention() {
-    let m = Model::new("product_mix");
+    let m = Model::untyped("product_mix");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     variable!(m, z >= 0.0);
@@ -114,7 +114,7 @@ fn lp_duals_match_lp_convention() {
 #[test]
 fn quadratic_constraint_qcp() {
     // min x + y s.t. x^2 + y^2 <= 1 -> x = y = -1/sqrt(2).
-    let m = Model::new("qcp");
+    let m = Model::untyped("qcp");
     variable!(m, -2.0 <= x <= 2.0);
     variable!(m, -2.0 <= y <= 2.0);
     constraint!(m, ball, x.powi(2) + y.powi(2) <= 1.0);
@@ -129,7 +129,7 @@ fn quadratic_constraint_qcp() {
 
 #[test]
 fn feasibility_problem_returns_feasible_point() {
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, -2.0 <= x <= 2.0);
     variable!(m, -2.0 <= y <= 2.0);
     constraint!(m, disk, x.powi(2) + y.powi(2) <= 1.0);
@@ -145,7 +145,7 @@ fn feasibility_problem_returns_feasible_point() {
 
 #[test]
 fn integer_models_are_rejected() {
-    let m = Model::new("milp");
+    let m = Model::untyped("milp");
     variable!(m, 0.0 <= x <= 5.0, Int);
     objective!(m, Min, x);
 
@@ -153,7 +153,7 @@ fn integer_models_are_rejected() {
     assert!(
         matches!(&err, SolverError::IncompatibleModel(report)
         if report.errors.iter().any(|diagnostic|
-            diagnostic.requirement == Requirement::Domain(VariableDomain::Integer)
+            diagnostic.requirement == Requirement::pair::<oximo_core::SingleVariable, oximo_core::Integer>()
                 && diagnostic.origins.iter().any(|origin|
                     origin.entity == RequirementEntity::Variable(x.var_id().unwrap())))),
         "{err}"
@@ -162,7 +162,7 @@ fn integer_models_are_rejected() {
 
 #[test]
 fn sos_constraints_are_rejected_consistently() {
-    let m = Model::new("sos");
+    let m = Model::untyped("sos");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     objective!(m, Min, x + y);
@@ -175,7 +175,7 @@ fn sos_constraints_are_rejected_consistently() {
         assert!(
             matches!(&error, SolverError::IncompatibleModel(report)
             if report.errors.iter().any(|diagnostic|
-                diagnostic.requirement == Requirement::Sos(SosType::Sos1)
+                diagnostic.requirement == Requirement::sos(SosType::Sos1)
                     && diagnostic.constraint() == Some(ordered.id()))),
             "{error}"
         );
@@ -184,7 +184,7 @@ fn sos_constraints_are_rejected_consistently() {
 
 #[test]
 fn soc_constraints_are_rejected_in_mixed_models() {
-    let m = Model::new("mixed_soc");
+    let m = Model::untyped("mixed_soc");
     variable!(m, x >= 0.0);
     variable!(m, t >= 0.0);
     variable!(m, y >= 0.0);
@@ -192,7 +192,8 @@ fn soc_constraints_are_rejected_in_mixed_models() {
     constraint!(m, nonlinear, y.powi(3) <= 1.0);
     objective!(m, Min, y);
 
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     let err = Pounce.solve(&m, &PounceOptions::default()).unwrap_err();
     assert!(
         matches!(&err, SolverError::IncompatibleModel(report)
@@ -204,7 +205,7 @@ fn soc_constraints_are_rejected_in_mixed_models() {
 
 #[test]
 fn persistent_matches_cold_on_parameter_sweep() {
-    let m = Model::new("nlp_sweep");
+    let m = Model::untyped("nlp_sweep");
     param!(m, w = 1.0);
     variable!(m, 0.1 <= x <= 10.0, initial = 1.0);
     variable!(m, 0.1 <= y <= 10.0, initial = 1.0);
@@ -231,7 +232,7 @@ fn persistent_matches_cold_on_parameter_sweep() {
 
 #[test]
 fn persistent_rebuilds_on_structural_change() {
-    let m = Model::new("grow");
+    let m = Model::untyped("grow");
     variable!(m, 0.1 <= x <= 10.0, initial = 1.0);
     variable!(m, 0.1 <= y <= 10.0, initial = 1.0);
     constraint!(m, prod, x * y >= 4.0);
@@ -250,7 +251,7 @@ fn persistent_rebuilds_on_structural_change() {
 
 #[test]
 fn typed_options_still_solve() {
-    let m = Model::new("hs071_opts");
+    let m = Model::untyped("hs071_opts");
     variable!(m, 1.0 <= x1 <= 5.0, initial = 1.0);
     variable!(m, 1.0 <= x2 <= 5.0, initial = 5.0);
     variable!(m, 1.0 <= x3 <= 5.0, initial = 5.0);
@@ -293,7 +294,7 @@ fn handover_controls_solve_cold_and_persistent_nlp_routes() {
         .infeasibility_saddle_escape_retry(false);
 
     for nonlinear in [false, true] {
-        let model = Model::new("handover_controls");
+        let model = Model::untyped("handover_controls");
         variable!(model, -3.0 <= x <= 3.0, initial = -1.0);
         if nonlinear {
             objective!(model, Min, (x - 1.0).powi(4) + (x - 1.0).powi(2));
@@ -316,7 +317,7 @@ fn handover_controls_solve_cold_and_persistent_nlp_routes() {
 
 #[test]
 fn unknown_option_is_rejected() {
-    let m = Model::new("reject");
+    let m = Model::untyped("reject");
     variable!(m, 0.0 <= x <= 5.0, initial = 1.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -337,7 +338,7 @@ fn unknown_option_is_rejected() {
 
 #[test]
 fn invalid_option_value_is_rejected() {
-    let m = Model::new("reject_val");
+    let m = Model::untyped("reject_val");
     variable!(m, 0.0 <= x <= 5.0, initial = 1.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -356,7 +357,7 @@ fn invalid_option_value_is_rejected() {
 
 #[test]
 fn verbose_captures_raw_log() {
-    let m = Model::new("logged");
+    let m = Model::untyped("logged");
     variable!(m, -10.0 <= x <= 10.0, initial = -1.2);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -380,7 +381,7 @@ fn verbose_captures_raw_log() {
 
 #[test]
 fn time_limit_is_honored_by_automatic_and_forced_convex_routes() {
-    let m = Model::new("time_limited_lp");
+    let m = Model::untyped("time_limited_lp");
     variable!(m, 0.0 <= x <= 10.0);
     objective!(m, Min, x);
 
@@ -412,7 +413,7 @@ fn time_limit_is_honored_by_automatic_and_forced_convex_routes() {
 
 #[test]
 fn verbose_builder_path_logs_exit_status() {
-    let m = Model::new("logged_builder");
+    let m = Model::untyped("logged_builder");
     variable!(m, -10.0 <= x <= 10.0, initial = -1.2);
     variable!(m, -10.0 <= y <= 10.0, initial = 1.0);
     constraint!(m, exp_cap, x.exp() <= 10.0);
@@ -430,7 +431,7 @@ fn verbose_builder_path_logs_exit_status() {
 #[cfg(not(feature = "enzyme"))]
 #[test]
 fn invalid_generated_fbbt_tape_is_returned_as_a_solver_error() {
-    let m = Model::new("invalid_fbbt_tape");
+    let m = Model::untyped("invalid_fbbt_tape");
     let offset = m.__constant(f64::NAN);
     variable!(m, -2.0 <= x <= 2.0, initial = 0.0);
     constraint!(m, nonlinear, offset + x.exp() <= 10.0);
@@ -450,7 +451,7 @@ fn invalid_generated_fbbt_tape_is_returned_as_a_solver_error() {
 
 #[test]
 fn tnlp_fbbt_rejects_invalid_tapes_in_cold_and_persistent_solves() {
-    let m = Model::new("invalid_tnlp_fbbt_tape");
+    let m = Model::untyped("invalid_tnlp_fbbt_tape");
     let offset = m.__constant(f64::NAN);
     variable!(m, -2.0 <= x <= 2.0);
     constraint!(m, row, offset + x <= 1.0);
@@ -474,7 +475,7 @@ fn tnlp_fbbt_rejects_invalid_tapes_in_cold_and_persistent_solves() {
 
 #[test]
 fn tnlp_fbbt_solves_cold_and_persistent() {
-    let m = Model::new("tnlp_fbbt");
+    let m = Model::untyped("tnlp_fbbt");
     variable!(m, -10.0 <= x <= 10.0, initial = 0.0);
     constraint!(m, square_cap, x.powi(2) <= 4.0);
     objective!(m, Max, x);
@@ -498,7 +499,7 @@ fn tnlp_fbbt_solves_cold_and_persistent() {
 
 #[test]
 fn active_set_sqp_solves_a_qp() {
-    let m = Model::new("active_set_qp");
+    let m = Model::untyped("active_set_qp");
     variable!(m, 0.0 <= x <= 5.0, initial = 0.0);
     variable!(m, 0.0 <= y <= 5.0, initial = 0.0);
     constraint!(m, balance, x + y == 3.0);
@@ -514,7 +515,7 @@ fn active_set_sqp_solves_a_qp() {
 
 #[test]
 fn persistent_active_set_sqp_warm_starts_the_tnlp_path() {
-    let m = Model::new("active_set_warm_tnlp");
+    let m = Model::untyped("active_set_warm_tnlp");
     variable!(m, -5.0 <= x <= 5.0, initial = 0.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -528,7 +529,7 @@ fn persistent_active_set_sqp_warm_starts_the_tnlp_path() {
 
 #[test]
 fn active_set_sqp_does_not_run_interior_point_infeasibility_retries() {
-    let m = Model::new("active_set_infeasible");
+    let m = Model::untyped("active_set_infeasible");
     variable!(m, -2.0 <= x <= 2.0, initial = 0.0);
     constraint!(m, impossible, x.powi(2) <= -1.0);
     objective!(m, Min, x);
@@ -553,7 +554,7 @@ fn active_set_sqp_does_not_run_interior_point_infeasibility_retries() {
 
 #[test]
 fn direct_tnlp_reports_pounce_second_opinion() {
-    let m = Model::new("tnlp_second_opinion");
+    let m = Model::untyped("tnlp_second_opinion");
     variable!(m, -2.0 <= x <= 2.0, initial = 0.0);
     constraint!(m, impossible, x.powi(2) <= -1.0);
     objective!(m, Min, x);
@@ -577,7 +578,7 @@ fn direct_tnlp_reports_pounce_second_opinion() {
 
 #[test]
 fn second_opinion_off_disables_every_retry_route() {
-    let m = Model::new("second_opinion_off");
+    let m = Model::untyped("second_opinion_off");
     variable!(m, -2.0 <= x <= 2.0, initial = 0.0);
     constraint!(m, impossible, x.powi(2) <= -1.0);
     objective!(m, Min, x);
@@ -613,7 +614,7 @@ fn second_opinion_off_disables_every_retry_route() {
 
 #[test]
 fn convex_algorithm_selectors_are_available() {
-    let m = Model::new("convex_selector");
+    let m = Model::untyped("convex_selector");
     variable!(m, x >= 0.0);
     objective!(m, Min, x);
 
@@ -639,7 +640,7 @@ fn convex_algorithm_selectors_are_available() {
 
 #[test]
 fn automatic_convexity_respects_objective_sense() {
-    let concave_max = Model::new("concave_max");
+    let concave_max = Model::untyped("concave_max");
     variable!(concave_max, -10.0 <= x <= 10.0);
     objective!(concave_max, Max, 4.0 * x - x.powi(2));
     let result = Pounce.solve(&concave_max, &PounceOptions::default().verbose(true)).unwrap();
@@ -649,7 +650,7 @@ fn automatic_convexity_respects_objective_sense() {
         "automatic concave-max normalization did not use the convex QP engine"
     );
 
-    let convex_max = Model::new("convex_max");
+    let convex_max = Model::untyped("convex_max");
     variable!(convex_max, -1.0 <= y <= 1.0, initial = 0.2);
     objective!(convex_max, Max, y.powi(2));
     let forced = Pounce
@@ -665,7 +666,7 @@ fn automatic_convexity_respects_objective_sense() {
 
 #[test]
 fn convex_iteration_limit_is_not_retried_as_nlp() {
-    let m = Model::new("limited_lp");
+    let m = Model::untyped("limited_lp");
     variable!(m, 0.0 <= x <= 10.0);
     objective!(m, Min, x);
 
@@ -688,13 +689,13 @@ fn convex_iteration_limit_is_not_retried_as_nlp() {
 
 #[test]
 fn convex_objective_constants_survive_sense_normalization() {
-    let min_model = Model::new("constant_min");
+    let min_model = Model::untyped("constant_min");
     variable!(min_model, -5.0 <= x <= 5.0);
     objective!(min_model, Min, (x - 2.0).powi(2) + 7.0);
     let min_result = Pounce.solve(&min_model, &PounceOptions::default()).unwrap();
     assert_close(min_result.objective().unwrap(), 7.0, 1e-6, "minimum constant");
 
-    let max_model = Model::new("constant_max");
+    let max_model = Model::untyped("constant_max");
     variable!(max_model, -5.0 <= y <= 5.0);
     objective!(max_model, Max, 11.0 - (y + 1.0).powi(2));
     let max_result = Pounce.solve(&max_model, &PounceOptions::default()).unwrap();
@@ -703,7 +704,7 @@ fn convex_objective_constants_survive_sense_normalization() {
 
 #[test]
 fn explicit_soc_routes_to_conic_ipm_and_reports_dual() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, -2.0 <= x <= 2.0);
     variable!(m, -2.0 <= y <= 2.0);
     variable!(m, 0.0 <= t <= 2.0);
@@ -720,7 +721,7 @@ fn explicit_soc_routes_to_conic_ipm_and_reports_dual() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_soc_routes_to_conic_ipm_and_reports_vector_dual() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, 0.0 <= u <= 10.0);
@@ -744,7 +745,7 @@ fn rotated_soc_routes_to_conic_ipm_and_reports_vector_dual() {
 
 #[test]
 fn persistent_convex_ipm_and_active_set_follow_parameter_sweeps() {
-    let m = Model::new("convex_sweep");
+    let m = Model::untyped("convex_sweep");
     param!(m, target = 1.0);
     variable!(m, -5.0 <= x <= 5.0);
     objective!(m, Min, x.powi(2) - 2.0 * target * x);
@@ -769,7 +770,7 @@ fn persistent_convex_ipm_and_active_set_follow_parameter_sweeps() {
 
 #[test]
 fn persistent_conic_ipm_reuses_bound_expanded_warm_start() {
-    let m = Model::new("soc_sweep");
+    let m = Model::untyped("soc_sweep");
     param!(m, weight = 1.0);
     variable!(m, -2.0 <= x <= 0.5);
     variable!(m, -2.0 <= y <= 2.0);
@@ -800,7 +801,7 @@ fn persistent_conic_ipm_reuses_bound_expanded_warm_start() {
 
 #[test]
 fn persistent_reset_then_solve_ok() {
-    let m = Model::new("reset");
+    let m = Model::untyped("reset");
     param!(m, w = 1.0);
     variable!(m, 0.1 <= x <= 10.0, initial = 1.0);
     variable!(m, 0.1 <= y <= 10.0, initial = 1.0);
@@ -817,7 +818,7 @@ fn persistent_reset_then_solve_ok() {
 
 #[test]
 fn persistent_sweep_reclassifies_nonlinear_objective() {
-    let m = Model::new("kind_flip");
+    let m = Model::untyped("kind_flip");
     param!(m, w = 1.0);
     variable!(m, 0.1 <= x <= 10.0, initial = 1.0);
     variable!(m, 0.1 <= y <= 10.0, initial = 1.0);
@@ -845,29 +846,49 @@ fn persistent_sweep_reclassifies_nonlinear_objective() {
 #[test]
 fn public_solver_metadata_matches_supported_model_kinds() {
     assert_eq!(Pounce.name(), "pounce");
-    for kind in [ModelKind::LP, ModelKind::QP, ModelKind::QCP, ModelKind::SOCP, ModelKind::NLP] {
-        assert!(Pounce.profile(&PounceOptions::default()).supports_kind(kind), "{kind:?}");
+    let supported = |profile: &oximo_solver::SolverProfile, requirement| {
+        profile.support(&requirement) == oximo_solver::RequirementSupport::Supported
+    };
+    let profile = Pounce.profile(&PounceOptions::default());
+    for requirement in [
+        Requirement::pair::<ScalarFunctionData<Affine>, LessThan>(),
+        Requirement::pair::<ScalarFunctionData<Quadratic>, LessThan>(),
+        Requirement::pair::<ScalarFunctionData<Nonlinear>, EqualTo>(),
+        Requirement::pair::<oximo_core::VectorAffineData, SecondOrderCone>(),
+        Requirement::objective::<ScalarFunctionData<Nonlinear>>(),
+    ] {
+        assert!(supported(&profile, requirement.clone()), "{requirement}");
     }
-    assert!(!Pounce.profile(&PounceOptions::default()).supports_kind(ModelKind::MILP));
+    assert!(!supported(
+        &profile,
+        Requirement::pair::<oximo_core::SingleVariable, oximo_core::Integer>()
+    ));
 
     let persistent = Pounce.persistent();
     assert_eq!(persistent.name(), "pounce");
-    assert!(persistent.profile(&PounceOptions::default()).supports_kind(ModelKind::SOCP));
-    assert!(!persistent.profile(&PounceOptions::default()).supports_kind(ModelKind::MINLP));
+    let profile = persistent.profile(&PounceOptions::default());
+    assert!(supported(
+        &profile,
+        Requirement::pair::<oximo_core::VectorAffineData, SecondOrderCone>()
+    ));
+    assert!(!supported(
+        &profile,
+        Requirement::pair::<oximo_core::SingleVariable, oximo_core::Binary>()
+    ));
     assert!(format!("{persistent:?}").contains("resident: false"));
 }
 
 #[test]
 fn forced_routes_reject_incompatible_models() {
-    let qp = Model::new("not_an_lp");
+    let qp = Model::untyped("not_an_lp");
     variable!(qp, -2.0 <= x <= 2.0);
     objective!(qp, Min, x.powi(2));
     let error = Pounce
         .solve(&qp, &PounceOptions::default().solver_selection(PounceSolverSelection::LpIpm))
         .unwrap_err();
-    assert!(error.to_string().contains("anything other than an LP"));
+    assert!(error.to_string().contains("the lp-ipm route accepts only affine models"), "{error}");
 
-    let nlp = Model::new("not_convex");
+    let nlp = Model::untyped("not_convex");
     variable!(nlp, -2.0 <= y <= 2.0, initial = 0.5);
     objective!(nlp, Min, y.powi(3));
     for selection in [PounceSolverSelection::QpActiveSet, PounceSolverSelection::Socp] {
@@ -879,7 +900,7 @@ fn forced_routes_reject_incompatible_models() {
         );
     }
 
-    let soc = Model::new("soc_is_not_nlp");
+    let soc = Model::untyped("soc_is_not_nlp");
     variable!(soc, sx);
     variable!(soc, st >= 0.0);
     soc.add_soc_constraint("cone", [sx], st);
@@ -901,7 +922,7 @@ fn forced_routes_reject_incompatible_models() {
 
 #[test]
 fn coupled_quadratic_hessians_are_certified_by_inertia() {
-    let convex = Model::new("coupled_convex");
+    let convex = Model::untyped("coupled_convex");
     variable!(convex, -5.0 <= x <= 5.0);
     variable!(convex, -5.0 <= y <= 5.0);
     objective!(convex, Min, (x + y).powi(2) + (x - 1.0).powi(2));
@@ -914,7 +935,7 @@ fn coupled_quadratic_hessians_are_certified_by_inertia() {
     assert!(result.has_solution(), "{:?}", result.termination);
     assert!(result.raw_log.as_deref().is_some_and(|log| log.contains("POUNCE convex route")));
 
-    let indefinite = Model::new("coupled_indefinite");
+    let indefinite = Model::untyped("coupled_indefinite");
     variable!(indefinite, -1.0 <= u <= 1.0);
     variable!(indefinite, -1.0 <= v <= 1.0);
     objective!(indefinite, Min, u * v);
@@ -929,7 +950,7 @@ fn coupled_quadratic_hessians_are_certified_by_inertia() {
 
 #[test]
 fn detected_socp_routes_to_conic_ipm() {
-    let m = Model::new("detected_socp");
+    let m = Model::untyped("detected_socp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -937,7 +958,8 @@ fn detected_socp_routes_to_conic_ipm() {
     constraint!(m, fix_y, y == 4.0);
     constraint!(m, cone, x.powi(2) + y.powi(2) <= t.powi(2));
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let result = Pounce.solve(&m, &PounceOptions::default().qp_presolve(false)).unwrap();
     assert!(result.has_solution(), "{:?}", result.termination);
@@ -953,7 +975,7 @@ fn detected_socp_routes_to_conic_ipm() {
 
 #[test]
 fn ranged_linear_constraint_maps_both_sides_and_dual() {
-    let m = Model::new("ranged_lp");
+    let m = Model::untyped("ranged_lp");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, band, 1.0 <= x + y <= 3.0);
@@ -976,7 +998,7 @@ fn ranged_linear_constraint_maps_both_sides_and_dual() {
 
 #[test]
 fn convex_options_validate_and_apply_to_each_qp_engine() {
-    let m = Model::new("convex_options");
+    let m = Model::untyped("convex_options");
     variable!(m, -5.0 <= x <= 5.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -1025,7 +1047,7 @@ fn convex_options_validate_and_apply_to_each_qp_engine() {
 
 #[test]
 fn persistent_error_discards_resident_state() {
-    let m = Model::new("clear_state");
+    let m = Model::untyped("clear_state");
     variable!(m, 0.0 <= x <= 5.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -1041,8 +1063,14 @@ fn persistent_error_discards_resident_state() {
 #[test]
 fn semi_domains_are_rejected_consistently() {
     for (domain, model) in [
-        (VariableDomain::SemiContinuous, semi_model(false)),
-        (VariableDomain::SemiInteger, semi_model(true)),
+        (
+            Requirement::pair::<oximo_core::SingleVariable, oximo_core::SemiContinuous>(),
+            semi_model(false),
+        ),
+        (
+            Requirement::pair::<oximo_core::SingleVariable, oximo_core::SemiInteger>(),
+            semi_model(true),
+        ),
     ] {
         let mut persistent = Pounce.persistent();
         for error in [
@@ -1052,7 +1080,7 @@ fn semi_domains_are_rejected_consistently() {
             assert!(
                 matches!(&error, SolverError::IncompatibleModel(report)
                 if report.errors.iter().any(|diagnostic|
-                    diagnostic.requirement == Requirement::Domain(domain))),
+                    diagnostic.requirement == domain)),
                 "{domain:?}: {error}"
             );
         }
@@ -1060,7 +1088,7 @@ fn semi_domains_are_rejected_consistently() {
 }
 
 fn semi_model(integral: bool) -> Model {
-    let m = Model::new("semi");
+    let m = Model::untyped("semi");
     if integral {
         variable!(m, s <= 10, SemiInt(5.0));
         objective!(m, Min, s);
@@ -1073,7 +1101,7 @@ fn semi_model(integral: bool) -> Model {
 
 #[test]
 fn invalid_route_options_preserve_option_diagnostics() {
-    let model = Model::new("invalid route options");
+    let model = Model::untyped("invalid route options");
     variable!(model, 0.0 <= x <= 1.0);
     objective!(model, Min, x);
 
@@ -1100,13 +1128,12 @@ fn invalid_route_options_preserve_option_diagnostics() {
         ),
     ] {
         let profile = Pounce.profile(&options);
-        for kind in oximo_solver::MODEL_KINDS {
-            assert!(profile.supports_kind(kind), "{name}: {kind:?}");
-        }
+        assert_eq!(profile.name, "pounce (invalid route)", "{name}");
+        assert!(!profile.rules().is_empty(), "{name}: invalid routes are rejected by the profile");
 
         let report = Pounce.validate_model(&model, &options);
         assert_eq!(report.errors.len(), 1, "{report}");
-        assert_eq!(report.errors[0].requirement, Requirement::AdapterRestriction("POUNCE route"));
+        assert!(matches!(report.errors[0].requirement, Requirement::Combination(_)), "{report}");
         assert!(report.errors[0].reason.contains(name), "{report}");
         assert_eq!(Pounce.solve(&model, &options).unwrap_err().to_string(), report.to_string());
         assert_eq!(
@@ -1130,12 +1157,12 @@ fn route_validation_matches_ordinary_and_persistent_rejections() {
         }
     }
 
-    let qp = Model::new("QP route validation");
+    let qp = Model::untyped("QP route validation");
     variable!(qp, -2.0 <= x <= 2.0);
     objective!(qp, Min, x.square());
     rejected(&qp, &PounceOptions::default().solver_selection(PounceSolverSelection::LpIpm));
     rejected(&qp, &PounceOptions::default().set("solver_selection", "lp-ipm"));
-    let nonconvex = Model::new("nonconvex route validation");
+    let nonconvex = Model::untyped("nonconvex route validation");
     variable!(nonconvex, -2.0 <= z <= 2.0);
     objective!(nonconvex, Min, -z.square());
 
@@ -1147,13 +1174,13 @@ fn route_validation_matches_ordinary_and_persistent_rejections() {
         rejected(&nonconvex, &PounceOptions::default().solver_selection(selection));
     }
 
-    let nlp = Model::new("NLP route validation");
+    let nlp = Model::untyped("NLP route validation");
     variable!(nlp, -2.0 <= y <= 2.0);
     objective!(nlp, Min, y.sin());
     for selection in [PounceSolverSelection::QpActiveSet, PounceSolverSelection::Socp] {
         rejected(&nlp, &PounceOptions::default().solver_selection(selection));
     }
-    let soc = Model::new("SOC route validation");
+    let soc = Model::untyped("SOC route validation");
     variable!(soc, sx);
     variable!(soc, st >= 0.0);
     soc.add_soc_constraint("cone", [sx], st);
@@ -1185,7 +1212,7 @@ fn route_validation_matches_ordinary_and_persistent_rejections() {
 #[test]
 fn route_validation_preserves_nlp_fallback_and_rechecks_forced_convexity() {
     for maximize in [false, true] {
-        let model = Model::new("parameter-dependent convexity");
+        let model = Model::untyped("parameter-dependent convexity");
 
         variable!(model, -2.0 <= x <= 2.0);
         param!(model, weight = 1.0);
@@ -1230,7 +1257,7 @@ fn route_validation_preserves_nlp_fallback_and_rechecks_forced_convexity() {
 
 #[test]
 fn automatic_validation_requires_convexity_for_active_explicit_soc_constraints() {
-    let model = Model::new("SOC route requires convexity");
+    let model = Model::untyped("SOC route requires convexity");
 
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, t >= 0.0);
@@ -1249,4 +1276,16 @@ fn automatic_validation_requires_convexity_for_active_explicit_soc_constraints()
         assert!(Pounce.validate_model(&model, &options).is_supported());
         assert!(Pounce.persistent().validate_model(&model, &options).is_supported());
     }
+}
+
+#[test]
+fn persistent_handle_solves_model_typed_for_pounce() {
+    let m = Model::<Pounce>::new("typed pounce");
+    {
+        variable!(m, x);
+        objective!(m, Min, (x - 2.0).square());
+    }
+    let mut solver = Pounce.persistent();
+    let result = solver.solve(&m, &PounceOptions::default()).unwrap();
+    assert_close(result.objective().unwrap(), 0.0, 1e-6, "objective");
 }

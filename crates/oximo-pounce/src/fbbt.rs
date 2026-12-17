@@ -1,6 +1,7 @@
 //! Conversion from oximo's expression arena to POUNCE's FBBT tapes.
 
-use oximo_core::{ExprArenaSnapshot, ExprId, ExprNode, Model, UnaryOp};
+use oximo_core::ModelCore;
+use oximo_core::{ExprArenaSnapshot, ExprId, ExprNode, UnaryOp};
 use oximo_solver::SolverError;
 use pounce_rs::{FbbtOp, FbbtTape};
 use rustc_hash::FxHashMap;
@@ -8,7 +9,7 @@ use rustc_hash::FxHashMap;
 /// Build one tape per algebraic constraint.
 /// Unsupported operators are kept as opaque slots so the builder
 /// can safely fall back to callback evaluation.
-pub(crate) fn constraint_tapes(model: &Model) -> Vec<Option<FbbtTape>> {
+pub(crate) fn constraint_tapes(model: &ModelCore) -> Vec<Option<FbbtTape>> {
     let arena = model.arena();
     let mut slots = FxHashMap::default();
     model
@@ -22,7 +23,7 @@ pub(crate) fn constraint_tapes(model: &Model) -> Vec<Option<FbbtTape>> {
 /// Validate tapes before handing them to the low-level TNLP presolve path.
 /// The builder path performs this validation inside `pounce-rs`.
 pub(crate) fn checked_constraint_tapes(
-    model: &Model,
+    model: &ModelCore,
 ) -> Result<Vec<Option<FbbtTape>>, SolverError> {
     let tapes = constraint_tapes(model);
     for (constraint, tape) in tapes.iter().enumerate() {
@@ -244,7 +245,7 @@ mod tests {
 
     #[test]
     fn deep_affine_and_nonlinear_tapes_are_stack_safe_and_valid() {
-        let model = Model::new("deep_fbbt");
+        let model = Model::untyped("deep_fbbt");
         variable!(model, x[i in 0..20_000]);
         let sum = (0..20_000)
             .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))
@@ -268,7 +269,7 @@ mod tests {
 
     #[test]
     fn reused_scratch_keeps_tapes_independent_and_refreshes_parameters() {
-        let model = Model::new("fbbt_refresh");
+        let model = Model::untyped("fbbt_refresh");
         param!(model, p = 2.0);
         variable!(model, x);
         let shared = x.pow(p);
@@ -289,7 +290,7 @@ mod tests {
 
     #[test]
     fn emits_valid_tape_for_quadratic_constraint() {
-        let model = Model::new("fbbt");
+        let model = Model::untyped("fbbt");
         variable!(model, -2.0 <= x <= 2.0);
         objective!(model, Min, x);
         constraint!(model, c, x * x <= 1.0);
@@ -300,7 +301,7 @@ mod tests {
 
     #[test]
     fn emits_supported_nodes_and_opaque_powers() {
-        let model = Model::new("fbbt_nodes");
+        let model = Model::untyped("fbbt_nodes");
         param!(model, exponent = 3.0);
         variable!(model, -2.0 <= x <= 2.0);
         variable!(model, -2.0 <= y <= 2.0);
@@ -341,7 +342,7 @@ mod tests {
 
     #[test]
     fn memoizes_reused_expression_slots() {
-        let model = Model::new("fbbt_memo");
+        let model = Model::untyped("fbbt_memo");
         variable!(model, -2.0 <= x <= 2.0);
         let shared = x.sin();
         constraint!(model, reused, &shared + &shared <= 1.0);

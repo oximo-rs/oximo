@@ -1,9 +1,9 @@
 //! A resident POUNCE handle that keeps the built derivative oracle alive across
 //! solves and warm-starts each solve from the previous iterate.
 
+use oximo_core::ModelCore;
 use std::time::Instant;
 
-use oximo_core::Model;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::{PersistentPreparation, PreparationChange};
 use oximo_solver::{ParameterSnapshot, Solver, SolverError, SolverResult};
@@ -11,8 +11,7 @@ use oximo_solver::{ParameterSnapshot, Solver, SolverError, SolverResult};
 use crate::convex::{self, Route};
 use crate::options::{PounceAlgorithm, PounceOptions};
 use crate::translate::{
-    WarmStart, assemble, reject_semi_domains, run_nlp_retries_after, selected_algorithm,
-    setup_prepared,
+    WarmStart, assemble, run_nlp_retries_after, selected_algorithm, setup_prepared,
 };
 
 #[cfg(feature = "enzyme")]
@@ -32,7 +31,7 @@ struct NlpState {
 impl NlpState {
     fn run_direct(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prep: &crate::translate::Prepared,
         opts: &PounceOptions,
     ) -> Result<crate::translate::Outcome, SolverError> {
@@ -121,22 +120,13 @@ impl PouncePersistent {
 
     fn solve_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &PounceOptions,
     ) -> Result<SolverResult, SolverError> {
-        if model.has_active_psd_constraints() {
-            return Err(SolverError::UnsupportedConstraint("PSD"));
-        }
-        if model.has_active_sos_constraints() {
-            return Err(SolverError::UnsupportedSos);
-        }
-        if model.has_active_indicator_constraints() {
-            return Err(SolverError::UnsupportedIndicator);
-        }
-        reject_semi_domains(model)?;
-
-        let prepared = self.preparation.prepare(model)?;
-        let route = convex::route(&prepared, opts)?;
+        let profile = oximo_solver::Solver::profile(&crate::Pounce, opts);
+        let prepared = self.preparation.prepare_checked(model, &profile)?;
+        drop(profile);
+        let route = crate::translate::checked_route(&prepared, opts)?;
         if route == Route::Nlp {
             return self.solve_nlp(model, &prepared, opts);
         }
@@ -145,7 +135,7 @@ impl PouncePersistent {
 
     fn solve_nlp(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &PounceOptions,
     ) -> Result<SolverResult, SolverError> {
@@ -154,7 +144,7 @@ impl PouncePersistent {
 
     fn solve_nlp_since(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &PounceOptions,
         started: Instant,
@@ -224,7 +214,7 @@ impl PouncePersistent {
 
     fn solve_convex(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &PounceOptions,
         route: Route,
@@ -320,23 +310,28 @@ impl Solver for PouncePersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&crate::Pounce, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        "pounce"
+        crate::Pounce::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &PounceOptions) -> Result<SolverResult, SolverError> {
-        oximo_solver::Solver::validate_model(self, model, opts).into_result()?;
-
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &PounceOptions,
+    ) -> Result<SolverResult, SolverError> {
         if opts.minima.is_some() {
+            let profile = oximo_solver::Solver::profile(self, opts);
+            let prepared = profile.prepare_checked(model)?;
+            drop(profile);
+            let route = crate::translate::checked_route(&prepared, opts)?;
             self.reset();
-
-            return crate::translate::solve(model, opts);
+            return crate::translate::solve_routed(model, &prepared, route, opts);
         }
 
         match self.solve_resident(model, opts) {
@@ -357,12 +352,13 @@ impl Solver for PouncePersistent {
 mod tests {
     use super::*;
     use crate::options::PounceSolverSelection;
+    use oximo_core::Model;
     use oximo_core::{constraint, objective, param, variable};
 
     #[cfg(not(feature = "enzyme"))]
     #[test]
     fn builder_option_validation_is_reused_for_parameters_and_rechecked_for_options() {
-        let model = Model::new("builder option cache");
+        let model = Model::untyped("builder option cache");
         param!(model, demand = 1.0);
         variable!(model, 0.0 <= x <= 2.0);
         constraint!(model, resource, x >= demand);
@@ -402,7 +398,7 @@ mod tests {
 
     #[test]
     fn persistent_parameter_snapshots_refresh_on_native_reuse() {
-        let model = Model::new("oracle parameter registration");
+        let model = Model::untyped("oracle parameter registration");
 
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 4.0, initial = 0.5);
@@ -463,7 +459,7 @@ mod tests {
 
     #[test]
     fn convex_ipm_retains_and_rebuilds_presolve_by_numeric_fingerprint() {
-        let model = Model::new("convex_presolve_session");
+        let model = Model::untyped("convex_presolve_session");
         param!(model, weight = 1.0);
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 5.0);
@@ -495,7 +491,7 @@ mod tests {
 
     #[test]
     fn nlp_session_reuses_objective_only_and_rebuilds_constraint_changes() {
-        let model = Model::new("nlp_presolve_session");
+        let model = Model::untyped("nlp_presolve_session");
         param!(model, target = 2.0);
         param!(model, scale = 1.0);
         param!(model, unused = 7.0);
@@ -535,7 +531,7 @@ mod tests {
 
     #[test]
     fn nlp_auxiliary_parameter_and_option_changes_invalidate_the_session() {
-        let model = Model::new("nlp_presolve_invalidation");
+        let model = Model::untyped("nlp_presolve_invalidation");
         param!(model, target = 2.0);
         variable!(model, 0.0 <= x <= 5.0, initial = 1.0);
         objective!(model, Min, (x - target).powi(2));

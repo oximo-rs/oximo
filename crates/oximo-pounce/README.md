@@ -102,7 +102,7 @@ use oximo_core::{Model, objective, variable};
 use oximo_pounce::{Pounce, PounceMinimaMethod, PounceMinimaOptions, PounceOptions};
 use oximo_solver::Solver;
 
-let model = Model::new("two wells");
+let model = Model::<Pounce>::new("two wells");
 
 variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
 objective!(model, Min, (x.powi(2) - 1.0).powi(2) + 0.2 * x);
