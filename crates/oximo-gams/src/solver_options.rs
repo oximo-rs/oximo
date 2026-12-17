@@ -14,10 +14,8 @@
 //! Reference: "GAMS Solver Manuals," GAMS Development Corporation.
 //! <https://www.gams.com/latest/docs/S_MAIN.html#SOLVERS_MODEL_TYPES>
 
-use oximo_core::ModelKind;
-
 use crate::options::GamsSolver;
-use crate::translate::gams_solve_type;
+use crate::translate::GamsModelType;
 
 /// Generates one setter for a scraped option, typed by the kind GAMS declares.
 ///
@@ -139,14 +137,8 @@ macro_rules! gams_params {
 include!(concat!(env!("OUT_DIR"), "/gams_generated.rs"));
 
 impl GamsSolverConfig {
-    /// Whether this solver can handle `kind` under oximo's GAMS translation,
-    /// which emits `QP` as a `QCP` solve and `MIQP` as a `MIQCP` solve.
-    ///
-    /// [`GamsSolver::Custom`] and any unrecognized name return `true`.
-    #[must_use]
-    pub fn supports(&self, kind: ModelKind) -> bool {
-        !matches!(kind, ModelKind::SDP | ModelKind::MISDP)
-            && solver_supports_type(self.gams_name(), gams_solve_type(kind))
+    pub(crate) fn supports_model_type(&self, model_type: GamsModelType) -> bool {
+        solver_supports_type(self.gams_name(), model_type.as_str())
     }
 }
 
@@ -331,26 +323,26 @@ mod tests {
     fn supports_matches_solver_capabilities() {
         // CPLEX: LP, MIP, QCP, MIQCP. QP/MIQP route through QCP/MIQCP.
         let cplex = GamsSolverConfig::Cplex(GamsCplexOptions::default());
-        assert!(cplex.supports(ModelKind::LP));
-        assert!(cplex.supports(ModelKind::MILP));
-        assert!(cplex.supports(ModelKind::QP), "QP routes through QCP");
-        assert!(cplex.supports(ModelKind::MIQP), "MIQP routes through MIQCP");
-        assert!(!cplex.supports(ModelKind::NLP));
-        assert!(!cplex.supports(ModelKind::MINLP));
+        assert!(cplex.supports_model_type(GamsModelType::Lp));
+        assert!(cplex.supports_model_type(GamsModelType::Mip));
+        assert!(cplex.supports_model_type(GamsModelType::Qcp), "QP routes through QCP");
+        assert!(cplex.supports_model_type(GamsModelType::Miqcp), "MIQP routes through MIQCP");
+        assert!(!cplex.supports_model_type(GamsModelType::Nlp));
+        assert!(!cplex.supports_model_type(GamsModelType::Minlp));
 
         // IPOPT: LP, NLP, QCP.
         let ipopt = GamsSolverConfig::Ipopt(GamsIpoptOptions::default());
-        assert!(ipopt.supports(ModelKind::LP));
-        assert!(ipopt.supports(ModelKind::NLP));
-        assert!(ipopt.supports(ModelKind::QP), "QP routes through QCP");
-        assert!(!ipopt.supports(ModelKind::MIQP));
-        assert!(!ipopt.supports(ModelKind::MINLP));
+        assert!(ipopt.supports_model_type(GamsModelType::Lp));
+        assert!(ipopt.supports_model_type(GamsModelType::Nlp));
+        assert!(ipopt.supports_model_type(GamsModelType::Qcp), "QP routes through QCP");
+        assert!(!ipopt.supports_model_type(GamsModelType::Miqcp));
+        assert!(!ipopt.supports_model_type(GamsModelType::Minlp));
 
         // HiGHS under GAMS is LP/MIP only.
         let highs = GamsSolverConfig::Highs(GamsHighsOptions::default());
-        assert!(highs.supports(ModelKind::LP));
-        assert!(!highs.supports(ModelKind::QP));
-        assert!(!highs.supports(ModelKind::NLP));
+        assert!(highs.supports_model_type(GamsModelType::Lp));
+        assert!(!highs.supports_model_type(GamsModelType::Qcp));
+        assert!(!highs.supports_model_type(GamsModelType::Nlp));
     }
 
     #[test]
@@ -412,7 +404,7 @@ mod tests {
     #[test]
     fn supports_is_permissive_for_unknown_names() {
         let custom = GamsSolverConfig::Named(GamsSolver::Custom("MYSOLVER".into()));
-        assert!(custom.supports(ModelKind::MINLP));
-        assert!(custom.supports(ModelKind::LP));
+        assert!(custom.supports_model_type(GamsModelType::Minlp));
+        assert!(custom.supports_model_type(GamsModelType::Lp));
     }
 }
