@@ -4,6 +4,7 @@
 //! linked, so the stderr snapshots are compared only with exactly the
 //! `highs` and `clarabel` backend features:
 //! `cargo test -p oximo --features highs,clarabel --test typed_targets`.
+#![cfg(not(oximo_enzyme))]
 
 #[test]
 fn typed_targets_compile() {

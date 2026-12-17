@@ -39,6 +39,15 @@ fn rejects<S: Solver>(solver: &mut S, options: &S::Options, model: &Model) {
     assert_eq!(through_solve.to_string(), error.to_string());
 }
 
+#[cfg(any(
+    feature = "highs",
+    feature = "gurobi",
+    feature = "pounce",
+    feature = "scip",
+    feature = "scip-system",
+    feature = "gams",
+    feature = "baron",
+))]
 fn psd_model() -> Model {
     let m = Model::untyped("psd");
     variable!(m, x);

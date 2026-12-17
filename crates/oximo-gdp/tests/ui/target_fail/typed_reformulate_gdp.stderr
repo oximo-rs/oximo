@@ -1,10 +1,10 @@
 error[E0599]: the method `reformulate_gdp` exists for struct `oximo_core::Model<LpOnly>`, but its trait bounds were not satisfied
-  --> tests/ui/target_fail/typed_reformulate_gdp.rs:18:11
+  --> tests/ui/target_fail/typed_reformulate_gdp.rs:16:11
    |
  5 | enum LpOnly {}
    | ----------- doesn't satisfy `LpOnly: IsUntyped`
 ...
-18 |     model.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
+16 |     model.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
    |           ^^^^^^^^^^^^^^^
    |
   ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs

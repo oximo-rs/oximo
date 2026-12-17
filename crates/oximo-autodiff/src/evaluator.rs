@@ -1,15 +1,14 @@
-//! [`NlpEvaluator`]: derivative oracle for a continuous model, built from a [`Model`] and
+//! [`NlpEvaluator`]: derivative oracle for a continuous model, built from a [`Model`](oximo_core::Model) and
 //! classifying every function as linear, quadratic, or nonlinear. Linear and
 //! quadratic functions use closed forms for values and derivatives, only
 //! nonlinear functions go through the Enzyme-differentiated tape interpreter.
 //!
-//! Built once from a [`Model`], owns compiled tapes, sparsity patterns, and
+//! Built once from a [`Model`](oximo_core::Model), owns compiled tapes, sparsity patterns, and
 //! scratch buffers, so evaluation never touches the model's `RefCell`s again.
 
 use oximo_core::ModelCore;
 use std::cell::RefCell;
 
-use oximo_core::Model;
 use oximo_expr::ExprId;
 
 use crate::enzyme::{tape_gradient, tape_hvp};
@@ -1037,7 +1036,7 @@ pub mod benchmark_support {
     use oximo_core::constraint::Relate;
     use rayon::prelude::*;
 
-    use super::{ExprId, FunctionSlot, Model, NlpEvaluator, PAR_JACOBIAN_WORK, PAR_VALUE_WORK};
+    use super::{ExprId, FunctionSlot, ModelCore, NlpEvaluator, PAR_JACOBIAN_WORK, PAR_VALUE_WORK};
 
     /// Worker counts selected by the public constraint callbacks in the current
     /// Rayon pool. Counts below two select serial execution.

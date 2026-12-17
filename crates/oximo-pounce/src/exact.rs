@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use oximo_autodiff::NlpEvaluator;
-use oximo_core::Model;
 use oximo_solver::SolverError;
 
 use crate::tnlp::DerivativeOracle;

@@ -83,7 +83,7 @@ oximo-gdp = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
-[dev-dependencies]
+[target.'cfg(not(oximo_enzyme))'.dev-dependencies]
 trybuild.workspace = true
 
 [lints]

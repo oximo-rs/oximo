@@ -1,6 +1,5 @@
 //! Gradient values at a point, using closed forms or reverse-mode automatic differentiation.
 
-use oximo_core::Model;
 use oximo_core::ModelCore;
 use oximo_expr::{Expr, extract_linear, extract_quadratic_shared};
 

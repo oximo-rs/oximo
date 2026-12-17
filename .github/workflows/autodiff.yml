@@ -54,7 +54,7 @@ jobs:
       - name: Test umbrella POUNCE tests with Enzyme
         run: cargo test -p oximo --no-default-features --features pounce-enzyme --profile enzyme --test solve_pounce --test persistent_parameters
         env:
-          RUSTFLAGS: "-Zautodiff=Enable"
+          RUSTFLAGS: "-Zautodiff=Enable --cfg oximo_enzyme"
 
   wasm:
     name: Cargo test (oximo-autodiff, wasm32-wasip1)
