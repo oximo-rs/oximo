@@ -19,7 +19,7 @@ fn baron_enumerates_multiple_solutions() {
     // A MILP with many feasible solutions. With `NumSol > 1`
     // BARON enumerates distinct solutions, which the backend parses into the
     // result's solution pool (best first).
-    let m = Model::new("multi");
+    let m = Model::<Baron>::new("multi");
     let items = Set::range(0..4usize);
     variable!(m, x[i in items], Bin);
     constraint!(m, cap, sum!(x[i] for i in items) <= 2.0);
@@ -43,7 +43,7 @@ fn baron_enumerates_multiple_solutions() {
 fn baron_lp_duals_and_reduced_costs() {
     // min x + 2y  s.t.  x + y >= 5,  x, y >= 0
     // Optimal: (x, y) = (5, 0), obj 5, dual of c = 1, rc(x) = 0, rc(y) = 1.
-    let m = Model::new("lp_dual");
+    let m = Model::<Baron>::new("lp_dual");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     let cap = constraint!(m, cap, x + y >= 5.0);
@@ -67,7 +67,7 @@ fn baron_lp_duals_and_reduced_costs() {
 
 #[test]
 fn baron_accepts_per_constraint_convexity_hint() {
-    let m = Model::new("convex_hint");
+    let m = Model::<Baron>::new("convex_hint");
     variable!(m, -1.0 <= x <= 1.0);
     variable!(m, -1.0 <= y <= 1.0);
     let disk = constraint!(m, disk, x.powi(2) + y.powi(2) <= 1.0);
@@ -85,7 +85,7 @@ fn baron_accepts_per_constraint_convexity_hint() {
 fn baron_milp_duals_at_best_point() {
     // max 2a + 3b  s.t.  a + b <= 1,  a, b binary.
     // Optimal: (0, 1), obj 3.
-    let m = Model::new("milp_dual");
+    let m = Model::<Baron>::new("milp_dual");
     variable!(m, a, Bin);
     variable!(m, b, Bin);
     let cap = constraint!(m, cap, a + b <= 1.0);
@@ -105,14 +105,15 @@ fn baron_soc_dual_matches_norm_form_multiplier() {
     // min x + y  s.t.  ||(x, y)||_2 <= 1 (explicit SOC, lowered to squared
     // rows). KKT: z0 = ||grad obj|| = sqrt(2), the soc0 row's price is
     // rescaled by 2 * bound_value.
-    let m = Model::new("socp_dual");
+    let m = Model::<Baron>::new("socp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     variable!(m, t >= 0.0);
     m.fix(t, 1.0).unwrap();
     let disk = m.add_soc_constraint("disk", [x, y], t);
     objective!(m, Min, x + y);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
     let r = Baron::new().solve(&m, &opts).unwrap();
@@ -131,7 +132,7 @@ fn baron_soc_dual_matches_norm_form_multiplier() {
 fn baron_iis_pinpoints_conflicting_constraints() {
     // Infeasible: x >= 2 and x <= 1 cannot both hold. BARON's CompIIS reports the two
     // conflicting rows. The backend maps them back to their ConstraintIds.
-    let m = Model::new("iis");
+    let m = Model::<Baron>::new("iis");
     variable!(m, x >= 0.0);
     let floor = constraint!(m, floor, x >= 2.0);
     let ceil = constraint!(m, ceil, x <= 1.0);
@@ -149,7 +150,7 @@ fn baron_iis_pinpoints_conflicting_constraints() {
 
 #[test]
 fn baron_iis_errors_on_feasible_model() {
-    let m = Model::new("feasible");
+    let m = Model::<Baron>::new("feasible");
     variable!(m, 0.0 <= x <= 10.0);
     constraint!(m, c, x <= 5.0);
     objective!(m, Min, x);
@@ -167,7 +168,7 @@ fn baron_iis_errors_on_feasible_model() {
 fn baron_rotated_soc_with_vector_dual() {
     // min u + v  s.t.  x^2 + y^2 <= 2 u v, x = y = 1.
     // Optimum 2 at u = v = 1.
-    let m = Model::new("rsocp");
+    let m = Model::<Baron>::new("rsocp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, 0.0 <= u <= 10.0);
@@ -176,7 +177,8 @@ fn baron_rotated_soc_with_vector_dual() {
     m.fix(y, 1.0).unwrap();
     let cone = m.add_rotated_soc_constraint("r", [x, y], u, v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
     let r = Baron::new().solve(&m, &opts).unwrap();
@@ -194,7 +196,7 @@ fn baron_rotated_soc_with_vector_dual() {
 #[test]
 fn baron_rotated_soc_constant_head_and_dual_cone() {
     // min t  s.t.  x^2 <= 2 t * 1, x = 3  =>  t = 4.5.
-    let m = Model::new("rsocp_constant_head");
+    let m = Model::<Baron>::new("rsocp_constant_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     m.fix(x, 3.0).unwrap();
@@ -211,7 +213,7 @@ fn baron_rotated_soc_constant_head_and_dual_cone() {
         assert!(2.0 * zu * zv >= z.terms()[0].powi(2) - 1e-4, "{z:?}");
     }
 
-    let m = Model::new("rsocp_negative_head");
+    let m = Model::<Baron>::new("rsocp_negative_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     soc_constraint!(m, r, [x] in rotated(t, -1.0));

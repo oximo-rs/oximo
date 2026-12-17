@@ -20,7 +20,7 @@ fn close(a: f64, b: f64) -> bool {
 
 #[test]
 fn multiple_minima_are_available_through_the_facade() {
-    let model = Model::new("facade minima");
+    let model = Model::<Pounce>::new("facade minima");
 
     variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
     objective!(model, Min, (x.powi(2) - 1.0).powi(2));
@@ -48,7 +48,7 @@ fn multiple_minima_are_available_through_the_facade() {
 /// Optimum approx 17.014 at (1.0, 4.743, 3.82115, 1.37941).
 #[test]
 fn hs071() {
-    let m = Model::new("hs071");
+    let m = Model::<Pounce>::new("hs071");
     variable!(m, 1.0 <= x1 <= 5.0, initial = 1.0);
     variable!(m, 1.0 <= x2 <= 5.0, initial = 5.0);
     variable!(m, 1.0 <= x3 <= 5.0, initial = 5.0);
@@ -67,7 +67,7 @@ fn hs071() {
 
 #[test]
 fn rosenbrock_unconstrained() {
-    let m = Model::new("rosenbrock");
+    let m = Model::<Pounce>::new("rosenbrock");
     variable!(m, -10.0 <= x <= 10.0, initial = -1.2);
     variable!(m, -10.0 <= y <= 10.0, initial = 1.0);
     objective!(m, Min, (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2));
@@ -82,7 +82,7 @@ fn rosenbrock_unconstrained() {
 #[test]
 fn maximize_flips_sign_back() {
     // max 4x - x^2 -> x = 2, objective 4.
-    let m = Model::new("max");
+    let m = Model::<Pounce>::new("max");
     variable!(m, -10.0 <= x <= 10.0);
     objective!(m, Max, 4.0 * x - x.powi(2));
 
@@ -105,7 +105,7 @@ fn maximize_flips_sign_back() {
 #[test]
 fn quadratic_constraint_qcp() {
     // min x + y s.t. x^2 + y^2 <= 1 -> x = y = -1/sqrt(2).
-    let m = Model::new("qcp");
+    let m = Model::<Pounce>::new("qcp");
     variable!(m, -2.0 <= x <= 2.0);
     variable!(m, -2.0 <= y <= 2.0);
     constraint!(m, ball, x.powi(2) + y.powi(2) <= 1.0);
@@ -120,7 +120,7 @@ fn quadratic_constraint_qcp() {
 
 #[test]
 fn lp_duals_match_lp_convention() {
-    let m = Model::new("product_mix");
+    let m = Model::<Pounce>::new("product_mix");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     variable!(m, z >= 0.0);
@@ -149,7 +149,7 @@ fn indexed_least_squares_qp() {
     let t = [1.0, 2.0, 3.0, 4.0];
     let n = t.len();
 
-    let m = Model::new("least_squares");
+    let m = Model::<Pounce>::new("least_squares");
     variable!(m, 0.0 <= x[i in 0..n] <= 10.0);
     constraint!(m, total, sum!(x[i] for i in 0..n) == 8.0);
     objective!(m, Min, sum!((x[i] - t[i]).powi(2) for i in 0..n));
@@ -164,7 +164,7 @@ fn indexed_least_squares_qp() {
 
 #[test]
 fn feasibility_problem_returns_feasible_point() {
-    let m = Model::new("feas");
+    let m = Model::<Pounce>::new("feas");
     variable!(m, -2.0 <= x <= 2.0);
     variable!(m, -2.0 <= y <= 2.0);
     constraint!(m, disk, x.powi(2) + y.powi(2) <= 1.0);
@@ -180,7 +180,8 @@ fn feasibility_problem_returns_feasible_point() {
 
 #[test]
 fn integer_models_are_rejected() {
-    let m = Model::new("milp");
+    // Untyped on purpose: a `Model<Pounce>` would reject `Int` at compile time.
+    let m = Model::untyped("milp");
     variable!(m, 0.0 <= x <= 5.0, Int);
     objective!(m, Min, x);
 
@@ -188,7 +189,7 @@ fn integer_models_are_rejected() {
     assert!(
         matches!(&err, SolverError::IncompatibleModel(report)
         if report.errors.iter().any(|diagnostic|
-            diagnostic.requirement == Requirement::Domain(VariableDomain::Integer)
+            diagnostic.requirement == Requirement::pair::<oximo::core::SingleVariable, oximo::core::Integer>()
                 && diagnostic.origins.iter().any(|origin|
                     origin.entity == RequirementEntity::Variable(x.var_id().unwrap())))),
         "{err}"
@@ -197,7 +198,7 @@ fn integer_models_are_rejected() {
 
 #[test]
 fn persistent_matches_cold_on_parameter_sweep() {
-    let m = Model::new("nlp_sweep");
+    let m = Model::<Pounce>::new("nlp_sweep");
     param!(m, w = 1.0);
     variable!(m, 0.1 <= x <= 10.0, initial = 1.0);
     variable!(m, 0.1 <= y <= 10.0, initial = 1.0);
@@ -224,7 +225,7 @@ fn persistent_matches_cold_on_parameter_sweep() {
 
 #[test]
 fn typed_options_still_solve() {
-    let m = Model::new("hs071_opts");
+    let m = Model::<Pounce>::new("hs071_opts");
     variable!(m, 1.0 <= x1 <= 5.0, initial = 1.0);
     variable!(m, 1.0 <= x2 <= 5.0, initial = 5.0);
     variable!(m, 1.0 <= x3 <= 5.0, initial = 5.0);
@@ -247,7 +248,7 @@ fn typed_options_still_solve() {
 
 #[test]
 fn unknown_option_is_rejected() {
-    let m = Model::new("reject");
+    let m = Model::<Pounce>::new("reject");
     variable!(m, 0.0 <= x <= 5.0, initial = 1.0);
     objective!(m, Min, (x - 2.0).powi(2));
 
@@ -262,7 +263,7 @@ fn unknown_option_is_rejected() {
 
 #[test]
 fn verbose_captures_raw_log() {
-    let m = Model::new("logged");
+    let m = Model::<Pounce>::new("logged");
     variable!(m, -10.0 <= x <= 10.0, initial = -1.2);
     objective!(m, Min, (x - 2.0).powi(2));
 

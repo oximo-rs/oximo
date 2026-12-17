@@ -11,7 +11,7 @@ use oximo::solvers::Clarabel;
 #[test]
 fn lp_round_trip() {
     // max 3x + 2y  s.t.  x + y <= 4, 0 <= x, y <= 3. Optimum 11 at (3, 1).
-    let m = Model::untyped("lp");
+    let m = Model::<Clarabel>::new("lp");
     variable!(m, 0.0 <= x <= 3.0);
     variable!(m, 0.0 <= y <= 3.0);
     constraint!(m, cap, x + y <= 4.0);
@@ -25,7 +25,7 @@ fn lp_round_trip() {
 #[test]
 fn socp_round_trip() {
     // min x + y  s.t.  ||(x, y)||_2 <= 1. Optimum -sqrt(2).
-    let m = Model::untyped("socp");
+    let m = Model::<Clarabel>::new("socp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -42,6 +42,7 @@ fn socp_round_trip() {
 
 #[test]
 fn milp_is_rejected_by_integer_pair() {
+    // Untyped on purpose: a `Model<Clarabel>` would reject `Int` at compile time.
     let m = Model::untyped("milp");
     variable!(m, 0.0 <= x <= 5.0, Int);
     objective!(m, Min, x);
@@ -58,10 +59,10 @@ fn milp_is_rejected_by_integer_pair() {
 // Rotated second-order cones: `||w||^2 <= 2 u v`, `u, v >= 0`.
 
 #[expect(clippy::many_single_char_names)]
-fn rotated_model(explicit: bool) -> (Model, Option<RotatedSocConstraintHandle>) {
+fn rotated_model(explicit: bool) -> (Model<Clarabel>, Option<RotatedSocConstraintHandle>) {
     // min u + v  s.t.  x^2 + y^2 <= 2 u v, x = y = 1.
     // Optimum 2 at u = v = 1.
-    let m = Model::untyped("rsocp");
+    let m = Model::<Clarabel>::new("rsocp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -106,7 +107,7 @@ fn rotated_soc_detected_from_quadratic_matches_explicit() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn ge_rotated_soc_detected_matches_le_form() {
-    let m = Model::untyped("rsocp ge");
+    let m = Model::<Clarabel>::new("rsocp ge");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -125,7 +126,7 @@ fn ge_rotated_soc_detected_matches_le_form() {
 
 #[test]
 fn ge_standard_soc_detected_matches_le_form() {
-    let m = Model::untyped("socp ge");
+    let m = Model::<Clarabel>::new("socp ge");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -144,7 +145,7 @@ fn ge_standard_soc_detected_matches_le_form() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_soc_persistent_resolve_after_parameter_change() {
-    let m = Model::untyped("rsocp param");
+    let m = Model::<Clarabel>::new("rsocp param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -164,7 +165,7 @@ fn rotated_soc_persistent_resolve_after_parameter_change() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_detected_persistent_after_parameter_change() {
-    let m = Model::untyped("rsocp detected param");
+    let m = Model::<Clarabel>::new("rsocp detected param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -186,7 +187,7 @@ fn rotated_detected_persistent_after_parameter_change() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn ge_rotated_detected_persistent_after_parameter_change() {
-    let m = Model::untyped("rsocp detected ge param");
+    let m = Model::<Clarabel>::new("rsocp detected ge param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -207,7 +208,7 @@ fn ge_rotated_detected_persistent_after_parameter_change() {
 
 #[test]
 fn rotated_detected_persistent_after_bound_change() {
-    let m = Model::untyped("rsocp detected bound");
+    let m = Model::<Clarabel>::new("rsocp detected bound");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -232,7 +233,7 @@ fn close_to(a: f64, b: f64) {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_explicit_cone_with_affine_heads_and_mixed_storage() {
-    let m = Model::untyped("rsocp affine heads");
+    let m = Model::<Clarabel>::new("rsocp affine heads");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -256,7 +257,7 @@ fn rotated_explicit_cone_with_affine_heads_and_mixed_storage() {
 #[test]
 fn rotated_soc_with_constant_head() {
     // min t  s.t.  x^2 <= 2 t * 1, x = 3  =>  t = 4.5.
-    let m = Model::untyped("rsoc_constant_head");
+    let m = Model::<Clarabel>::new("rsoc_constant_head");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 3.0).unwrap();

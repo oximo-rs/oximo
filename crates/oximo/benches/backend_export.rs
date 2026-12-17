@@ -40,7 +40,7 @@ fn fingerprint(output: &[u8]) {
 fn run_case(case: &str) {
     let (consumer, count) = case.split_once('/').unwrap();
     let n: usize = count.parse().unwrap();
-    let model = Model::new("affine_consumers");
+    let model = Model::untyped("affine_consumers");
     let vars: Vec<_> = (0..n).map(|i| model.__var(format!("x{i}")).build()).collect();
     let sum = vars
         .iter()
@@ -61,8 +61,12 @@ fn run_case(case: &str) {
     model.__minimize(expression);
     match consumer {
         "gams_sum" | "gams_unary" => {
-            fingerprint(oximo_gams::benchmark_support::render_equations(&model, false).as_bytes());
-            measure(case, || oximo_gams::benchmark_support::render_equations(&model, false));
+            fingerprint(
+                oximo_gams::benchmark_support::render_equations(&model, false).unwrap().as_bytes(),
+            );
+            measure(case, || {
+                oximo_gams::benchmark_support::render_equations(&model, false).unwrap()
+            });
         }
         "baron_sum" | "baron_unary" => {
             fingerprint(

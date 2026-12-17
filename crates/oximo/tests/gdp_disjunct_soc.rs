@@ -29,7 +29,7 @@ fn solve_disks(
     solve: impl Fn(&Model, GdpReformulationOptions) -> SolverResult,
 ) {
     for maximize in [true, false] {
-        let model = Model::new("two cone disks");
+        let model = Model::untyped("two cone disks");
 
         variable!(model, -5.0 <= x <= 5.0);
         variable!(model, -5.0 <= w <= 5.0);

@@ -6,7 +6,7 @@ use oximo::{MosekOptions, MosekPersistent};
 
 #[test]
 fn mosek_feature_exposes_public_solver_and_options() {
-    let model = Model::new("umbrella_mosek");
+    let model = Model::<Mosek>::new("umbrella_mosek");
     variable!(model, x >= 1.0);
     objective!(model, Min, x + 2.0);
 
@@ -18,14 +18,14 @@ fn mosek_feature_exposes_public_solver_and_options() {
 
 #[test]
 fn mosek_feature_solves_public_mip_qp_and_socp_apis() {
-    let mip = Model::new("umbrella_mosek_mip");
+    let mip = Model::<Mosek>::new("umbrella_mosek_mip");
     variable!(mip, x, Bin);
     objective!(mip, Max, 2.0 * x);
     let result = Mosek.solve(&mip, &MosekOptions::default().mio_tol_rel_gap(1e-4)).unwrap();
     assert_eq!(result.termination, TerminationStatus::Optimal);
     assert!((result.value_of(x).unwrap().unwrap() - 1.0).abs() < 1e-7);
 
-    let qp = Model::new("umbrella_mosek_qp");
+    let qp = Model::<Mosek>::new("umbrella_mosek_qp");
     variable!(qp, qx >= 0.0);
     constraint!(qp, total, qx >= 2.0);
     objective!(qp, Min, qx.powi(2));
@@ -33,7 +33,7 @@ fn mosek_feature_solves_public_mip_qp_and_socp_apis() {
     assert_eq!(result.termination, TerminationStatus::Optimal);
     assert!((result.value_of(qx).unwrap().unwrap() - 2.0).abs() < 1e-6);
 
-    let socp = Model::new("umbrella_mosek_socp");
+    let socp = Model::<Mosek>::new("umbrella_mosek_socp");
     variable!(socp, sx);
     variable!(socp, sy);
     variable!(socp, t >= 0.0);
@@ -48,7 +48,7 @@ fn mosek_feature_solves_public_mip_qp_and_socp_apis() {
 
 #[test]
 fn mosek_feature_exposes_persistent_solver_through_prelude() {
-    let model = Model::new("umbrella_mosek_persistent");
+    let model = Model::<Mosek>::new("umbrella_mosek_persistent");
     param!(model, price = 1.0);
     variable!(model, 0.0 <= x <= 10.0);
     objective!(model, Max, price * x);
@@ -67,7 +67,7 @@ fn mosek_feature_exposes_persistent_solver_through_prelude() {
 #[test]
 fn mosek_soc_dual_is_independent_of_objective_sense() {
     let dual = |maximize: bool| {
-        let m = Model::new("soc_sense");
+        let m = Model::<Mosek>::new("soc_sense");
         variable!(m, x);
         variable!(m, y);
         let cone = soc_constraint!(m, cone, [x, y] <= 3.0);

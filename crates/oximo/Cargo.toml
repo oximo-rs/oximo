@@ -83,6 +83,9 @@ oximo-gdp = { workspace = true, optional = true }
 criterion = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 
+[dev-dependencies]
+trybuild.workspace = true
+
 [lints]
 workspace = true
 
@@ -135,6 +138,14 @@ required-features = ["highs"]
 
 [[example]]
 name = "scip_minlp"
+
+[[test]]
+name = "support_matrix"
+required-features = ["highs", "clarabel", "scip", "gurobi", "mosek", "baron", "pounce", "gams"]
+
+[[test]]
+name = "typed_targets"
+required-features = ["highs", "clarabel"]
 
 [[test]]
 name = "solve"

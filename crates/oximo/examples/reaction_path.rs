@@ -44,6 +44,12 @@ use oximo::solvers::Gams;
 #[cfg(all(feature = "highs", not(feature = "gams")))]
 use oximo::solvers::Highs;
 
+/// The backend the model targets: its pairs are checked against it at compile time.
+#[cfg(feature = "gams")]
+type Backend = Gams;
+#[cfg(all(feature = "highs", not(feature = "gams")))]
+type Backend = Highs;
+
 #[cfg(any(feature = "gams", feature = "highs"))]
 #[expect(clippy::cast_precision_loss)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -86,7 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // y16, y19: fixed to 0.
     let unavailable: &[usize] = &[15, 18];
 
-    let m = Model::new("reaction_path");
+    let m = Model::<Backend>::new("reaction_path");
     let chemicals = Set::strings(CHEMICALS);
 
     variable!(m, y[v in chemicals], Bin);

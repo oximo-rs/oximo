@@ -23,7 +23,7 @@ use oximo::solvers::Gams;
 
 #[test]
 fn gams_lp_canonical() {
-    let m = Model::new("lp");
+    let m = Model::<Gams>::new("lp");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -48,7 +48,7 @@ fn gams_lp_canonical() {
 fn gams_lp_duals_and_reduced_costs() {
     // max x  s.t.  x <= 5,  x >= 0
     // Optimal: x = 5, dual of (x <= 5) = +/-1.0, reduced cost of x = 0.
-    let m = Model::new("lp_dual");
+    let m = Model::<Gams>::new("lp_dual");
     variable!(m, x >= 0.0);
     let c = constraint!(m, cap, x <= 5.0);
     objective!(m, Max, x);
@@ -71,7 +71,7 @@ fn gams_nlp_duals_at_local_point() {
     // min exp(x)  s.t.  x >= 1
     // Optimum: x = 1, obj e. KKT: exp(x) = lambda => dual of (x >= 1) = +/-e,
     // reduced cost of x = 0.
-    let m = Model::new("nlp_dual");
+    let m = Model::<Gams>::new("nlp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     let cap = constraint!(m, cap, x >= 1.0);
     objective!(m, Min, x.exp());
@@ -97,7 +97,7 @@ fn gams_nlp_duals_at_local_point() {
 
 #[test]
 fn gams_continuous_abs_routes_to_dnlp() {
-    let m = Model::new("dnlp_abs");
+    let m = Model::<Gams>::new("dnlp_abs");
     variable!(m, -10.0 <= x <= 10.0);
     objective!(m, Min, (x - 2.0).abs());
 
@@ -111,7 +111,7 @@ fn gams_continuous_abs_routes_to_dnlp() {
 fn gams_generated_supported_nonlinear_vocabulary_solves() {
     let x_value: f64 = 0.5;
     let y_value: f64 = 1.5;
-    let m = Model::new("dnlp_supported_functions");
+    let m = Model::<Gams>::new("dnlp_supported_functions");
     variable!(m, 0.1 <= x <= 2.0);
     variable!(m, 0.1 <= y <= 2.0);
     m.fix(x, x_value).unwrap();
@@ -174,7 +174,7 @@ fn gams_mip_duals_at_fixed_point() {
     // of the fixed problem at the optimum (0, 1).
     // The exact split between constraint duals and reduced costs is
     // solver-dependent. We assert presence, not values.
-    let m = Model::new("mip_dual");
+    let m = Model::<Gams>::new("mip_dual");
     variable!(m, a, Bin);
     variable!(m, b, Bin);
     let cap = constraint!(m, cap, a + b <= 1.0);
@@ -196,7 +196,7 @@ fn gams_knapsack_milp() {
     let values = [10.0, 12.0, 5.0, 14.0, 3.0, 18.0, 22.0, 6.0];
     let n = weights.len();
 
-    let m = Model::new("knapsack");
+    let m = Model::<Gams>::new("knapsack");
     variable!(m, x[i in 0..n], Bin);
     constraint!(m, cap, sum!(weights[i] * x[i] for i in 0..n) <= 15.0);
     objective!(m, Max, sum!(values[i] * x[i] for i in 0..n));
@@ -213,7 +213,7 @@ fn gams_semicontinuous_respects_threshold_gap() {
     // s is semicontinuous (0 or [5, 10]), t is semi-integer (0 or int in [5, 10]).
     // The >= 3 constraints forbid 0 and the gap forbids (0, 5), so both jump to
     // 5 -> obj 10. A dropped threshold would let the solver settle at 3.
-    let m = Model::new("semi");
+    let m = Model::<Gams>::new("semi");
     variable!(m, s <= 10.0, SemiCont(5.0));
     variable!(m, t <= 10.0, SemiInt(5.0));
     constraint!(m, cs, s >= 3.0);
@@ -238,7 +238,7 @@ fn gams_semicontinuous_respects_threshold_gap() {
 
 #[test]
 fn gams_sos1_allows_at_most_one_signed_nonzero_member() {
-    let m = Model::new("sos1_signed");
+    let m = Model::<Gams>::new("sos1_signed");
     variable!(m, -3.0 <= x <= 3.0);
     variable!(m, -4.0 <= y <= 4.0);
     sos_constraint!(m, choice, SOS1, [(x, 1.0), (y, 2.0)]);
@@ -257,7 +257,7 @@ fn gams_sos1_allows_at_most_one_signed_nonzero_member() {
 
 #[test]
 fn gams_sos2_uses_weight_order_for_adjacency() {
-    let m = Model::new("sos2_weight_order");
+    let m = Model::<Gams>::new("sos2_weight_order");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     variable!(m, 0.0 <= z <= 1.0);
@@ -277,7 +277,7 @@ fn gams_sos2_uses_weight_order_for_adjacency() {
 
 #[test]
 fn gams_infeasible_returns_status() {
-    let m = Model::new("infeas");
+    let m = Model::<Gams>::new("infeas");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c1, x >= 5.0);
     objective!(m, Min, x);
@@ -292,7 +292,7 @@ fn gams_mip_gap_option() {
     let weights = [3.0, 4.0, 2.0, 5.0, 1.0];
     let values = [10.0, 12.0, 5.0, 14.0, 3.0];
     let n = weights.len();
-    let m = Model::new("ks");
+    let m = Model::<Gams>::new("ks");
     variable!(m, x[i in 0..n], Bin);
     constraint!(m, cap, sum!(weights[i] * x[i] for i in 0..n) <= 8.0);
     objective!(m, Max, sum!(values[i] * x[i] for i in 0..n));
@@ -313,7 +313,7 @@ fn gams_mip_gap_option() {
 /// Requires GAMS with HiGHS available as a sub-solver.
 #[test]
 fn gams_highs_opt_file_simplex() {
-    let m = Model::new("lp");
+    let m = Model::<Gams>::new("lp");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -333,7 +333,7 @@ fn gams_highs_opt_file_simplex() {
 fn gams_multi_optima_returns_single_best() {
     // A MILP with several optimal solutions. Without a sub-solver pool option the
     // GAMS bridge returns one optimum: exactly one valid point.
-    let m = Model::new("multi");
+    let m = Model::<Gams>::new("multi");
     let items = Set::range(0..4usize);
     variable!(m, x[i in items], Bin);
     constraint!(m, cap, sum!(x[i] for i in items) <= 2.0);
@@ -354,7 +354,7 @@ fn gams_reads_cplex_solution_pool() {
     // sub-solver writes a pool of GDX files into the run directory.
     // The GAMS backend reads them back and surfaces every point, best first.
     // Requires a GAMS install with a licensed CPLEX.
-    let m = Model::new("multi");
+    let m = Model::<Gams>::new("multi");
     let items = Set::range(0..4usize);
     variable!(m, x[i in items], Bin);
     constraint!(m, cap, sum!(x[i] for i in items) <= 2.0);
@@ -387,7 +387,7 @@ fn gams_reads_cplex_solution_pool() {
 #[test]
 fn gams_ge_detected_cones_solve_as_convex_qcp() {
     let standard = || {
-        let m = Model::new("socp_detected_ge");
+        let m = Model::<Gams>::new("socp_detected_ge");
         variable!(m, -10.0 <= x <= 10.0);
         variable!(m, -10.0 <= y <= 10.0);
         variable!(m, 0.0 <= t <= 10.0);
@@ -397,7 +397,7 @@ fn gams_ge_detected_cones_solve_as_convex_qcp() {
         (m, std::f64::consts::FRAC_1_SQRT_2)
     };
     let rotated = || {
-        let m = Model::new("rsocp_detected_ge");
+        let m = Model::<Gams>::new("rsocp_detected_ge");
         variable!(m, 2.0 <= x <= 10.0);
         variable!(m, 0.0 <= u <= 10.0);
         variable!(m, 0.0 <= v <= 10.0);
@@ -412,7 +412,8 @@ fn gams_ge_detected_cones_solve_as_convex_qcp() {
     for (name, config) in solvers {
         for build in [standard, rotated] {
             let (m, optimum) = build();
-            assert_eq!(m.kind(), ModelKind::SOCP);
+            assert!(m.signature().is_second_order_conic());
+            assert!(!m.signature().has_discrete_variables());
             let opts = GamsOptions::default().solver(config.clone());
             let r = Gams::new().solve(&m, &opts).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(r.termination, TerminationStatus::Optimal, "{name} {}", m.name);
@@ -428,14 +429,15 @@ fn gams_soc_dual_matches_norm_form_multiplier() {
     // min x + y  s.t.  ||(x, y)||_2 <= 1 (explicit SOC, lowered to sqr rows).
     // KKT: z0 = ||grad obj|| = sqrt(2); the eq_soc0 marginal is rescaled by
     // 2 * bound_value.
-    let m = Model::new("socp_dual");
+    let m = Model::<Gams>::new("socp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     variable!(m, t >= 0.0);
     m.fix(t, 1.0).unwrap();
     let disk = m.add_soc_constraint("disk", [x, y], t);
     objective!(m, Min, x + y);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let opts =
         GamsOptions::default().solver(GamsSolverConfig::Conopt(GamsConoptOptions::default()));
@@ -456,7 +458,7 @@ fn gams_soc_dual_matches_norm_form_multiplier() {
 fn gams_rotated_soc_with_vector_dual() {
     // min u + v  s.t.  x^2 + y^2 <= 2 u v, x = y = 1.
     // Optimum 2 at u = v = 1.
-    let m = Model::new("rsocp");
+    let m = Model::<Gams>::new("rsocp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, 0.0 <= u <= 10.0);
@@ -465,7 +467,8 @@ fn gams_rotated_soc_with_vector_dual() {
     m.fix(y, 1.0).unwrap();
     let cone = m.add_rotated_soc_constraint("r", [x, y], u, v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let opts =
         GamsOptions::default().solver(GamsSolverConfig::Conopt(GamsConoptOptions::default()));
@@ -484,7 +487,7 @@ fn gams_rotated_soc_with_vector_dual() {
 #[expect(clippy::many_single_char_names)]
 fn gams_rotated_soc_constant_head_and_dual_cone() {
     // min t  s.t.  x^2 <= 2 t * 1, x = 3  =>  t = 4.5.
-    let m = Model::new("rsocp_constant_head");
+    let m = Model::<Gams>::new("rsocp_constant_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     m.fix(x, 3.0).unwrap();
@@ -500,7 +503,7 @@ fn gams_rotated_soc_constant_head_and_dual_cone() {
     assert!(zu >= 0.0 && zv >= 0.0);
     assert!(2.0 * zu * zv >= z.terms()[0].powi(2) - 1e-4, "{z:?}");
 
-    let m = Model::new("rsocp_negative_head");
+    let m = Model::<Gams>::new("rsocp_negative_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     soc_constraint!(m, r, [x] in rotated(t, -1.0));

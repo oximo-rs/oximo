@@ -29,7 +29,7 @@ fn solve_disks(
     solve: impl Fn(&Model, GdpReformulationOptions) -> SolverResult,
 ) {
     for maximize in [true, false] {
-        let model = Model::new("two disks");
+        let model = Model::untyped("two disks");
 
         variable!(model, -5.0 <= x <= 5.0);
         variable!(model, -5.0 <= w <= 5.0);
@@ -72,7 +72,7 @@ fn solve_rotated(
     solve: impl Fn(&Model, GdpReformulationOptions) -> SolverResult,
 ) {
     for maximize in [true, false] {
-        let model = Model::new("rotated cones");
+        let model = Model::untyped("rotated cones");
 
         variable!(model, 0.0 <= x <= 4.0);
         variable!(model, 0.0 <= y <= 4.0);

@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oximo::solvers::Baron;
     use std::time::Duration;
 
-    let m = Model::new("robot");
+    let m = Model::<Baron>::new("robot");
 
     // Eight unknowns, each in [-1, 1].
     variable!(m, -1.0 <= x1 <= 1.0);

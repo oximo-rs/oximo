@@ -1,0 +1,31 @@
+error[E0277]: the model's target does not include `Clarabel`
+  --> tests/ui/fail/target_mismatch.rs:10:28
+   |
+10 |     let _ = Clarabel.solve(&model, &ClarabelOptions::default());
+   |                      ----- ^^^^^^ `Clarabel` is not a target of this model
+   |                      |
+   |                      required by a bound introduced by this call
+   |
+   = help: the trait `SolverHandle` is not implemented for `Clarabel`
+   = note: a `Model<T>` is solved by `T`, each member of a tuple `T`, their persistent handles, or any solver when `T` is `Untyped`
+   = note: add `Clarabel` to the target tuple, or use `Model::into_untyped` to check when solving
+help: the following other types implement trait `SolverHandle`
+  --> $WORKSPACE/crates/oximo-highs/src/lib.rs
+   |
+   | impl oximo_core::target::SolverHandle for HighsPersistent {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `HighsPersistent`
+   |
+  ::: $WORKSPACE/crates/oximo-clarabel/src/lib.rs
+   |
+   | impl oximo_core::target::SolverHandle for ClarabelPersistent {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ClarabelPersistent`
+   = note: required for `Highs` to implement `Covers<Clarabel, Handle>`
+note: required by a bound in `solve`
+  --> $WORKSPACE/crates/oximo-solver/src/solver.rs
+   |
+   | pub trait Solver {
+...
+   |     fn solve<T, I>(
+...
+   |         T: Target + Covers<Self, I>,
+   |                     ^^^^^^^^^^^^^^^ required by this bound in `Solver::solve`

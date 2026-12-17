@@ -11,7 +11,7 @@ use oximo::prelude::*;
 use oximo::{HighsOptions, solvers::Highs};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("sos_reformulated_example");
+    let model = Model::<Highs>::new("sos_reformulated_example");
 
     variable!(model, 0.0 <= choice_a <= 10.0);
     variable!(model, 0.0 <= choice_b <= 10.0);

@@ -63,7 +63,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oximo::prelude::*;
     use oximo::solvers::Pounce;
 
-    let m = Model::new("alkylation");
+    let m = Model::<Pounce>::new("alkylation");
 
     // Process streams and operating conditions.
     variable!(m, 10.0 <= olefin <= 2000.0, initial = 1745.0);

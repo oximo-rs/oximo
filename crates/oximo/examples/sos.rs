@@ -9,7 +9,7 @@ use oximo::prelude::*;
 use oximo::{GurobiOptions, solvers::Gurobi};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("sos_example");
+    let model = Model::<Gurobi>::new("sos_example");
 
     variable!(model, 0.0 <= choice_a <= 10.0);
     variable!(model, 0.0 <= choice_b <= 10.0);

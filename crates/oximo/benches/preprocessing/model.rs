@@ -67,29 +67,29 @@ pub fn bench(criterion: &mut Criterion) {
     let mut provenance = criterion.benchmark_group("model/handle_provenance");
 
     provenance.bench_function("model_new", |bencher| {
-        bencher.iter(|| std::hint::black_box(Model::new("model_id_bench")));
+        bencher.iter(|| std::hint::black_box(Model::untyped("model_id_bench")));
     });
 
     provenance.bench_function("fix", |bencher| {
-        let model = Model::new("fix_provenance_bench");
+        let model = Model::untyped("fix_provenance_bench");
         variable!(model, -1.0 <= x <= 1.0);
         bencher.iter(|| model.fix(std::hint::black_box(x), 0.0).unwrap());
     });
 
     provenance.bench_function("set_initial", |bencher| {
-        let model = Model::new("initial_provenance_bench");
+        let model = Model::untyped("initial_provenance_bench");
         variable!(model, x);
         bencher.iter(|| model.set_initial(std::hint::black_box(x), 0.0).unwrap());
     });
 
     provenance.bench_function("set_param", |bencher| {
-        let model = Model::new("param_provenance_bench");
+        let model = Model::untyped("param_provenance_bench");
         param!(model, p = 1.0);
         bencher.iter(|| model.set_param(std::hint::black_box(p), 2.0).unwrap());
     });
 
     provenance.bench_function("solution_point_value_of", |bencher| {
-        let model = Model::new("point_provenance_bench");
+        let model = Model::untyped("point_provenance_bench");
         variable!(model, x);
         let point = SolutionPoint {
             model_id: model.id(),
@@ -101,7 +101,7 @@ pub fn bench(criterion: &mut Criterion) {
     });
 
     provenance.bench_function("solver_result_value_of", |bencher| {
-        let model = Model::new("result_provenance_bench");
+        let model = Model::untyped("result_provenance_bench");
         variable!(model, x);
         let point = SolutionPoint {
             model_id: model.id(),

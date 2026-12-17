@@ -13,7 +13,7 @@ pub fn bench(criterion: &mut Criterion) {
                 &mut group,
                 &format!("{kind}/{size}/{rows}"),
                 rows,
-                &model,
+                model.core(),
                 oximo_gams::benchmark_support::render_equations,
             );
         }

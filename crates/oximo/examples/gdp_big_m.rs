@@ -24,7 +24,7 @@ use oximo::prelude::*;
 use oximo::{HighsOptions, solvers::Highs};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("unit selection");
+    let model = Model::untyped("unit selection");
 
     variable!(model, 0.0 <= flow <= 10.0);
     variable!(model, 0.0 <= cost <= 2.0);

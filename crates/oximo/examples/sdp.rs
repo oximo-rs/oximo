@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn minimum_trace() -> Result<(), Box<dyn std::error::Error>> {
-    let m = Model::new("minimum trace");
+    let m = Model::<Clarabel>::new("minimum trace");
 
     // A 2x2 symmetric matrix has three independent scalar variables.
     symmetric_variable!(m, X[2]);
@@ -49,7 +49,7 @@ fn minimum_trace() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn largest_eigenvalue() -> Result<(), Box<dyn std::error::Error>> {
-    let m = Model::new("largest eigenvalue");
+    let m = Model::<Clarabel>::new("largest eigenvalue");
     variable!(m, t);
 
     // Dense rows follow the usual matrix notation.

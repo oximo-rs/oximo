@@ -1,20 +1,30 @@
 #![allow(non_snake_case)]
 #![cfg(any(feature = "clarabel-sdp", feature = "mosek"))]
 
+use oximo::core::target::bundles::{AffineObjective, AffineRows, PsdCones, SecondOrderCones};
+use oximo::core::target::{Covers, Target};
 use oximo::prelude::*;
+
+/// The pairs the shared SDP checks add; each backend is passed as the model target.
+trait SdpTarget: Target + AffineRows + AffineObjective + SecondOrderCones + PsdCones {}
+impl<T: Target + AffineRows + AffineObjective + SecondOrderCones + PsdCones> SdpTarget for T {}
 
 fn close(actual: f64, expected: f64) {
     assert!((actual - expected).abs() < 2e-5, "actual={actual}, expected={expected}");
 }
 
-fn check_trace_problem<S: Solver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("trace");
+fn check_trace_problem<T, S, I>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I>,
+    S: Solver,
+{
+    let m = Model::<T>::new("trace");
     symmetric_variable!(m, X[2]);
     let cone = psd_constraint!(m, positivity, &X);
     constraint!(m, X[0, 1] == 1.0);
     objective!(m, Min, X.trace());
     assert_eq!(
-        solver.profile(options).constraint_support(oximo::ConstraintSignature::of::<
+        solver.profile(options).constraint_support(oximo::PairSignature::of::<
             oximo::core::SymmetricAffineData,
             oximo::core::PositiveSemidefiniteCone,
         >()),
@@ -39,8 +49,12 @@ fn check_trace_problem<S: Solver>(solver: &mut S, options: &S::Options) {
     assert!(result.report(&m).unwrap().to_string().contains("positivity"));
 }
 
-fn check_eigenvalue_problem<S: Solver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("eigenvalue");
+fn check_eigenvalue_problem<T, S, I>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I>,
+    S: Solver,
+{
+    let m = Model::<T>::new("eigenvalue");
     variable!(m, t);
     let identity = SymmetricMatrix::<f64>::identity(3);
     let c = SymmetricMatrix::try_from_rows([[2.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 1.0, 2.0]])
@@ -59,8 +73,12 @@ fn check_eigenvalue_problem<S: Solver>(solver: &mut S, options: &S::Options) {
     close(result.value_of_matrix(&matrix).unwrap().unwrap().frobenius(dual), 0.0);
 }
 
-fn check_maximization_and_mixed_cones<S: Solver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("max");
+fn check_maximization_and_mixed_cones<T, S, I>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I>,
+    S: Solver,
+{
+    let m = Model::<T>::new("max");
     symmetric_variable!(m, X[2]);
     let inactive = psd_constraint!(m, inactive, SymmetricMatrix::from_upper_triangle(1, [-1.0]));
     m.set_psd_active(inactive, false).unwrap();
@@ -81,8 +99,12 @@ fn check_maximization_and_mixed_cones<S: Solver>(solver: &mut S, options: &S::Op
     close(result.value_of_matrix(&X).unwrap().unwrap().frobenius(dual), 0.0);
 }
 
-fn check_persistent<S: Solver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("sweep");
+fn check_persistent<T, S, I>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I>,
+    S: Solver,
+{
+    let m = Model::<T>::new("sweep");
     variable!(m, t);
     param!(m, p = 1.0);
     let matrix =
@@ -99,8 +121,12 @@ fn check_persistent<S: Solver>(solver: &mut S, options: &S::Options) {
     close(solver.solve(&m, options).unwrap().objective().unwrap(), 4.0);
 }
 
-fn check_sparse_persistent<S: PersistentSolver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("sparse path eigenvalue");
+fn check_sparse_persistent<T, S, I, J>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I> + Covers<S::Handle, J>,
+    S: PersistentSolver,
+{
+    let m = Model::<T>::new("sparse path eigenvalue");
     variable!(m, t);
     param!(m, p = 1.0);
     let identity = SymmetricMatrix::from_upper_fn(8, |i, j| f64::from(u8::from(i == j)));
@@ -134,8 +160,12 @@ fn check_sparse_persistent<S: PersistentSolver>(solver: &mut S, options: &S::Opt
     }
 }
 
-fn check_persistent_coefficients<S: PersistentSolver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("PSD coefficient sweep");
+fn check_persistent_coefficients<T, S, I, J>(solver: &mut S, options: &S::Options)
+where
+    T: SdpTarget + Covers<S, I> + Covers<S::Handle, J>,
+    S: PersistentSolver,
+{
+    let m = Model::<T>::new("PSD coefficient sweep");
     variable!(m, t >= -10.0);
     variable!(m, x);
     m.fix(x, 1.0).unwrap();
@@ -190,7 +220,7 @@ fn clarabel_sparse_sdp_primal_dual_and_persistent() {
         .tol_gap_abs(1e-10)
         .tol_gap_rel(1e-10)
         .tol_feas(1e-10);
-    check_sparse_persistent(&mut Clarabel, &options);
+    check_sparse_persistent::<Clarabel, _, _, _>(&mut Clarabel, &options);
 }
 
 #[cfg(feature = "clarabel-sdp")]
@@ -199,7 +229,7 @@ fn clarabel_persistent_sdp_coefficient_sweep() {
     use oximo::ClarabelOptions;
     use oximo::solvers::Clarabel;
     let options = ClarabelOptions::default().presolve_enable(false);
-    check_persistent_coefficients(&mut Clarabel, &options);
+    check_persistent_coefficients::<Clarabel, _, _, _>(&mut Clarabel, &options);
 }
 
 #[cfg(feature = "mosek")]
@@ -207,7 +237,7 @@ fn clarabel_persistent_sdp_coefficient_sweep() {
 fn mosek_sparse_sdp_primal_dual_and_persistent() {
     use oximo::MosekOptions;
     use oximo::solvers::Mosek;
-    check_sparse_persistent(&mut Mosek, &MosekOptions::default());
+    check_sparse_persistent::<Mosek, _, _, _>(&mut Mosek, &MosekOptions::default());
 }
 
 #[cfg(feature = "mosek")]
@@ -215,7 +245,7 @@ fn mosek_sparse_sdp_primal_dual_and_persistent() {
 fn mosek_persistent_sdp_coefficient_sweep() {
     use oximo::MosekOptions;
     use oximo::solvers::Mosek;
-    check_persistent_coefficients(&mut Mosek, &MosekOptions::default());
+    check_persistent_coefficients::<Mosek, _, _, _>(&mut Mosek, &MosekOptions::default());
 }
 
 #[cfg(feature = "clarabel-sdp")]
@@ -224,10 +254,10 @@ fn clarabel_sdp_primal_dual_and_persistent() {
     use oximo::ClarabelOptions;
     use oximo::solvers::Clarabel;
     let options = ClarabelOptions::default();
-    check_trace_problem(&mut Clarabel, &options);
-    check_eigenvalue_problem(&mut Clarabel, &options);
-    check_maximization_and_mixed_cones(&mut Clarabel, &options);
-    check_persistent(&mut Clarabel.persistent(), &options);
+    check_trace_problem::<Clarabel, _, _>(&mut Clarabel, &options);
+    check_eigenvalue_problem::<Clarabel, _, _>(&mut Clarabel, &options);
+    check_maximization_and_mixed_cones::<Clarabel, _, _>(&mut Clarabel, &options);
+    check_persistent::<Clarabel, _, _>(&mut Clarabel.persistent(), &options);
 }
 
 #[cfg(feature = "clarabel-sdp")]
@@ -235,7 +265,7 @@ fn clarabel_sdp_primal_dual_and_persistent() {
 fn clarabel_quadratic_objective_and_infeasible_sdp() {
     use oximo::ClarabelOptions;
     use oximo::solvers::Clarabel;
-    let m = Model::new("quadratic");
+    let m = Model::<Clarabel>::new("quadratic");
     variable!(m, t);
     let cone = psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [t - 1.0]));
     objective!(m, Min, t.square());
@@ -257,10 +287,10 @@ fn mosek_sdp_primal_dual_and_persistent() {
     use oximo::MosekOptions;
     use oximo::solvers::Mosek;
     let options = MosekOptions::default();
-    check_trace_problem(&mut Mosek, &options);
-    check_eigenvalue_problem(&mut Mosek, &options);
-    check_maximization_and_mixed_cones(&mut Mosek, &options);
-    check_persistent(&mut Mosek.persistent(), &options);
+    check_trace_problem::<Mosek, _, _>(&mut Mosek, &options);
+    check_eigenvalue_problem::<Mosek, _, _>(&mut Mosek, &options);
+    check_maximization_and_mixed_cones::<Mosek, _, _>(&mut Mosek, &options);
+    check_persistent::<Mosek, _, _>(&mut Mosek.persistent(), &options);
 }
 
 #[cfg(feature = "mosek")]
@@ -268,7 +298,8 @@ fn mosek_sdp_primal_dual_and_persistent() {
 fn mosek_rejects_quadratic_sdp_before_optimization() {
     use oximo::MosekOptions;
     use oximo::solvers::Mosek;
-    let m = Model::new("quadratic");
+    // Typed: each pair is supported; only their combination is rejected at solve time.
+    let m = Model::<Mosek>::new("quadratic");
     variable!(m, t);
     psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [t]));
     objective!(m, Min, t.square());
@@ -277,7 +308,7 @@ fn mosek_rejects_quadratic_sdp_before_optimization() {
         Mosek.solve(&m, &MosekOptions::default()),
         Err(SolverError::IncompatibleModel(report)) if report.errors.iter().any(|diagnostic|
             matches!(diagnostic.requirement, Requirement::Combination(features)
-                if features.kind == ModelKind::SDP && features.has_psd
-                    && features.objective_class == oximo::expr::ExprClass::Quadratic))
+                if features.signature.has_psd()
+                    && features.signature.objective_class() == oximo::expr::ExprClass::Quadratic))
     ));
 }

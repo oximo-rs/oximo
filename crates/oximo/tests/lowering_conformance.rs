@@ -19,7 +19,7 @@ fn close(actual: Option<f64>, expected: f64) {
 
 fn range_and_offset<S: Solver>(mut solver: S, opts: &S::Options, require_dual: bool) {
     for slope in [2.0, -2.0] {
-        let model = Model::new("range_offset_conformance");
+        let model = Model::untyped("range_offset_conformance");
         variable!(model, -10.0 <= x <= 10.0);
         constraint!(model, band, 1.0 <= 2.0 * x + 3.0 <= 9.0);
         objective!(model, Max, slope * x + 7.0);
@@ -50,7 +50,7 @@ fn range_and_offset<S: Solver>(mut solver: S, opts: &S::Options, require_dual: b
 }
 
 fn parameter_refresh<S: Solver>(mut solver: S, opts: &S::Options) {
-    let model = Model::new("parameter_refresh_conformance");
+    let model = Model::untyped("parameter_refresh_conformance");
     variable!(model, 0.0 <= x <= 20.0);
     param!(model, a = 2.0);
     param!(model, shift = 3.0);
@@ -101,7 +101,7 @@ macro_rules! adapter {
 
 fn quadratic_cross_terms<S: Solver>(mut solver: S, opts: &S::Options) {
     for maximize in [false, true] {
-        let model = Model::new("quadratic_cross_terms");
+        let model = Model::untyped("quadratic_cross_terms");
         variable!(model, x >= 0.0);
         variable!(model, y >= 0.0);
         constraint!(model, balance, x + y == 1.0);
@@ -128,7 +128,7 @@ fn quadratic_cross_terms<S: Solver>(mut solver: S, opts: &S::Options) {
 
 fn cone_forms<S: Solver>(mut solver: S, opts: &S::Options) {
     for explicit in [false, true] {
-        let model = Model::new("cone_forms");
+        let model = Model::untyped("cone_forms");
         variable!(model, x >= 0.0);
         variable!(model, y >= 0.0);
         variable!(model, t >= 0.0);
@@ -140,16 +140,11 @@ fn cone_forms<S: Solver>(mut solver: S, opts: &S::Options) {
             constraint!(model, cone, x.powi(2) + y.powi(2) <= t.powi(2));
         }
         objective!(model, Min, t + 7.0);
-        assert_eq!(model.kind(), ModelKind::SOCP);
+        assert!(model.signature().is_second_order_conic());
+        assert!(!model.signature().has_discrete_variables());
         let result = solver.solve(&model, opts);
-        if !solver.profile(opts).supports_kind(ModelKind::SOCP) {
-            assert!(
-                matches!(&result, Err(SolverError::IncompatibleModel(report))
-                if report.errors.iter().any(|diagnostic|
-                    matches!(diagnostic.requirement, Requirement::Combination(features)
-                        if features.kind == ModelKind::SOCP))),
-                "{result:?}"
-            );
+        if !solver.profile(opts).check_model(&model).is_supported() {
+            assert!(matches!(&result, Err(SolverError::IncompatibleModel(_))), "{result:?}");
             continue;
         }
         let result = result.unwrap();
@@ -199,7 +194,7 @@ resident!("mosek", mosek_resident, oximo::solvers::Mosek, oximo::MosekOptions::d
 #[cfg(feature = "clarabel")]
 #[test]
 fn clarabel_iteration_limit_without_a_certified_point() {
-    let model = Model::new("limit_without_point");
+    let model = Model::untyped("limit_without_point");
     variable!(model, x >= 0.0);
     constraint!(model, cap, x <= 3.0);
     objective!(model, Max, x + 7.0);
@@ -218,7 +213,7 @@ fn clarabel_iteration_limit_without_a_certified_point() {
 #[test]
 fn pounce_nlp_limit_requires_feasibility_evidence() {
     for initial in [0.0, 1.5] {
-        let model = Model::new("limit_point_evidence");
+        let model = Model::untyped("limit_point_evidence");
         variable!(model, 0.0 <= x <= 3.0, initial = initial);
         constraint!(model, floor, x >= 1.0);
         objective!(model, Min, (x - 2.0).powi(2) + 7.0);

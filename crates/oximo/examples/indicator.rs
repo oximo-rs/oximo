@@ -11,7 +11,7 @@ use oximo::prelude::*;
 use oximo::{GurobiOptions, solvers::Gurobi};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("indicator_example");
+    let model = Model::<Gurobi>::new("indicator_example");
     variable!(model, enabled, Binary);
     variable!(model, 0.0 <= production <= 20.0);
 

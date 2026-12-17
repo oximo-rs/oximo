@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sin
     };
 
-    let m = Model::new("gradostat_multiperiod");
+    let m = Model::<Clarabel>::new("gradostat_multiperiod");
     let tanks = Set::range(0..N);
     let periods = Set::range(0..TAU);
 
@@ -118,8 +118,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Maximize cumulative biogas, sum_{i,t} V_ii T_i with V = I (eq. 24, undiscounted).
     objective!(m, Max, sum!(kin[i, p] for i in tanks, p in periods));
-
-    assert_eq!(m.kind(), ModelKind::SOCP);
 
     let res = Clarabel.solve(&m, &ClarabelOptions::default())?;
     assert_eq!(res.termination, TerminationStatus::Optimal);

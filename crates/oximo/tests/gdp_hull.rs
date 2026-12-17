@@ -3,7 +3,7 @@ use oximo::prelude::*;
 use oximo::{HighsOptions, solvers::Highs};
 
 fn paper_model(equivalent: bool, flattened: bool) -> Model {
-    let model = Model::new("paper Example 4.1");
+    let model = Model::untyped("paper Example 4.1");
 
     variable!(model, 1.0 <= x <= 9.0);
     variable!(model, 1.0 <= z <= 6.0);
@@ -44,7 +44,7 @@ fn support(model: &Model, direction: [f64; 2]) -> f64 {
 }
 
 fn linear_support(model: &Model, direction: &[(VarId, f64)]) -> f64 {
-    let relaxed = Model::new("Hull LP relaxation");
+    let relaxed = Model::untyped("Hull LP relaxation");
     for v in &model.resolved_variables() {
         relaxed.__var(v.name.clone()).bounds(v.lb, v.ub).build();
     }
@@ -73,7 +73,7 @@ fn linear_support(model: &Model, direction: &[(VarId, f64)]) -> f64 {
 }
 
 fn inner_relaxation(inclusive: bool) -> Model {
-    let model = Model::new("independent child Hull");
+    let model = Model::untyped("independent child Hull");
 
     variable!(model, 1.0 <= x <= 9.0);
     variable!(model, 1.0 <= z <= 9.0);
@@ -100,7 +100,7 @@ fn inner_relaxation(inclusive: bool) -> Model {
 }
 
 fn flattened_inclusive_relaxation(inner: &Model) -> Model {
-    let model = Model::new("independent convex combination of nested pattern blocks");
+    let model = Model::untyped("independent convex combination of nested pattern blocks");
 
     for v in &inner.resolved_variables() {
         model.__var(v.name.clone()).bounds(v.lb, v.ub).build();
@@ -150,7 +150,7 @@ fn flattened_inclusive_relaxation(inner: &Model) -> Model {
 #[test]
 fn inclusive_ancestor_relaxation_matches_independent_pattern_polytopes() {
     for inclusive_child in [false, true] {
-        let model = Model::new("nested inclusive relaxation");
+        let model = Model::untyped("nested inclusive relaxation");
 
         variable!(model, 1.0 <= x <= 9.0);
         variable!(model, 1.0 <= z <= 9.0);
@@ -230,7 +230,7 @@ fn paper_nested_relaxation_matches_flattened_hull_and_strengthens_single_level()
 
 #[test]
 fn inclusive_mip_matches_all_selected_source_constraints() {
-    let model = Model::new("inclusive Hull solve");
+    let model = Model::untyped("inclusive Hull solve");
 
     variable!(model, 0.0 <= x <= 10.0);
     let a = disjunct!(model, a, |d| {
@@ -256,7 +256,7 @@ fn inclusive_mip_matches_all_selected_source_constraints() {
 fn highs_solves_mixed_nested_methods_with_active_and_inactive_parents() {
     for parent_hull in [false, true] {
         for inactive_parent in [false, true] {
-            let model = Model::new("mixed nested MILP");
+            let model = Model::untyped("mixed nested MILP");
 
             variable!(model, 0.0 <= x <= 10.0);
             let parent = disjunct!(model, parent, |d| {
@@ -338,7 +338,7 @@ fn affine_hull_exports_as_an_lp() {
 #[test]
 fn inactive_three_level_group_remains_feasible_with_a_descendant_reference() {
     for reference in [0.0, 0.25] {
-        let model = Model::new("inactive nested reference");
+        let model = Model::untyped("inactive nested reference");
 
         variable!(model, 0.0 <= x <= 4.0);
         boolean_variable!(model, parent);
@@ -372,7 +372,7 @@ fn inactive_three_level_group_remains_feasible_with_a_descendant_reference() {
 }
 
 fn sparse_flat_model(full_copies: bool, selectors: Option<[f64; 5]>) -> Model {
-    let model = Model::new("sparse branch support relaxation");
+    let model = Model::untyped("sparse branch support relaxation");
 
     variable!(model, -2.0 <= x <= 4.0);
     variable!(model, -3.0 <= y <= 5.0);

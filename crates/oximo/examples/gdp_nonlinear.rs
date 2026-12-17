@@ -25,7 +25,7 @@ use oximo::prelude::*;
 use oximo::{ScipOptions, solvers::Scip};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("nonlinear choices");
+    let model = Model::untyped("nonlinear choices");
 
     variable!(model, 0.0 <= x <= 3.0);
     variable!(model, 0.0 <= cost <= 0.25);
