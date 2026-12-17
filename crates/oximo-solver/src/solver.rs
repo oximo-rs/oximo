@@ -57,9 +57,11 @@ pub trait Solver {
     ///
     /// The model's target must cover this backend. `Model<Untyped>` is accepted
     /// by every backend and checked at solve time. `Model<Highs>` is accepted
-    /// only by HiGHS and its handles. Pairs admitted through declared routes are
-    /// also checked. For example, an unreformulated indicator constraint on
-    /// `Model<Highs>` returns an error naming the required reformulation.
+    /// only by HiGHS and its handles. Typed or not, every model is checked
+    /// against the backend profile before translation, including solve-time
+    /// conditions, operators, and combination rules. For example, an
+    /// unreformulated indicator constraint on `Model<Highs>` returns an error
+    /// naming the required reformulation.
     ///
     /// [`Solver::solve_core`] checks the model against the backend profile and
     /// produces the analysis reused during translation.

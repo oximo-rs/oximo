@@ -1,10 +1,10 @@
 //! Runtime-checked conversion of an untyped model to a compile-time target.
 //!
-//! MModels read from files or built by target-generic code use
-//! [`Model<Untyped>`](oximo_core::Model). [`Model::retarget`]
-//! (oximo_core::Model::retarget) checks their existing pairs against a
-//! backend's static profile and returns a `Model<B>`. Subsequent additions
-//! are then checked at compile time.
+//! Models read from files or built by target-generic code use
+//! [`Model<Untyped>`](oximo_core::Model).
+//! [`Model::retarget`](oximo_core::Model::retarget) checks their existing pairs
+//! against a backend's static profile and returns a `Model<B>`. Subsequent
+//! additions are then checked at compile time.
 //!
 //! ```
 //! use oximo_core::prelude::*;
