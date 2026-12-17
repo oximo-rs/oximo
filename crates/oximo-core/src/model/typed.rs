@@ -29,7 +29,7 @@ use crate::{
 ///
 /// [`Model::new`] creates a model for a backend or tuple of backends.
 /// Adding an unsupported pair is a compile error.
-/// [`Model::untyped`] creates a `Model<Untyped>`, which accepts all 
+/// [`Model::untyped`] creates a `Model<Untyped>`, which accepts all
 /// pairs and checks support only when solving.
 ///
 /// ```
