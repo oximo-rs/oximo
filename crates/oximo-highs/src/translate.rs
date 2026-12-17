@@ -1,3 +1,4 @@
+use oximo_core::ModelCore;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result};
@@ -7,8 +8,9 @@ use highs::{
     HessianFormat, HighsModelStatus, HighsSolutionStatus, Model as HighsModel, RowProblem,
     Sense as HighsSense,
 };
-use oximo_core::{ConstraintId, Domain, Model, ModelKind, ObjectiveSense, ResolvedVariable, VarId};
+use oximo_core::{ConstraintId, Domain, ObjectiveSense, ResolvedVariable, VarId};
 use oximo_expr::{ExprId, QuadraticTerms};
+use oximo_solver::ExprClass;
 use oximo_solver::{
     DualStatus, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
 };
@@ -24,7 +26,7 @@ use crate::options::apply as apply_options;
 /// Hessian is passed via `Highs_passHessian`. Nonlinear constraints or
 /// objectives, quadratic constraints (HiGHS has no quadratic constraints), and
 /// integer + quadratic (MIQP) models produce [`SolverError::Nonlinear`] or
-/// [`SolverError::UnsupportedKind`].
+/// [`SolverError::IncompatibleModel`].
 ///
 /// HiGHS supports only convex QPs.
 /// For minimization, `Q` must be positive semidefinite (PSD),
@@ -39,7 +41,7 @@ use crate::options::apply as apply_options;
 /// # Panics
 ///
 /// Panics if model variable IDs overflow `u32`.
-pub fn solve(model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
+pub fn solve(model: &ModelCore, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
     let (prob, meta) = check_and_build(model, opts)?;
     let live = make_live(prob, opts)?;
     let started = Instant::now();
@@ -50,26 +52,10 @@ pub fn solve(model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverE
 }
 
 /// Check solver compatibility and translate `model` into a HiGHS problem.
-fn check_and_build(model: &Model, opts: &HighsOptions) -> Result<(Prob, Meta), SolverError> {
+fn check_and_build(model: &ModelCore, opts: &HighsOptions) -> Result<(Prob, Meta), SolverError> {
     let profile = oximo_solver::Solver::profile(&crate::Highs, opts);
     let prepared = profile.prepare_checked(model)?;
-    reject_unsupported(model)?;
     build_problem_prepared(model, &prepared)
-}
-
-/// Reject the constraint families HiGHS cannot lower.
-pub(crate) fn reject_unsupported(model: &Model) -> Result<(), SolverError> {
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-
-    Ok(())
 }
 
 /// The HiGHS [`RowProblem`] plus the inputs needed to build and configure a live
@@ -104,31 +90,28 @@ pub(crate) struct Meta {
 ///
 /// # Errors
 ///
-/// Returns a [`SolverError`] if the model kind is unsupported, a domain cannot be
+/// Returns a [`SolverError`] if the model structure is unsupported, a domain cannot be
 /// represented, or an expression is not linear/quadratic as required.
-#[cfg(any(test, feature = "benchmark-support"))]
-pub(crate) fn build_problem(model: &Model) -> Result<(Prob, Meta), SolverError> {
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
+#[cfg(test)]
+pub(crate) fn build_problem(model: &ModelCore) -> Result<(Prob, Meta), SolverError> {
     let prepared = LoweringContext::new(model)?;
     build_problem_prepared(model, &prepared)
 }
 
+/// The model should already pass the profile check (`prepare_checked`);
+/// structure the translation would drop is still rejected.
 pub(crate) fn build_problem_prepared(
-    _model: &Model,
+    _model: &ModelCore,
     prepared: &LoweringContext<'_>,
 ) -> Result<(Prob, Meta), SolverError> {
-    let kind = prepared.kind();
-    if !crate::supported(kind) {
-        return Err(SolverError::UnsupportedKind(kind));
-    }
+    prepared.ensure_lowers(oximo_solver::prepare::Lowers {
+        sos: false,
+        indicators: false,
+        explicit_soc: false,
+        psd: false,
+        ..oximo_solver::prepare::Lowers::ALL
+    })?;
+    let signature = prepared.signature();
 
     let vars = prepared.variables();
     let model_constraints = prepared.constraints();
@@ -138,7 +121,7 @@ pub(crate) fn build_problem_prepared(
     let obj = objective.as_ref();
     let sense = obj.map_or(HighsSense::Minimise, |o| sense_of(o.sense));
     let (obj_by_id, obj_constant, hessian_cols) = match obj {
-        Some(o) => objective_terms(kind, prepared, o.expr, vars)?,
+        Some(o) => objective_terms(signature.objective_class(), prepared, o.expr, vars)?,
         None => (vec![0.0; vars.len()], 0.0, Vec::new()),
     };
     let has_hessian = hessian_cols.iter().any(|col| !col.is_empty());
@@ -223,7 +206,7 @@ pub(crate) fn make_live(prob: Prob, opts: &HighsOptions) -> Result<HighsModel, S
 pub(crate) fn extract_result(
     solved: &highs::SolvedModel,
     meta: &Meta,
-    model: &Model,
+    model: &ModelCore,
     elapsed: Duration,
 ) -> SolverResult {
     let mixed_integer = meta.mixed_integer;
@@ -293,7 +276,7 @@ pub(crate) fn extract_result(
             node_count,
             raw_status: Some(format!("{native_status:?}").into()),
             raw_log: None,
-            solver_name: Some(crate::NAME.into()),
+            solver_name: Some(crate::Highs::NAME.into()),
             solver_version: None,
             parameters,
         },
@@ -318,18 +301,18 @@ type HessianCols = Vec<Vec<(usize, f64)>>;
 type ObjectiveTerms = (Vec<f64>, f64, HessianCols);
 
 /// Extract the objective into per-variable linear coefficients, a constant, and
-/// (for QP) the Hessian columns. Only `QP` pays for quadratic extraction,
-/// LP/MILP keep the linear fast path. For non-QP kinds the returned column
-/// vector is empty.
+/// (for a quadratic objective) the Hessian columns. Only quadratic objectives pay
+/// for quadratic extraction; affine objectives keep the linear fast path, and
+/// their returned column vector is empty.
 pub(crate) fn objective_terms(
-    kind: ModelKind,
+    objective_class: ExprClass,
     prepared: &LoweringContext<'_>,
     obj_expr: ExprId,
     vars: &[ResolvedVariable],
 ) -> Result<ObjectiveTerms, SolverError> {
     let num_vars = vars.len();
     let mut coeffs = vec![0.0; num_vars];
-    if matches!(kind, ModelKind::QP) {
+    if objective_class == ExprClass::Quadratic {
         let quad = prepared.require_quadratic(obj_expr, || "the objective".into())?;
         for (v, c) in quad.linear() {
             coeffs[v.index()] = *c;
@@ -447,6 +430,7 @@ mod status_tests {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
     use rayon::prelude::*;
 
@@ -456,7 +440,7 @@ pub mod benchmark_support {
     pub const ROW_THRESHOLD: usize = 1_024;
 
     pub fn row_model(rows: usize) -> Model {
-        let model = Model::new("highs_row_bench");
+        let model = Model::untyped("highs_row_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         for i in 0..rows {
@@ -466,9 +450,15 @@ pub mod benchmark_support {
         model
     }
 
-    /// Translate into a fresh HiGHS row problem without solving it.
+    /// Check `model` against the HiGHS profile, then translate it into a
+    /// fresh row problem without solving it.
+    ///
+    /// # Errors
+    /// Returns the compatibility report of an unsupported model, or a
+    /// translation error.
     pub fn translate(model: &Model) -> Result<usize, SolverError> {
-        let (prob, meta) = build_problem(model)?;
+        let prepared = crate::Highs::static_profile().prepare_checked(model)?;
+        let (prob, meta) = build_problem_prepared(model, &prepared)?;
         Ok(meta.cols.len() + meta.num_constraints + prob.hessian_cols.len())
     }
 
@@ -501,6 +491,7 @@ pub mod benchmark_support {
 
 #[cfg(test)]
 mod tests {
+
     use oximo_core::prelude::*;
 
     use super::*;
@@ -529,12 +520,13 @@ mod tests {
     #[test]
     fn qp_min_sum_of_squares() {
         // min x^2 + y^2  s.t.  x + y = 1  ->  (0.5, 0.5), objective 0.5.
-        let m = Model::new("sq");
+        let m = Model::untyped("sq");
         variable!(m, -10.0 <= x <= 10.0);
         variable!(m, -10.0 <= y <= 10.0);
         constraint!(m, c, x + y == 1.0);
         objective!(m, Min, x.powi(2) + y.powi(2));
-        assert_eq!(m.kind(), ModelKind::QP);
+        assert!(m.signature().is_quadratic_objective_only());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &HighsOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -547,7 +539,7 @@ mod tests {
     fn qp_cvxopt_quickstart() {
         // min 2 x0^2 + x0 x1 + x1^2 + x0 + x1  s.t.  x0 + x1 = 1,  x >= 0.
         // cvxopt reference solution: x = [0.25, 0.75], objective = 1.875.
-        let m = Model::new("cvxopt");
+        let m = Model::untyped("cvxopt");
         variable!(m, x0 >= 0.0);
         variable!(m, x1 >= 0.0);
         constraint!(m, eq, x0 + x1 == 1.0);
@@ -563,10 +555,11 @@ mod tests {
     #[test]
     fn qp_objective_constant_is_added_back() {
         // min (x - 1)^2 = x^2 - 2x + 1  ->  x = 1, objective 0 (constant 1).
-        let m = Model::new("shift");
+        let m = Model::untyped("shift");
         variable!(m, -5.0 <= x <= 5.0);
         objective!(m, Min, (x - 1.0).powi(2));
-        assert_eq!(m.kind(), ModelKind::QP);
+        assert!(m.signature().is_quadratic_objective_only());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &HighsOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -577,10 +570,11 @@ mod tests {
     #[test]
     fn milp_objective_constant_is_added_to_bound() {
         // min x + 5, x integer in [0, 1] -> objective and bound 5.
-        let m = Model::new("milp_constant");
+        let m = Model::untyped("milp_constant");
         variable!(m, 0.0 <= x <= 1.0, Int);
         objective!(m, Min, x + 5.0);
-        assert_eq!(m.kind(), ModelKind::MILP);
+        assert!(m.signature().is_linear());
+        assert!(m.signature().has_discrete_variables());
 
         let res = solve(&m, &HighsOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -590,7 +584,7 @@ mod tests {
 
     #[test]
     fn milp_native_gap_is_preserved_when_restoring_objective_offset() {
-        let model = Model::new("native_gap");
+        let model = Model::untyped("native_gap");
         let items: Vec<_> =
             (0..100).map(|i| model.__var(format!("x{i}")).binary().build()).collect();
         let weight = items
@@ -629,39 +623,43 @@ mod tests {
     #[test]
     fn miqp_is_unsupported() {
         // Integer variable + quadratic objective = MIQP, which HiGHS cannot solve.
-        let m = Model::new("miqp");
+        let m = Model::untyped("miqp");
         variable!(m, 0.0 <= x <= 5.0, Int);
         objective!(m, Min, x.powi(2));
-        assert_eq!(m.kind(), ModelKind::MIQP);
+        assert!(m.signature().is_quadratic_objective_only());
+        assert!(m.signature().has_discrete_variables());
 
         let err = solve(&m, &HighsOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::MIQP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.signature.is_quadratic_objective_only() && f.signature.has_discrete_variables())))
         );
     }
 
     #[test]
     fn qcp_is_unsupported() {
-        let m = Model::new("qcp");
+        let m = Model::untyped("qcp");
         variable!(m, x >= 0.0);
         constraint!(m, c, x.powi(2) <= 4.0);
         objective!(m, Min, x);
-        assert_eq!(m.kind(), ModelKind::QCP);
+        assert!(m.signature().has_quadratic_rows());
+        assert!(!m.signature().has_nonlinear());
+        assert!(!m.signature().has_discrete_variables());
 
         let err = solve(&m, &HighsOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::QCP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.alternatives.iter().any(|a| matches!(a.requirement, oximo_solver::Requirement::Pair(s) if s.function.is::<oximo_core::ScalarFunctionData<oximo_core::Quadratic>>()))))
         );
     }
 
     #[test]
     fn semi_continuous_forced_on() {
         // min x  s.t.  x >= 3,  x in {0} U [5, 10]  ->  x = 5.
-        let m = Model::new("sc_on");
+        let m = Model::untyped("sc_on");
         variable!(m, x <= 10.0, SemiCont(5.0));
         constraint!(m, c, x >= 3.0);
         objective!(m, Min, x);
-        assert_eq!(m.kind(), ModelKind::MILP);
+        assert!(m.signature().is_linear());
+        assert!(m.signature().has_discrete_variables());
 
         let res = solve(&m, &HighsOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -678,7 +676,7 @@ mod tests {
     #[test]
     fn semi_continuous_off() {
         // min x, x in {0} U [5, 10], nothing forces it on  ->  x = 0.
-        let m = Model::new("sc_off");
+        let m = Model::untyped("sc_off");
         variable!(m, x <= 10.0, SemiCont(5.0));
         objective!(m, Min, x);
 
@@ -693,11 +691,12 @@ mod tests {
     #[test]
     fn semi_integer() {
         // max x  s.t.  x <= 7.5,  x in {0} U {5, 6, ..., 10}  ->  x = 7.
-        let m = Model::new("si");
+        let m = Model::untyped("si");
         variable!(m, x <= 10.0, SemiInt(5.0));
         constraint!(m, c, x <= 7.5);
         objective!(m, Max, x);
-        assert_eq!(m.kind(), ModelKind::MILP);
+        assert!(m.signature().is_linear());
+        assert!(m.signature().has_discrete_variables());
 
         let res = solve(&m, &HighsOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -710,16 +709,17 @@ mod tests {
 
     #[test]
     fn socp_is_unsupported() {
-        let m = Model::new("socp");
+        let m = Model::untyped("socp");
         variable!(m, x);
         variable!(m, t >= 0.0);
         m.add_soc_constraint("cone", [x], t);
         objective!(m, Min, t);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let err = solve(&m, &HighsOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::SOCP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.requirement == oximo_solver::Requirement::pair::<oximo_core::VectorAffineData, oximo_core::SecondOrderCone>()))
         );
     }
 }

@@ -1,17 +1,16 @@
+use oximo_core::ModelCore;
 use std::{borrow::Cow, time::Instant};
 
 use highs::Model as HighsModel;
-use oximo_core::{Model, ModelKind, ParameterTarget};
-use oximo_solver::incremental::{refresh_snapshot, snapshot_prepared};
+use oximo_core::ParameterTarget;
+use oximo_solver::incremental::{SnapshotObjective, refresh_snapshot, snapshot_prepared};
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Snapshot, Solver, SolverError, SolverResult};
 
 use crate::options::apply as apply_options;
-use crate::translate::{
-    Meta, build_problem_prepared, extract_result, make_live, objective_terms, reject_unsupported,
-};
-use crate::{HighsOptions, NAME};
+use crate::translate::{Meta, build_problem_prepared, extract_result, make_live, objective_terms};
+use crate::{Highs, HighsOptions};
 
 /// The resident HiGHS instance plus the [`Meta`] needed to read results and to drive
 /// incremental re-solves. `live` is taken on solve and put back (as a fresh
@@ -75,22 +74,28 @@ impl HighsPersistent {
     /// Discard any resident instance and rebuild from the current model state.
     fn rebuild(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &HighsOptions,
     ) -> Result<(), SolverError> {
         let (prob, meta) = build_problem_prepared(model, prepared)?;
         let live = make_live(prob, opts)?;
         let has_semi = model.variables().iter().any(|v| v.domain.semi_threshold().is_some());
-        let snap = if matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP | ModelKind::QP)
-            && !has_semi
-        {
-            Some(snapshot_prepared(model, prepared)?)
-        } else {
+        let snap = if has_semi {
             None
+        } else {
+            Some(snapshot_prepared(model, prepared, SnapshotObjective::AffinePart)?)
         };
         let hessian = match prepared.objective() {
-            Some(o) => objective_terms(prepared.kind(), prepared, o.expr, prepared.variables())?.2,
+            Some(o) => {
+                objective_terms(
+                    prepared.signature().objective_class(),
+                    prepared,
+                    o.expr,
+                    prepared.variables(),
+                )?
+                .2
+            }
             None => Vec::new(),
         };
         self.state = Some(State { live: Some(live), meta, snap, hessian });
@@ -101,20 +106,31 @@ impl HighsPersistent {
     /// solve.
     fn solve_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &HighsOptions,
     ) -> Result<SolverResult, SolverError> {
         let mut updated = false;
-        if matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP | ModelKind::QP)
-            && let Some(st) = self.state.as_mut()
+        if let Some(st) = self.state.as_mut()
             && let Some(base) = st.snap.as_ref()
         {
-            let snap = refresh_snapshot(model, prepared, self.preparation.change(), base)?;
+            let snap = refresh_snapshot(
+                model,
+                prepared,
+                self.preparation.change(),
+                base,
+                SnapshotObjective::AffinePart,
+            )?;
             let hessian = if self.preparation.change().contains(ParameterTarget::Objective) {
                 match prepared.objective() {
                     Some(o) => Cow::Owned(
-                        objective_terms(prepared.kind(), prepared, o.expr, prepared.variables())?.2,
+                        objective_terms(
+                            prepared.signature().objective_class(),
+                            prepared,
+                            o.expr,
+                            prepared.variables(),
+                        )?
+                        .2,
                     ),
                     None => Cow::Owned(Vec::new()),
                 }
@@ -191,20 +207,23 @@ impl Solver for HighsPersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&crate::Highs, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        NAME
+        Highs::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &HighsOptions,
+    ) -> Result<SolverResult, SolverError> {
         let profile = oximo_solver::Solver::profile(&crate::Highs, opts);
-        let prepared =
-            self.preparation.prepare_checked(model, &profile, || reject_unsupported(model))?;
+        let prepared = self.preparation.prepare_checked(model, &profile)?;
         match self.solve_resident(model, &prepared, opts) {
             Ok(result) => {
                 self.preparation.commit();
@@ -228,7 +247,7 @@ mod tests {
 
     #[test]
     fn qp_hessian_updates_and_empty_hessian_rebuild() {
-        let m = Model::new("resident Hessian");
+        let m = Model::untyped("resident Hessian");
 
         param!(m, p = 1.0);
         variable!(m,0.0<=x<=4.0);
@@ -247,7 +266,7 @@ mod tests {
 
     #[test]
     fn rejected_models_keep_the_resident_instance() {
-        let rejected = Model::new("unsupported");
+        let rejected = Model::untyped("unsupported");
         variable!(rejected, z);
         objective!(rejected, Min, z.tan());
         let opts = HighsOptions::default();
@@ -257,7 +276,7 @@ mod tests {
         assert!(matches!(error, oximo_solver::SolverError::IncompatibleModel(_)));
         assert!(solver.state.is_none());
 
-        let model = Model::new("retained");
+        let model = Model::untyped("retained");
         variable!(model, 1.0 <= x <= 3.0);
         objective!(model, Min, x);
         assert!(solver.solve(&model, &opts).unwrap().has_solution());
@@ -271,7 +290,7 @@ mod tests {
 
     #[test]
     fn persistent_parameter_snapshots_refresh_on_native_reuse() {
-        let model = Model::new("resident parameter snapshots");
+        let model = Model::untyped("resident parameter snapshots");
         param!(model, p = 2.0);
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 3.0);
@@ -311,7 +330,7 @@ mod tests {
 
     #[test]
     fn persistent_matches_cold_solve_on_objective_sweep() {
-        let m = Model::new("pricing");
+        let m = Model::untyped("pricing");
         param!(m, p1 = 0.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -343,7 +362,7 @@ mod tests {
     /// the cold solve.
     #[test]
     fn persistent_rebuilds_on_constraint_rhs_change() {
-        let m = Model::new("capacity");
+        let m = Model::untyped("capacity");
         param!(m, cap = 100.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -365,7 +384,7 @@ mod tests {
     /// `minimize 0`, both cold and on the warm fast path.
     #[test]
     fn persistent_feasibility_no_objective() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
         variable!(m, 0.0 <= x <= 10.0);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, c, x + y == 5.0);
@@ -383,7 +402,7 @@ mod tests {
 
     #[test]
     fn persistent_reset_then_solve_ok() {
-        let m = Model::new("pricing");
+        let m = Model::untyped("pricing");
         param!(m, p1 = 0.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -404,7 +423,7 @@ mod tests {
     #[test]
     fn persistent_semi_matches_cold_across_bound_change() {
         // s in {0} U [5, ub], forced on by s >= 3, min s -> s = 5 while ub >= 5.
-        let m = Model::new("sc_persist");
+        let m = Model::untyped("sc_persist");
         variable!(m, s <= 10.0, SemiCont(5.0));
         constraint!(m, c, s >= 3.0);
         objective!(m, Min, s);
@@ -435,7 +454,7 @@ mod tests {
 
     #[test]
     fn persistent_warm_start_not_worse_than_cold() {
-        let m = Model::new("mix");
+        let m = Model::untyped("mix");
         param!(m, bump = 0.0);
         variable!(m, p1 >= 0.0);
         variable!(m, p2 >= 0.0);
@@ -470,7 +489,7 @@ mod tests {
     }
     #[test]
     fn preflight_rejection_preserves_the_resident_model_and_update_path() {
-        let model = Model::new("retained resident");
+        let model = Model::untyped("retained resident");
         variable!(model, 1.0 <= x <= 3.0);
         objective!(model, Min, x);
 
@@ -479,7 +498,7 @@ mod tests {
         solver.solve(&model, &options).unwrap();
         assert!(solver.state.is_some());
 
-        let rejected = Model::new("unsupported resident replacement");
+        let rejected = Model::untyped("unsupported resident replacement");
         variable!(rejected, z, Integer);
         objective!(rejected, Min, z.square());
 

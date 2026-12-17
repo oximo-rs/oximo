@@ -1,0 +1,36 @@
+error[E0277]: `Highs` cannot solve `VectorAffineData`-in-`oximo::SecondOrderCone`
+ --> tests/ui/fail/highs_soc.rs:8:11
+  |
+8 |     model.add_soc_constraint("cone", [x], t);
+  |           ^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+  |
+  = help: the trait `Supports<VectorAffineData, oximo::SecondOrderCone>` is not implemented for `Highs`
+  = note: see the generated support table in the documentation of `Highs`
+  = note: or build the model with `Model::untyped` to defer the check to solve time
+  = help: `Highs` implements trait `Supports<F, S>`:
+            Supports<AnyScalarFunctionData, S>
+            Supports<IndicatorFunctionData, IndicatorSet>
+            Supports<ScalarFunctionData<Dynamic>, S>
+            Supports<ScalarFunctionData<oximo::Affine>, EqualTo>
+            Supports<ScalarFunctionData<oximo::Affine>, GreaterThan>
+            Supports<ScalarFunctionData<oximo::Affine>, LessThan>
+            Supports<ScalarFunctionData<oximo::Affine>, ObjectiveSet>
+            Supports<ScalarFunctionData<oximo::Affine>, oximo::Interval>
+            Supports<ScalarFunctionData<oximo::Constant>, S>
+            Supports<ScalarFunctionData<oximo::Quadratic>, ObjectiveSet>
+            Supports<SingleVariable, oximo::Binary>
+            Supports<SingleVariable, oximo::Integer>
+            Supports<SingleVariable, oximo::SemiContinuous>
+            Supports<SingleVariable, oximo::SemiInteger>
+            Supports<VariableVectorData, oximo::Sos1>
+            Supports<VariableVectorData, oximo::Sos2>
+            Supports<VariableVectorData, oximo::oximo_core::SpecialOrderedSet>
+note: required by a bound in `oximo::Model::<T>::add_soc_constraint`
+ --> $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | impl<T: Target> Model<T> {
+...
+  |     pub fn add_soc_constraint<'a, A: IntoAffineFunction<'a>, B: SocMember<'a>>(
+...
+  |         T: Supports<VectorAffineData, SecondOrderCone>,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::add_soc_constraint`
