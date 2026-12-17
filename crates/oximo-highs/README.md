@@ -21,7 +21,7 @@ use oximo_highs::{Highs, HighsOptions};
 use oximo_solver::{Solver, TerminationStatus};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let m = Model::new("toy");
+    let m = Model::<Highs>::new("toy");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -61,7 +61,7 @@ use oximo_core::prelude::*;
 use oximo_highs::{Highs, HighsOptions};
 use oximo_solver::{Solver, TerminationStatus};
 
-let m = Model::new("qp");
+let m = Model::<Highs>::new("qp");
 variable!(m, -10.0 <= x <= 10.0);
 variable!(m, -10.0 <= y <= 10.0);
 constraint!(m, c, x + y == 1.0);
@@ -77,8 +77,8 @@ assert_eq!(result.termination, TerminationStatus::Optimal); // x = y = 0.5, obj 
 > HiGHS does not check this condition, so supplying an indefinite
 > or incorrectly signed Hessian may lead to incorrect or non-optimal solutions.
 
-HiGHS does **not** support MIQP (integer + quadratic, returned as
-`UnsupportedKind`) or quadratic *constraints* (returned as `Nonlinear`).
+HiGHS does **not** support MIQP (integer + quadratic) or quadratic
+*constraints*; both are returned as `IncompatibleModel` before HiGHS runs.
 
 ## Options
 
