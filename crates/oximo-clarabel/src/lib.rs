@@ -16,68 +16,52 @@ pub use options::{ClarabelDirectSolve, ClarabelOptions};
 pub use persistent::ClarabelPersistent;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
-use oximo_solver::{
-    ExpressionOperator, MODEL_KINDS, PersistentSolver, Solver, SolverError, SolverProfile,
-    SolverResult,
-};
-use std::{borrow::Cow, sync::LazyLock};
+use oximo_core::ModelCore;
+use oximo_solver::{PersistentSolver, Solver, SolverError, SolverProfile, SolverResult};
+use std::borrow::Cow;
 
-/// Clarabel solver handle.
-///
-/// Clarabel is a pure-Rust interior-point solver for convex conic programs:
-/// linear programs, convex quadratic objectives, and second-order cone
-/// constraints. PSD constraints require the optional SDP feature and BLAS/LAPACK.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Clarabel;
+oximo_solver::profile! {
+    /// Clarabel solver handle.
+    ///
+    /// Clarabel is a pure-Rust interior-point solver for convex conic programs:
+    /// linear programs, convex quadratic objectives, and second-order cone
+    /// constraints. PSD constraints require the optional SDP feature and BLAS/LAPACK.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Clarabel;
 
-/// Display name for this backend; the single source for both [`Solver::name`]
-/// and the `solver_name` stamped on every [`SolverResult`].
-pub(crate) const NAME: &str = "Clarabel";
-
-/// The model kinds Clarabel can solve: continuous LP, quadratic-objective QP,
-/// and SOCP.
-/// QCP is out until convex quadratic constraints are reformulated to SOC.
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(kind, ModelKind::LP | ModelKind::QP | ModelKind::SOCP)
-        || (cfg!(feature = "sdp") && matches!(kind, ModelKind::SDP))
+    name = "Clarabel";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan] => native_if(ConeRepresentable);
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    #[cfg(feature = "sdp")]
+    SymmetricAffine in [PositiveSemidefiniteCone] => native;
+    operators = all;
 }
 
 impl Solver for Clarabel {
     type Options = ClarabelOptions;
 
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
-    fn solve(
+    fn solve_core(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &ClarabelOptions,
     ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts)
     }
 }
 
-// Clarabel options do not change its supported interfaces. Borrow the immutable
-// declaration on the solve path instead of allocating it for every check.
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Quadratic};
-
-    SolverProfile::new(NAME)
-        .with_scalar_constraints([Linear])
-        .with_scalar_objectives([Linear, Quadratic])
-        .with_soc(true)
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| supported(*kind)))
-        .with_domains([oximo_solver::VariableDomain::Real])
-        .with_operators(ExpressionOperator::ALL.iter().copied())
-        .with_psd(cfg!(feature = "sdp"))
+/// A model typed for [`Clarabel`] may be solved by its persistent handle.
+impl oximo_core::target::SolverHandle for ClarabelPersistent {
+    type Base = Clarabel;
 }
 
 impl PersistentSolver for Clarabel {

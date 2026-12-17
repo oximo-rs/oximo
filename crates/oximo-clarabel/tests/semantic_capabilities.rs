@@ -1,11 +1,11 @@
 use oximo_clarabel::{Clarabel, ClarabelOptions};
 use oximo_core::ScalarFunctionData;
 use oximo_core::prelude::*;
-use oximo_solver::{ConstraintSignature, RequirementSupport, Solver};
+use oximo_solver::{PairSignature, RequirementSupport, Solver};
 
 #[test]
 fn detected_soc_is_validated_without_changing_its_declared_quadratic_identity() {
-    let model = Model::new("detected SOC semantic validation");
+    let model = Model::untyped("detected SOC semantic validation");
 
     variable!(model, x >= 3.0);
     variable!(model, y >= 4.0);
@@ -15,7 +15,7 @@ fn detected_soc_is_validated_without_changing_its_declared_quadratic_identity() 
     objective!(model, Min, t);
 
     let options = ClarabelOptions::default();
-    let signature = ConstraintSignature::of::<ScalarFunctionData<Quadratic>, LessThan>();
+    let signature = PairSignature::of::<ScalarFunctionData<Quadratic>, LessThan>();
 
     assert_eq!(
         Clarabel.profile(&options).constraint_support(signature),
@@ -94,7 +94,7 @@ impl<'a> LowerConstraint<CustomUpper> for ScalarAffineFunction<'a> {
 #[test]
 fn explicit_opaque_and_custom_set_lowerings_validate_and_solve_in_native_coordinates() {
     use oximo_solver::PersistentSolver;
-    let model = Model::new("explicit native lowerings");
+    let model = Model::untyped("explicit native lowerings");
     variable!(model, x);
     variable!(model, y);
     objective!(model, Max, x + y);
@@ -108,17 +108,13 @@ fn explicit_opaque_and_custom_set_lowerings_validate_and_solve_in_native_coordin
     );
     let options = ClarabelOptions::default();
     assert_eq!(
-        Clarabel
-            .profile(&options)
-            .constraint_support(ConstraintSignature::of::<OpaqueData, LessThan>()),
+        Clarabel.profile(&options).constraint_support(PairSignature::of::<OpaqueData, LessThan>()),
         RequirementSupport::Unsupported
     );
     assert_eq!(
         Clarabel
             .profile(&options)
-            .constraint_support(
-                ConstraintSignature::of::<ScalarFunctionData<Affine>, CustomUpper>()
-            ),
+            .constraint_support(PairSignature::of::<ScalarFunctionData<Affine>, CustomUpper>()),
         RequirementSupport::Unsupported
     );
     assert!(Clarabel.validate_model(&model, &options).is_supported());
@@ -162,7 +158,7 @@ fn explicit_opaque_and_custom_set_lowerings_validate_and_solve_in_native_coordin
 
 #[test]
 fn explicitly_lowered_opaque_quadratic_can_use_native_soc_detection() {
-    let model = Model::new("opaque SOC lowering");
+    let model = Model::untyped("opaque SOC lowering");
     variable!(model, x >= 3.0);
     variable!(model, y >= 4.0);
     variable!(model, t >= 0.0);
@@ -182,7 +178,7 @@ fn explicitly_lowered_opaque_quadratic_can_use_native_soc_detection() {
 #[test]
 fn soc_detection_uses_the_selected_native_row_for_a_custom_source_set() {
     use oximo_solver::PersistentSolver;
-    let model = Model::new("custom set SOC lowering");
+    let model = Model::untyped("custom set SOC lowering");
 
     param!(model, scale = 1.0);
     variable!(model, x >= 3.0);
@@ -204,7 +200,8 @@ fn soc_detection_uses_the_selected_native_row_for_a_custom_source_set() {
     for value in [1.0_f64, 4.0] {
         scale.set_param_value(value).unwrap();
 
-        assert_eq!(model.kind(), ModelKind::SOCP);
+        assert!(model.signature().is_second_order_conic());
+        assert!(!model.signature().has_discrete_variables());
         assert!(Clarabel.profile(&options).check_model(&model).is_confirmed());
         assert!(Clarabel.validate_model(&model, &options).is_confirmed());
         assert!(persistent.validate_model(&model, &options).is_confirmed());
