@@ -2,7 +2,7 @@
 
 BARON (Branch-And-Reduce Optimization Navigator) backend for [oximo](https://github.com/oximo-rs/oximo).
 
-Writes an oximo `Model` to a temporary `.bar` file, invokes the BARON executable via `std::process::Command`, and parses the solution from BARON's times (`tim.lst`) and results (`res.lst`) files. Supports `LP`, `MILP`, `QP`, `MIQP`, `NLP`, and `MINLP` model kinds.
+Writes an oximo `Model` to a temporary `.bar` file, invokes the BARON executable via `std::process::Command`, and parses the solution from BARON's times (`tim.lst`) and results (`res.lst`) files. The documentation of the `Baron` type lists every supported function-in-set pair and operator, generated from its profile.
 
 [BARON](https://minlp.com/baron-solver) is a global optimizer for nonconvex MINLP.
 
@@ -34,7 +34,7 @@ oximo = { version = "0.7.0", features = ["baron"] }
 use oximo::prelude::*;
 use oximo::solvers::Baron;
 
-let m = Model::new("box");
+let m = Model::<Baron>::new("box");
 variable!(m, 0.1 <= x <= 10.0);
 variable!(m, 0.1 <= y <= 10.0);
 
@@ -83,10 +83,10 @@ instead of relaxing its expression term by term. Pass a model-bound
 handles to [`BaronOptions::convex_equations`]:
 
 ```rust,no_run
-use oximo_baron::BaronOptions;
+use oximo_baron::{Baron, BaronOptions};
 use oximo_core::prelude::*;
 
-let m = Model::new("convex_hint");
+let m = Model::<Baron>::new("convex_hint");
 variable!(m, -1.0 <= x <= 1.0);
 variable!(m, -1.0 <= y <= 1.0);
 constraint!(m, disk, x.powi(2) + y.powi(2) <= 1.0);

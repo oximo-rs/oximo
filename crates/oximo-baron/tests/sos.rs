@@ -4,7 +4,7 @@ use oximo_solver::{Requirement, Solver, SolverError};
 
 #[test]
 fn baron_rejects_sos_constraints_before_launching_executable() {
-    let model = Model::new("baron_sos");
+    let model = Model::untyped("baron_sos");
     variable!(model, x);
     variable!(model, y);
     objective!(model, Feasibility);
@@ -15,7 +15,7 @@ fn baron_rejects_sos_constraints_before_launching_executable() {
         matches!(
             &error,
             SolverError::IncompatibleModel(report) if report.errors.len() == 1
-                && report.errors[0].requirement == Requirement::Sos(SosType::Sos1)
+                && report.errors[0].requirement == Requirement::sos(SosType::Sos1)
                 && report.errors[0].constraint() == Some(choice.id())
         ),
         "{error}"
