@@ -1,6 +1,6 @@
 use oximo_gdp::prelude::*;
 fn main() {
-    let m=Model::new("compile");
+    let m=Model::untyped("compile");
     variable!(m, 0.0<=x[i in 0..2, j in 0..2]<=4.0);
     boolean_variable!(m, y[i in 0..2, j in 0..2]);
     let rows=disjunct_constraint!(m,y[i,j],row[i in 0..2,j in 0..2],x[i,j].square()<=2.0);

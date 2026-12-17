@@ -12,7 +12,7 @@ fn tree(
     width: usize,
     mixed: bool,
 ) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("Hull benchmark");
+    let model = Model::untyped("Hull benchmark");
 
     let mut options = GdpReformulationOptions::new(Hull::default());
     for group in 0..groups {
@@ -39,7 +39,7 @@ fn tree(
 }
 
 fn distinct_coordinates(width: usize) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("one coordinate per branch");
+    let model = Model::untyped("one coordinate per branch");
 
     let branches: Vec<_> = (0..width)
         .map(|i| {
@@ -54,7 +54,7 @@ fn distinct_coordinates(width: usize) -> (Model, GdpReformulationOptions) {
 }
 
 fn shared(rows: usize) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("shared Hull DAG");
+    let model = Model::untyped("shared Hull DAG");
 
     variable!(model, 0.0 <= x <= 1.0);
     let mut body = x.into_dynamic();
@@ -69,7 +69,7 @@ fn shared(rows: usize) -> (Model, GdpReformulationOptions) {
 }
 
 fn inclusive(width: usize) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("enumerated Hull");
+    let model = Model::untyped("enumerated Hull");
 
     variable!(model, 0.0 <= x <= 10.0);
     let branches: Vec<_> = (0..width)
@@ -89,7 +89,7 @@ fn inclusive(width: usize) -> (Model, GdpReformulationOptions) {
 }
 
 fn nested_inclusive(groups: usize) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("inclusive ancestors with exclusive children");
+    let model = Model::untyped("inclusive ancestors with exclusive children");
 
     for group in 0..groups {
         let x = model.__var(format!("x{group}")).bounds(0.0, 10.0).build();
@@ -115,7 +115,7 @@ fn nested_inclusive(groups: usize) -> (Model, GdpReformulationOptions) {
 }
 
 fn inclusive_depth(depth: usize) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("nested inclusive expansion");
+    let model = Model::untyped("nested inclusive expansion");
 
     variable!(model, -2.0 <= x <= 4.0);
     let mut parent = None;
@@ -144,7 +144,7 @@ fn quadratic(
     form: &str,
     nested: bool,
 ) -> (Model, GdpReformulationOptions) {
-    let model = Model::new("quadratic Hull forms");
+    let model = Model::untyped("quadratic Hull forms");
     let mut inner = Vec::new();
 
     for group in 0..groups {

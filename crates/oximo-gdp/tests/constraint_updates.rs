@@ -3,7 +3,7 @@ use oximo_gdp::prelude::*;
 #[test]
 fn supporting_global_rows_reject_edits_without_mutation() {
     for method in [GdpMethod::from(BigM::default()), GdpMethod::from(Hull::default())] {
-        let model = Model::new("global row dependencies");
+        let model = Model::untyped("global row dependencies");
         variable!(model, 0.0 <= x <= 1000.0);
         let cap = constraint!(model, cap, x <= 10.0);
         boolean_variable!(model, active);
@@ -41,7 +41,7 @@ fn supporting_global_rows_reject_edits_without_mutation() {
 #[test]
 fn global_row_locks_follow_actual_support_and_are_isolated_from_source_copies() {
     for tighten in [false, true] {
-        let source = Model::new("global row lock scope");
+        let source = Model::untyped("global row lock scope");
         variable!(source, 0.0 <= x <= 1000.0);
         variable!(source, 0.0 <= z <= 1000.0);
         let cap = constraint!(source, cap, x <= 10.0);
@@ -88,7 +88,7 @@ fn global_row_locks_follow_actual_support_and_are_isolated_from_source_copies() 
 
 #[test]
 fn failed_reformulation_does_not_lock_supporting_global_rows() {
-    let model = Model::new("failed GDP row lock transaction");
+    let model = Model::untyped("failed GDP row lock transaction");
 
     variable!(model, 0.0 <= x <= 1000.0);
     let cap = constraint!(model, cap, x <= 10.0);
@@ -106,7 +106,7 @@ fn failed_reformulation_does_not_lock_supporting_global_rows() {
 
 #[test]
 fn incremental_reformulations_preserve_earlier_global_row_locks() {
-    let model = Model::new("incremental global row dependencies");
+    let model = Model::untyped("incremental global row dependencies");
     variable!(model, 0.0 <= x <= 1000.0);
     variable!(model, 0.0 <= y <= 1000.0);
     let x_cap = constraint!(model, x_cap, x <= 10.0);

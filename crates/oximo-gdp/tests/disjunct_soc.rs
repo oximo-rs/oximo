@@ -9,10 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oximo_expr::evaluate;
 use oximo_gdp::prelude::*;
-use oximo_solver::{
-    ConstraintSignature, Requirement, RequirementSupport, Solver, SolverError, SolverProfile,
-    SolverResult,
-};
+use oximo_solver::{Solver, SolverError, SolverProfile, SolverResult};
 
 const TOLERANCE: f64 = 1e-8;
 
@@ -127,7 +124,7 @@ fn assert_exact_on_grid(model: &Model, report: &GdpReformulationReport, name: &s
 fn hull_of_disjunct_cones_is_exact_at_integer_points() {
     for reference in [None, Some(0.5)] {
         for form in [None, Some(HullConeForm::Explicit), Some(HullConeForm::Algebraic)] {
-            let model = Model::new("disks");
+            let model = Model::untyped("disks");
             let (x, y, ..) = disks(&model);
             let hull = form.map_or_else(Hull::default, |form| {
                 Hull::default().with_quadratic(HullQuadratic::Conic(form))
@@ -177,7 +174,7 @@ fn hull_of_disjunct_cones_is_exact_at_integer_points() {
 
 #[test]
 fn hull_cone_is_the_perspective_closure_at_fractional_points() {
-    let model = Model::new("fractional cone");
+    let model = Model::untyped("fractional cone");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -2.0 <= t <= 2.0);
     boolean_variable!(model, a);
@@ -216,7 +213,7 @@ fn hull_cone_is_the_perspective_closure_at_fractional_points() {
 
 #[test]
 fn algebraic_cones_keep_head_signs() {
-    let model = Model::new("signed head");
+    let model = Model::untyped("signed head");
     variable!(model, -3.0 <= x <= 3.0);
     variable!(model, -3.0 <= t <= 3.0);
     boolean_variable!(model, a);
@@ -235,7 +232,7 @@ fn algebraic_cones_keep_head_signs() {
 #[test]
 fn hull_cones_are_exact_in_nested_and_enumerated_trees() {
     for enumerate in [false, true] {
-        let model = Model::new("nested cones");
+        let model = Model::untyped("nested cones");
         variable!(model, -3.0 <= x <= 3.0);
         variable!(model, -3.0 <= y <= 3.0);
         let inner_a = disjunct!(model, inner_a, |d| {
@@ -291,7 +288,7 @@ fn hull_cones_are_exact_in_nested_and_enumerated_trees() {
 
 #[test]
 fn big_m_relaxes_cones_conically() {
-    let model = Model::new("Big-M disks");
+    let model = Model::untyped("Big-M disks");
     disks(&model);
     let report = model.reformulate_gdp(BigM::default()).unwrap();
 
@@ -310,7 +307,7 @@ fn big_m_relaxes_cones_conically() {
 
 #[test]
 fn big_m_cones_need_a_head_bounded_below() {
-    let model = Model::new("free cone head");
+    let model = Model::untyped("free cone head");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, t);
     let a = disjunct!(model, a, |d| {
@@ -334,7 +331,7 @@ fn big_m_cones_need_a_head_bounded_below() {
 #[test]
 fn big_m_cones_are_exact_with_estimated_and_explicit_m() {
     for explicit in [None, Some(9.0)] {
-        let model = Model::new("Big-M cone overrides");
+        let model = Model::untyped("Big-M cone overrides");
         variable!(model, -2.0 <= x <= 2.0);
         variable!(model, -5.0 <= t <= 10.0);
         let mut cone = None;
@@ -375,7 +372,7 @@ fn big_m_cones_are_exact_with_estimated_and_explicit_m() {
 
 #[test]
 fn big_m_overrides_under_hull_parent_cover_the_source_as_written() {
-    let model = Model::new("selector in overridden sources");
+    let model = Model::untyped("selector in overridden sources");
     variable!(model, -1.0 <= x <= 1.0);
     variable!(model, 0.0 <= t <= 3.0);
     boolean_variable!(model, outer);
@@ -417,7 +414,7 @@ fn big_m_overrides_under_hull_parent_cover_the_source_as_written() {
 
 #[test]
 fn big_m_override_rejects_foreign_and_negative_values() {
-    let first = Model::new("first");
+    let first = Model::untyped("first");
     variable!(first, x);
     let mut handle = None;
     disjunct!(first, a, |d| {
@@ -425,7 +422,7 @@ fn big_m_override_rejects_foreign_and_negative_values() {
     });
     let handle = handle.unwrap();
 
-    let second = Model::new("second");
+    let second = Model::untyped("second");
     let options = GdpReformulationOptions::new(BigM::default()).with_soc_big_m(handle, 1.0);
     assert_eq!(second.plan_gdp(options).unwrap_err(), GdpError::ForeignHandle("conditional cone"));
     let options = GdpReformulationOptions::new(BigM::default()).with_soc_big_m(handle, -1.0);
@@ -434,7 +431,7 @@ fn big_m_override_rejects_foreign_and_negative_values() {
 
 #[test]
 fn hull_cones_stay_cones_under_a_big_m_parent() {
-    let model = Model::new("cone child of Big-M");
+    let model = Model::untyped("cone child of Big-M");
     variable!(model, -3.0 <= x <= 3.0);
     variable!(model, -3.0 <= y <= 3.0);
     let parent = disjunct!(model, parent, |_d| {});
@@ -475,7 +472,7 @@ fn hull_cones_stay_cones_under_a_big_m_parent() {
 
 #[test]
 fn active_selectors_in_cone_components_become_constants() {
-    let model = Model::new("selector in a cone");
+    let model = Model::untyped("selector in a cone");
     variable!(model, -2.0 <= x <= 2.0);
     boolean_variable!(model, a);
     a.context().add_soc_constraint("c", [x], a.binary());
@@ -496,7 +493,7 @@ fn active_selectors_in_cone_components_become_constants() {
 
 #[test]
 fn sealed_disjuncts_reject_cones_and_pending_cones_are_planned_later() {
-    let model = Model::new("sealed cones");
+    let model = Model::untyped("sealed cones");
     variable!(model, -1.0 <= x <= 1.0);
     variable!(model, -1.0 <= t <= 1.0);
     let a = disjunct!(model, a, |d| {
@@ -518,7 +515,7 @@ fn sealed_disjuncts_reject_cones_and_pending_cones_are_planned_later() {
     }));
     assert!(duplicate.is_err());
 
-    let model = Model::new("incremental cones");
+    let model = Model::untyped("incremental cones");
     variable!(model, -1.0 <= x <= 1.0);
     disjunct!(model, a, |d| {
         soc_constraint!(d, [x] <= 1.0);
@@ -538,7 +535,7 @@ fn sealed_disjuncts_reject_cones_and_pending_cones_are_planned_later() {
 
 #[test]
 fn disjunct_cones_display_with_their_indicator_and_state() {
-    let model = Model::new("cone display");
+    let model = Model::untyped("cone display");
     variable!(model, x);
     variable!(model, t);
     disjunct!(model, a, |d| {
@@ -572,26 +569,20 @@ impl Solver for ConeProfile {
     }
 
     fn profile(&self, (): &()) -> std::borrow::Cow<'_, SolverProfile> {
-        let support = |enabled| {
-            if enabled { RequirementSupport::Supported } else { RequirementSupport::Unsupported }
-        };
-        let standard = ConstraintSignature::of::<
-            oximo_gdp::core::VectorAffineData,
-            oximo_gdp::core::SecondOrderCone,
-        >();
-        let rotated = ConstraintSignature::of::<
-            oximo_gdp::core::VectorAffineData,
-            oximo_gdp::core::RotatedSecondOrderCone,
-        >();
-        std::borrow::Cow::Owned(
-            SolverProfile::new(self.name())
-                .with_soc(true)
-                .with_support(Requirement::Constraint(standard), support(self.soc))
-                .with_support(Requirement::Constraint(rotated), support(self.rotated)),
-        )
+        use oximo_gdp::core::target::RouteKind;
+        use oximo_gdp::core::{RotatedSecondOrderCone, SecondOrderCone, VectorAffineData};
+        let mut profile = SolverProfile::new(self.name());
+        if self.soc {
+            profile = profile.with_pair::<VectorAffineData, SecondOrderCone>(RouteKind::Native);
+        }
+        if self.rotated {
+            profile =
+                profile.with_pair::<VectorAffineData, RotatedSecondOrderCone>(RouteKind::Native);
+        }
+        std::borrow::Cow::Owned(profile)
     }
 
-    fn solve(&mut self, model: &Model, (): &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, (): &()) -> Result<SolverResult, SolverError> {
         model.ensure_gdp_reformulated()?;
         self.heads.extend(model.soc_constraints().iter().map(oximo_gdp::core::SocConstraint::kind));
         Ok(SolverResult { model_id: model.id(), ..SolverResult::default() })
@@ -603,7 +594,7 @@ fn cones_follow_the_backend_cone_support_exactly() {
     for (soc, rotated) in [(true, true), (true, false), (false, true), (false, false)] {
         for method in ["hull", "big-m", "mixed"] {
             let name = format!("soc={soc} rotated={rotated} {method}");
-            let model = Model::new("cone support");
+            let model = Model::untyped("cone support");
             disks(&model);
             variable!(model, -2.0 <= z <= 2.0);
             let c = disjunct!(model, c, |d| {
@@ -672,7 +663,7 @@ fn cones_follow_the_backend_cone_support_exactly() {
 fn cone_output_is_public_and_lowers_big_m_cones() {
     for method in [GdpMethod::from(BigM::default()), Hull::default().into()] {
         for output in [GdpConeOutput::Standard, GdpConeOutput::Rotated, GdpConeOutput::Algebraic] {
-            let model = Model::new("cone output");
+            let model = Model::untyped("cone output");
             disks(&model);
             let options = GdpReformulationOptions::new(method).with_cone_output(output);
             assert_eq!(options.cone_output(), output);
@@ -691,7 +682,7 @@ fn cone_output_is_public_and_lowers_big_m_cones() {
 
 #[test]
 fn gdp_solver_keeps_a_requested_cone_output_the_backend_accepts() {
-    let model = Model::new("requested output");
+    let model = Model::untyped("requested output");
     disks(&model);
     let options =
         GdpReformulationOptions::new(Hull::default()).with_cone_output(GdpConeOutput::Standard);
@@ -699,7 +690,7 @@ fn gdp_solver_keeps_a_requested_cone_output_the_backend_accepts() {
     solver.solve(&model, &()).unwrap();
     assert_eq!(solver.into_inner().heads, [SocKind::Standard; 2]);
 
-    let model = Model::new("overridden output");
+    let model = Model::untyped("overridden output");
     disks(&model);
     let options =
         GdpReformulationOptions::new(Hull::default()).with_cone_output(GdpConeOutput::Standard);
@@ -710,7 +701,7 @@ fn gdp_solver_keeps_a_requested_cone_output_the_backend_accepts() {
 
 #[test]
 fn rotated_big_m_merges_cancelling_head_terms() {
-    let model = Model::new("cancelling heads");
+    let model = Model::untyped("cancelling heads");
     variable!(model, 0.0 <= x <= 2.0);
     variable!(model, -1.0 <= w <= 1.0);
     let a = disjunct!(model, a, |d| {
@@ -729,7 +720,7 @@ fn rotated_big_m_merges_cancelling_head_terms() {
 #[test]
 fn algebraic_big_m_cones_keep_active_cone_with_large_m() {
     for nested in [false, true] {
-        let model = Model::new("large M algebraic cone");
+        let model = Model::untyped("large M algebraic cone");
         variable!(model, -1.0 <= x <= 1.0);
         variable!(model, -1e6 <= t <= 1.0);
         boolean_variable!(model, a);
@@ -764,7 +755,7 @@ fn algebraic_big_m_cones_keep_active_cone_with_large_m() {
 fn algebraic_cone_output_does_not_depend_on_call_order() {
     let explicit = Hull::default().with_quadratic(HullQuadratic::Conic(HullConeForm::Explicit));
     for later_method in [false, true] {
-        let model = Model::new("later method");
+        let model = Model::untyped("later method");
         disks(&model);
         let disks = model.disjunction_handle("_gdp0").unwrap();
         let mut options = GdpReformulationOptions::new(Hull::default())
@@ -777,7 +768,7 @@ fn algebraic_cone_output_does_not_depend_on_call_order() {
         assert_exact_on_grid(&model, &report, "algebraic");
     }
 
-    let model = Model::new("output changed back");
+    let model = Model::untyped("output changed back");
     disks(&model);
     let options = GdpReformulationOptions::new(explicit)
         .with_cone_output(GdpConeOutput::Algebraic)
@@ -789,7 +780,7 @@ fn algebraic_cone_output_does_not_depend_on_call_order() {
 
 #[test]
 fn source_cone_selector_terms_cancel_exactly() {
-    let model = Model::new("cancelling selectors in a cone");
+    let model = Model::untyped("cancelling selectors in a cone");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, 0.0 <= t <= 2.0);
     boolean_variable!(model, a);
@@ -822,7 +813,7 @@ fn source_cone_selector_terms_cancel_exactly() {
 #[test]
 fn conic_big_m_covers_extreme_member_radii() {
     for radius in [1e200, 1e-200] {
-        let model = Model::new("extreme radius");
+        let model = Model::untyped("extreme radius");
         variable!(model, -radius <= x <= radius);
         variable!(model, 0.0 <= t <= 1.0);
         let a = disjunct!(model, a, |d| {
@@ -840,7 +831,7 @@ fn conic_big_m_covers_extreme_member_radii() {
 
 #[test]
 fn head_copies_inside_hull_stages_have_finite_bounds() {
-    let model = Model::new("head copy under enumeration");
+    let model = Model::untyped("head copy under enumeration");
     variable!(model, -1.0 <= x <= 1.0);
     variable!(model, 0.0 <= t <= 1.0);
     boolean_variable!(model, top);
@@ -904,7 +895,7 @@ fn head_copies_inside_hull_stages_have_finite_bounds() {
 
 #[test]
 fn hull_cone_reference_shifts_cancel_exactly() {
-    let model = Model::new("cone reference shifts");
+    let model = Model::untyped("cone reference shifts");
     variable!(model, 1e16 <= x <= 1e16 + 4.0);
     variable!(model, 1e16 <= y <= 1e16 + 4.0);
     variable!(model, 0.0 <= t <= 1.0);

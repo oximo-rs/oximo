@@ -3,12 +3,13 @@
 use super::plan::{Linear, PlanBuilder, standard_cone};
 use super::{BigMValues, GdpError, GdpMethod, GdpReformulationOptions, Overrides};
 use crate::bounds::{BoundError, BoundScopes, Bounder, Bounds, PropagationScratch};
+use oximo_core::ModelCore;
 use oximo_core::gdp::{
     BigMOrigin, BigMSide, BooleanId, BooleanRecord, BoundSide, DisjunctConstraintId,
     DisjunctSocConstraintId, DisjunctionId, DisjunctionKind, GdpBigMTerm, GdpDisjunctionArtifacts,
     GdpMethodKind, GdpPendingStarts, GdpRowArtifacts, GdpSnapshot, GdpSocArtifacts,
 };
-use oximo_core::{ExprId, Model, SocHead, VarId};
+use oximo_core::{ExprId, SocHead, VarId};
 use oximo_expr::{SignedExpr, extract_linear, split_linear};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -488,7 +489,7 @@ impl PlanBuilder {
     )]
     pub(super) fn plan_big_m(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         options: &GdpReformulationOptions,
         data: &GdpSnapshot,
         starts: GdpPendingStarts,
@@ -668,7 +669,7 @@ impl PlanBuilder {
 
     pub(super) fn plan_disjunctions(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &GdpSnapshot,
         disjunction_start: usize,
     ) -> Result<(), GdpError> {

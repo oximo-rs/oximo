@@ -92,7 +92,7 @@ fn lift_with(
 
 #[test]
 fn flat_hull_is_affine_and_preserves_integer_feasibility() {
-    let model = Model::new("flat Hull");
+    let model = Model::untyped("flat Hull");
 
     variable!(model, -5.0 <= x <= 10.0);
     let a = disjunct!(model, a, |d| {
@@ -129,7 +129,7 @@ fn flat_hull_is_affine_and_preserves_integer_feasibility() {
 
 #[test]
 fn hull_preserves_the_domain_and_feasibility_of_a_shifted_square_root() {
-    let model = Model::new("shifted square root Hull");
+    let model = Model::untyped("shifted square root Hull");
     variable!(model, 0.0 <= x <= 2.0);
     let inside = disjunct!(model, inside, |d| {
         constraint!(d, (x - 1.0).square().sqrt() <= 0.5);
@@ -155,7 +155,7 @@ fn nested_and_mixed_hull_preserve_integer_feasibility_in_both_orders() {
     for inner_first in [false, true] {
         for parent_hull in [false, true] {
             for child_hull in [false, true] {
-                let model = Model::new("nested mixed");
+                let model = Model::untyped("nested mixed");
 
                 variable!(model, -2.0 <= x <= 10.0);
                 boolean_variable!(model, a);
@@ -218,7 +218,7 @@ fn nested_and_mixed_hull_preserve_integer_feasibility_in_both_orders() {
 
 #[test]
 fn paper_nested_links_use_parent_copies() {
-    let model = Model::new("paper equation 18");
+    let model = Model::untyped("paper equation 18");
 
     variable!(model, 1.0 <= x <= 9.0);
     variable!(model, 1.0 <= z <= 6.0);
@@ -276,7 +276,7 @@ fn paper_nested_links_use_parent_copies() {
 #[test]
 fn nonlinear_perspectives_and_explicit_references_are_exact_at_integer_points() {
     for shifted in [false, true] {
-        let model = Model::new("nonlinear Hull");
+        let model = Model::untyped("nonlinear Hull");
 
         variable!(model, 1.0 <= x <= 4.0);
         boolean_variable!(model, a);
@@ -307,7 +307,7 @@ fn nonlinear_perspectives_and_explicit_references_are_exact_at_integer_points() 
 
 #[test]
 fn inclusive_enumeration_preserves_simultaneous_selection() {
-    let model = Model::new("inclusive patterns");
+    let model = Model::untyped("inclusive patterns");
 
     variable!(model, -2.0 <= x <= 10.0);
     let a = disjunct!(model, a, |d| {
@@ -346,7 +346,7 @@ fn inclusive_enumeration_preserves_simultaneous_selection() {
 #[test]
 fn hull_validation_is_atomic_in_place_and_on_copy() {
     for case in 0..5 {
-        let model = Model::new("invalid Hull");
+        let model = Model::untyped("invalid Hull");
 
         let x = if case == 0 {
             model.__var("x").build()
@@ -397,7 +397,7 @@ fn hull_validation_is_atomic_in_place_and_on_copy() {
 fn inclusive_ancestor_recombines_nested_selectors_and_copies() {
     for nonlinear in [false, true] {
         for outer_hull in [false, true] {
-            let model = Model::new("nested inclusive");
+            let model = Model::untyped("nested inclusive");
 
             variable!(model, 0.0 <= x <= 6.0);
             boolean_variable!(model, a);
@@ -467,7 +467,7 @@ fn inclusive_ancestor_recombines_nested_selectors_and_copies() {
 
 #[test]
 fn nonlinear_fractional_perspective_matches_formula_and_ranges() {
-    let model = Model::new("fractional perspective");
+    let model = Model::untyped("fractional perspective");
 
     variable!(model, -2.0 <= x <= 2.0);
     boolean_variable!(model, a);
@@ -495,7 +495,7 @@ fn nonlinear_fractional_perspective_matches_formula_and_ranges() {
 
 #[test]
 fn copy_lifecycle_and_unconditional_tightening_remain_atomic() {
-    let model = Model::new("copy and tight bounds");
+    let model = Model::untyped("copy and tight bounds");
 
     variable!(model, x);
     constraint!(model, -2.0 <= x <= 5.0);
@@ -532,7 +532,7 @@ fn deep_exclusive_trees_generate_linear_size_on_a_small_stack() {
     std::thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(|| {
-            let model = Model::new("deep Hull");
+            let model = Model::untyped("deep Hull");
 
             variable!(model, 0.0 <= x <= 10.0);
             let mut parent = None;
@@ -560,7 +560,7 @@ fn deep_exclusive_trees_generate_linear_size_on_a_small_stack() {
 
 #[test]
 fn numeric_selectors_preserve_own_ancestor_sibling_and_unrelated_values() {
-    let model = Model::new("numeric selectors");
+    let model = Model::untyped("numeric selectors");
 
     let x = model.__var("x").domain(Domain::Integer).bounds(-1.0, 2.0).build();
     boolean_variable!(model, a);
@@ -614,7 +614,7 @@ fn numeric_selectors_preserve_own_ancestor_sibling_and_unrelated_values() {
 
 #[test]
 fn shifted_negative_nonlinear_equalities_are_exact_at_integer_points() {
-    let model = Model::new("negative equality");
+    let model = Model::untyped("negative equality");
 
     variable!(model, -2.0 <= x <= 4.0);
     boolean_variable!(model, active);
@@ -639,7 +639,7 @@ fn shifted_negative_nonlinear_equalities_are_exact_at_integer_points() {
 
 #[test]
 fn independent_big_m_trees_retain_hierarchical_estimates_beside_hull() {
-    let model = Model::new("mixed forest");
+    let model = Model::untyped("mixed forest");
 
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, parent);
@@ -678,7 +678,7 @@ fn independent_big_m_trees_retain_hierarchical_estimates_beside_hull() {
 
 #[test]
 fn nonlinear_parameter_snapshots_and_clone_locks_are_isolated() {
-    let model = Model::new("Hull parameter snapshot");
+    let model = Model::untyped("Hull parameter snapshot");
 
     variable!(model, -1.0 <= x <= 2.0);
     param!(model, coefficient = 2.0);
@@ -718,9 +718,9 @@ fn nonlinear_parameter_snapshots_and_clone_locks_are_isolated() {
 
 #[test]
 fn invalid_reference_handles_and_coordinates_do_not_mutate_the_model() {
-    let model = Model::new("invalid references");
+    let model = Model::untyped("invalid references");
 
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
 
     variable!(model, -1.0 <= x <= 2.0);
     variable!(foreign, z);
@@ -746,7 +746,7 @@ fn invalid_reference_handles_and_coordinates_do_not_mutate_the_model() {
 
 #[test]
 fn standalone_parents_leave_physical_variables_free_when_inactive() {
-    let model = Model::new("standalone nested on/off Hull");
+    let model = Model::untyped("standalone nested on/off Hull");
 
     variable!(model, 1.0 <= x <= 4.0);
     boolean_variable!(model, parent);
@@ -779,7 +779,7 @@ fn standalone_parents_leave_physical_variables_free_when_inactive() {
 
 #[test]
 fn enumeration_uses_zero_references_for_local_descendants() {
-    let model = Model::new("local references in three levels");
+    let model = Model::untyped("local references in three levels");
 
     variable!(model, 0.0 <= x <= 8.0);
     boolean_variable!(model, parent);
@@ -855,7 +855,7 @@ fn enumeration_uses_zero_references_for_local_descendants() {
 #[test]
 fn reference_shifts_must_preserve_small_active_row_bounds_atomically() {
     for side in [BoundSide::Lower, BoundSide::Upper] {
-        let model = Model::new("row reference cancellation");
+        let model = Model::untyped("row reference cancellation");
 
         variable!(model, -1e16 <= x <= 1e16);
         boolean_variable!(model, active);
@@ -906,7 +906,7 @@ fn rounded_reference_products_are_rejected_atomically_on_both_sides_and_equaliti
     ] {
         for scope in 0..3 {
             for kind in 0..3 {
-                let model = Model::new("rounded reference product");
+                let model = Model::untyped("rounded reference product");
 
                 variable!(model, -2.0 <= x <= 2.0);
                 boolean_variable!(model, active);
@@ -994,7 +994,7 @@ fn rounded_reference_products_are_rejected_atomically_on_both_sides_and_equaliti
 #[test]
 fn row_recovery_checks_equalities_ranges_constants_and_negative_coefficients() {
     for kind in 0..4 {
-        let model = Model::new("reference recovery variants");
+        let model = Model::untyped("reference recovery variants");
 
         variable!(model, -1e16 <= x <= 1e16);
         boolean_variable!(model, active);
@@ -1030,7 +1030,7 @@ fn row_recovery_checks_equalities_ranges_constants_and_negative_coefficients() {
 
 #[test]
 fn row_recovery_rejects_lost_nonlinear_corrections_and_accepts_a_safe_shift() {
-    let model = Model::new("large nonlinear perspective correction");
+    let model = Model::untyped("large nonlinear perspective correction");
 
     variable!(model, -100.0 <= x <= 0.0);
     boolean_variable!(model, active);
@@ -1060,7 +1060,7 @@ fn row_recovery_rejects_lost_nonlinear_corrections_and_accepts_a_safe_shift() {
 
 #[test]
 fn row_recovery_preserves_representable_and_cancelling_reference_offsets() {
-    let model = Model::new("representable bound");
+    let model = Model::untyped("representable bound");
 
     variable!(model, -1e16 <= x <= 1e16);
     boolean_variable!(model, active);
@@ -1080,7 +1080,7 @@ fn row_recovery_preserves_representable_and_cancelling_reference_offsets() {
         }
     }
     // Large offsets cancel exactly.
-    let model = Model::new("cancelling offsets");
+    let model = Model::untyped("cancelling offsets");
 
     variable!(model, -1e16 <= x <= 1e16);
     variable!(model, -2.0 <= z <= 2.0);
@@ -1094,7 +1094,7 @@ fn row_recovery_preserves_representable_and_cancelling_reference_offsets() {
         )
         .unwrap();
 
-    let model = Model::new("fractional offset");
+    let model = Model::untyped("fractional offset");
 
     variable!(model, -1.0 <= x <= 2.0);
     boolean_variable!(model, active);
@@ -1112,7 +1112,7 @@ fn row_recovery_preserves_representable_and_cancelling_reference_offsets() {
 
 #[test]
 fn nonlinear_local_rows_survive_exclusive_and_inclusive_ancestors_with_shifted_coordinates() {
-    let model = Model::new("typed local row scopes");
+    let model = Model::untyped("typed local row scopes");
 
     variable!(model, -1.0 <= x <= 3.0);
     boolean_variable!(model, grandparent);
@@ -1164,7 +1164,7 @@ fn nonlinear_local_rows_survive_exclusive_and_inclusive_ancestors_with_shifted_c
 
 #[test]
 fn wide_flat_group_combines_unused_copies_and_has_no_affine_rewrite_nodes() {
-    let model = Model::new("wide sparse support");
+    let model = Model::untyped("wide sparse support");
 
     variable!(model, -2.0 <= x <= 4.0);
     let branches: Vec<_> = (0..1000).map(|i| model.add_boolean(format!("b{i}"))).collect();
@@ -1199,7 +1199,7 @@ fn wide_flat_group_combines_unused_copies_and_has_no_affine_rewrite_nodes() {
 
 #[test]
 fn unused_activation_weights_are_shared_by_coordinates_with_the_same_support() {
-    let model = Model::new("shared unused activation");
+    let model = Model::untyped("shared unused activation");
 
     variable!(model, -2.0 <= x <= 4.0);
     variable!(model, -3.0 <= y <= 5.0);
@@ -1255,7 +1255,7 @@ fn unused_activation_weights_are_shared_by_coordinates_with_the_same_support() {
 
 #[test]
 fn nonlinear_sparse_group_keeps_shifted_perspectives_and_combined_unused_bounds() {
-    let model = Model::new("sparse log Hull");
+    let model = Model::untyped("sparse log Hull");
 
     variable!(model, 1.0 <= x <= 4.0);
     let branches: Vec<_> = (0..4).map(|i| model.add_boolean(format!("b{i}"))).collect();
@@ -1287,7 +1287,7 @@ fn active_selector_substitution_preserves_small_constants_and_ancestor_offsets()
     for nested in [false, true] {
         for nonlinear in [false, true] {
             for mixed in [false, true] {
-                let model = Model::new("selector cancellation before Hull");
+                let model = Model::untyped("selector cancellation before Hull");
 
                 variable!(model, -2.0 <= x <= 2.0);
                 boolean_variable!(model, active);
@@ -1351,7 +1351,7 @@ fn zero_bound_mass_balances_allow_source_scaled_roundoff() {
     for scale in [1e-12, 1.0, 1e6] {
         for references in [[0.0, 0.0], [0.1, 0.1], [0.1, 0.2], [1.0, 2.0]] {
             for nested in [false, true] {
-                let model = Model::new("shifted mass balance");
+                let model = Model::untyped("shifted mass balance");
 
                 variable!(model, -1.0 <= x <= 1.0);
                 variable!(model, -1.0 <= z <= 1.0);
@@ -1392,7 +1392,7 @@ fn homogeneous_quadratic_rows_reject_lost_precision() {
         (HullQuadratic::Conic(HullConeForm::Explicit), true),
         (HullQuadratic::Conic(HullConeForm::Explicit), false),
     ] {
-        let model = Model::new("lost unit in quadratic row");
+        let model = Model::untyped("lost unit in quadratic row");
         variable!(model, -1e16 <= x <= 1e16);
         variable!(model, -2.0 <= z <= 2.0);
         variable!(model, -2.0 <= w <= 2.0);
@@ -1418,7 +1418,7 @@ fn homogeneous_quadratic_rows_reject_lost_precision() {
 
 #[test]
 fn zero_bound_roundoff_allowance_does_not_scale_with_references() {
-    let model = Model::new("lost unit in zero-bound equation");
+    let model = Model::untyped("lost unit in zero-bound equation");
 
     variable!(model, -1e16 <= x <= 1e16);
     variable!(model, -2.0 <= z <= 2.0);
@@ -1435,7 +1435,7 @@ fn zero_bound_roundoff_allowance_does_not_scale_with_references() {
 
 #[test]
 fn distinct_sparse_coordinates_use_two_copies_each_with_bulk_references() {
-    let model = Model::new("inverted support incidence");
+    let model = Model::untyped("inverted support incidence");
 
     let coordinates: Vec<_> =
         (0..1000).map(|i| model.__var(format!("x{i}")).bounds(-2.0, 2.0).build()).collect();
@@ -1471,7 +1471,7 @@ fn distinct_sparse_coordinates_use_two_copies_each_with_bulk_references() {
 
 #[test]
 fn nonzero_bound_recovery_keeps_relative_precision_with_large_source_coefficients() {
-    let model = Model::new("nonzero scaled bound recovery");
+    let model = Model::untyped("nonzero scaled bound recovery");
 
     variable!(model, -1e16 <= x <= 1e16);
     boolean_variable!(model, active);
@@ -1487,7 +1487,7 @@ fn nonzero_bound_recovery_keeps_relative_precision_with_large_source_coefficient
 
 #[test]
 fn shared_nonlinear_source_preparation_keeps_each_bound_and_parameter_snapshot() {
-    let model = Model::new("cached selector substitution");
+    let model = Model::untyped("cached selector substitution");
 
     variable!(model, -2.0 <= x <= 2.0);
     param!(model, factor = 1.0);
@@ -1520,7 +1520,7 @@ fn shared_nonlinear_source_preparation_keeps_each_bound_and_parameter_snapshot()
 #[test]
 fn nonlinear_selector_terms_that_become_constant_share_compensated_substitution() {
     for nested in [false, true] {
-        let model = Model::new("linearized selector cancellation");
+        let model = Model::untyped("linearized selector cancellation");
 
         variable!(model, -2.0 <= x <= 2.0);
         boolean_variable!(model, active);
@@ -1559,7 +1559,7 @@ fn nonlinear_selector_terms_that_become_constant_share_compensated_substitution(
 
 #[test]
 fn reused_affine_scratch_preserves_cancellation_and_changing_row_supports() {
-    let model = Model::new("normalization scratch reuse");
+    let model = Model::untyped("normalization scratch reuse");
 
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -2.0 <= z <= 2.0);
@@ -1596,7 +1596,7 @@ fn reused_affine_scratch_preserves_cancellation_and_changing_row_supports() {
 
 #[test]
 fn incremental_hull_distinguishes_historical_copies_from_later_source_variables() {
-    let model = Model::new("incremental Hull provenance");
+    let model = Model::untyped("incremental Hull provenance");
 
     variable!(model, 0.0 <= x <= 4.0);
     boolean_variable!(model, first);
@@ -1641,7 +1641,7 @@ fn quadratic_rows(model: &Model, report: &GdpReformulationReport) -> Vec<oximo_e
 #[test]
 fn homogeneous_quadratic_hull_is_exact_at_integer_points_without_division() {
     for reference in [None, Some(1.5)] {
-        let model = Model::new("homogeneous quadratic Hull");
+        let model = Model::untyped("homogeneous quadratic Hull");
 
         variable!(model, -2.0 <= x <= 3.0);
         variable!(model, -1.0 <= w <= 4.0);
@@ -1688,7 +1688,7 @@ fn homogeneous_quadratic_hull_is_exact_at_integer_points_without_division() {
 fn homogeneous_quadratic_hull_expands_shifted_rows_at_the_reference() {
     let a = 12_345_678.9_f64;
     let c = a * a;
-    let model = Model::new("shifted homogeneous row");
+    let model = Model::untyped("shifted homogeneous row");
 
     variable!(model, a - 2.0 <= x <= a + 2.0);
     boolean_variable!(model, active);
@@ -1709,7 +1709,7 @@ fn homogeneous_quadratic_hull_expands_shifted_rows_at_the_reference() {
 fn homogeneous_quadratic_hull_accepts_square_coefficients_above_half_the_float_range() {
     let q = 1e308;
     assert!(q > f64::MAX / 2.0);
-    let model = Model::new("large square coefficient");
+    let model = Model::untyped("large square coefficient");
 
     variable!(model, -1.0 <= x <= 1.0);
     boolean_variable!(model, a);
@@ -1727,7 +1727,7 @@ fn homogeneous_quadratic_hull_accepts_square_coefficients_above_half_the_float_r
 #[test]
 fn homogeneous_quadratic_hull_scales_references_whose_square_overflows() {
     let (q, r) = (1e-300, 1e200);
-    let model = Model::new("large reference");
+    let model = Model::untyped("large reference");
 
     variable!(model, 0.0 <= x <= 2.0 * r);
     boolean_variable!(model, a);
@@ -1745,7 +1745,7 @@ fn homogeneous_quadratic_hull_scales_references_whose_square_overflows() {
 
 #[test]
 fn homogeneous_quadratic_hull_matches_the_unregularized_formula_at_fractional_points() {
-    let model = Model::new("fractional homogeneous quadratic");
+    let model = Model::untyped("fractional homogeneous quadratic");
 
     variable!(model, -2.0 <= x <= 2.0);
     boolean_variable!(model, a);
@@ -1781,7 +1781,7 @@ fn homogeneous_quadratic_hull_matches_the_unregularized_formula_at_fractional_po
 
 #[test]
 fn homogeneous_quadratic_hull_keeps_perspectives_for_other_nonlinear_rows() {
-    let model = Model::new("mixed nonlinear Hull");
+    let model = Model::untyped("mixed nonlinear Hull");
 
     variable!(model, 1.0 <= x <= 4.0);
     boolean_variable!(model, a);
@@ -1820,7 +1820,7 @@ fn conic_quadratic_hull_is_exact_at_integer_points_on_convex_sides() {
         for (reference, explicit) in
             [None, Some(0.5)].into_iter().flat_map(|r| [(r, true), (r, false)])
         {
-            let model = Model::new("conic quadratic Hull");
+            let model = Model::untyped("conic quadratic Hull");
 
             variable!(model, -2.0 <= x <= 3.0);
             variable!(model, -1.0 <= w <= 2.0);
@@ -1921,7 +1921,7 @@ fn conic_quadratic_hull_is_exact_at_integer_points_on_convex_sides() {
 
 #[test]
 fn conic_quadratic_hull_projects_onto_the_perspective_closure_at_fractional_points() {
-    let model = Model::new("fractional conic quadratic");
+    let model = Model::untyped("fractional conic quadratic");
 
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -2.0 <= w <= 2.0);
@@ -1986,7 +1986,7 @@ fn conic_quadratic_hull_projects_onto_the_perspective_closure_at_fractional_poin
 
 #[test]
 fn conic_quadratic_hull_uses_the_homogeneous_form_for_nonconvex_sides() {
-    let model = Model::new("nonconvex conic fallback");
+    let model = Model::untyped("nonconvex conic fallback");
 
     variable!(model, -2.0 <= x <= 3.0);
     variable!(model, -1.0 <= w <= 4.0);
@@ -2020,7 +2020,7 @@ fn conic_quadratic_hull_uses_the_homogeneous_form_for_nonconvex_sides() {
 #[test]
 fn conic_quadratic_hull_is_exact_in_nested_and_enumerated_trees() {
     for enumerate in [false, true] {
-        let model = Model::new("nested conic");
+        let model = Model::untyped("nested conic");
 
         variable!(model, -5.0 <= x <= 5.0);
         variable!(model, -5.0 <= w <= 5.0);
@@ -2064,7 +2064,8 @@ fn conic_quadratic_hull_is_exact_in_nested_and_enumerated_trees() {
             report.hull_epigraphs.iter().map(|e| e.cones.len()).sum::<usize>(),
             report.generated_soc_constraints.len()
         );
-        assert_eq!(model.kind(), ModelKind::MISOCP);
+        assert!(model.signature().is_second_order_conic());
+        assert!(model.signature().has_discrete_variables());
 
         // Fallbacks list source rows only.
         let rows = model.constraints();
@@ -2107,7 +2108,7 @@ fn conic_quadratic_hull_is_exact_in_nested_and_enumerated_trees() {
 #[test]
 fn an_algebraic_hull_ancestor_writes_child_cones_algebraically() {
     for enumerate in [false, true] {
-        let model = Model::new("algebraic ancestor");
+        let model = Model::untyped("algebraic ancestor");
 
         variable!(model, -5.0 <= x <= 5.0);
         variable!(model, -5.0 <= w <= 5.0);
@@ -2172,7 +2173,7 @@ fn an_algebraic_hull_ancestor_writes_child_cones_algebraically() {
 
 #[test]
 fn explicit_cones_stay_cones_under_a_big_m_parent() {
-    let model = Model::new("conic child of Big-M");
+    let model = Model::untyped("conic child of Big-M");
 
     variable!(model, -3.0 <= x <= 3.0);
     variable!(model, -3.0 <= w <= 3.0);
@@ -2238,7 +2239,7 @@ fn conic_hull_recognizes_rotated_cones_exactly_at_integer_points() {
             .into_iter()
             .flat_map(|r| [(r, HullConeForm::Explicit), (r, HullConeForm::Algebraic)])
         {
-            let model = Model::new("rotated cone Hull");
+            let model = Model::untyped("rotated cone Hull");
             variable!(model, -2.0 <= x <= 2.0);
             variable!(model, 0.0 <= y <= 4.0);
             variable!(model, 1.0 <= z <= 4.0);
@@ -2295,7 +2296,7 @@ fn conic_hull_recognizes_rotated_cones_exactly_at_integer_points() {
 fn rotated_cone_shapes_outside_the_cone_fall_back() {
     use oximo_gdp::GdpHullQuadraticFallbackReason as Reason;
 
-    let model = Model::new("rotated fallbacks");
+    let model = Model::untyped("rotated fallbacks");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -1.0 <= y <= 4.0);
     variable!(model, 0.0 <= z <= 4.0);
@@ -2336,7 +2337,7 @@ fn rotated_cone_shapes_outside_the_cone_fall_back() {
 /// Shifted heads and a rounded root under references, at fractional activations.
 #[test]
 fn shifted_rotated_cone_hull_is_the_perspective_closure_under_references() {
-    let model = Model::new("shifted fractional rotated cone");
+    let model = Model::untyped("shifted fractional rotated cone");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, 0.0 <= y <= 4.0);
     variable!(model, 1.0 <= z <= 4.0);
@@ -2420,7 +2421,7 @@ fn rotated_cones_accept_negative_heads_and_shifted_squares() {
         cases.into_iter().enumerate()
     {
         for form in [HullConeForm::Explicit, HullConeForm::Algebraic] {
-            let model = Model::new("signed rotated cone Hull");
+            let model = Model::untyped("signed rotated cone Hull");
             variable!(model, -3.0 <= x <= 3.0);
             variable!(model, y_lower <= y <= y_upper);
             variable!(model, z_lower <= z <= z_upper);
@@ -2462,7 +2463,7 @@ fn rotated_cones_accept_negative_heads_and_shifted_squares() {
 
 #[test]
 fn rotated_cone_hull_is_the_perspective_closure_at_fractional_points() {
-    let model = Model::new("fractional rotated cone");
+    let model = Model::untyped("fractional rotated cone");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, 0.0 <= y <= 4.0);
     variable!(model, 0.0 <= z <= 4.0);
@@ -2514,7 +2515,7 @@ fn rotated_cone_hull_is_the_perspective_closure_at_fractional_points() {
 
 #[test]
 fn rotated_cones_stay_cones_under_a_big_m_parent() {
-    let model = Model::new("rotated child of Big-M");
+    let model = Model::untyped("rotated child of Big-M");
 
     variable!(model, -3.0 <= x <= 3.0);
     variable!(model, 0.0 <= y <= 3.0);
@@ -2559,7 +2560,7 @@ fn rotated_cones_stay_cones_under_a_big_m_parent() {
 
 #[test]
 fn conic_rows_share_one_unshifted_coordinate_per_copy() {
-    let model = Model::new("shared unshifted coordinate");
+    let model = Model::untyped("shared unshifted coordinate");
 
     variable!(model, -2.0 <= x <= 3.0);
     variable!(model, -1.0 <= w <= 2.0);
@@ -2597,7 +2598,7 @@ fn conic_rows_share_one_unshifted_coordinate_per_copy() {
 
 #[test]
 fn conic_quadratic_hull_accepts_rank_one_forms_from_rational_coefficients() {
-    let model = Model::new("rank-one cone");
+    let model = Model::untyped("rank-one cone");
 
     variable!(model, -5.0 <= x <= 5.0);
     variable!(model, -5.0 <= w <= 5.0);
@@ -2613,7 +2614,7 @@ fn conic_quadratic_hull_accepts_rank_one_forms_from_rational_coefficients() {
 fn quadratic_hull_fallbacks_report_their_reasons() {
     use oximo_gdp::GdpHullQuadraticFallbackReason as Reason;
 
-    let model = Model::new("quadratic Hull fallbacks");
+    let model = Model::untyped("quadratic Hull fallbacks");
 
     variable!(model, 0.5 <= x <= 3.0);
     variable!(model, -1.0 <= w <= 4.0);
@@ -2641,7 +2642,7 @@ fn quadratic_hull_fallbacks_report_their_reasons() {
     assert_eq!(report.hull_epigraphs.len(), 1);
     assert!(report.to_string().contains("1 conic epigraph, 4 quadratic Hull fallbacks"));
 
-    let model = Model::new("homogeneous fallbacks");
+    let model = Model::untyped("homogeneous fallbacks");
     variable!(model, 0.5 <= x <= 3.0);
     boolean_variable!(model, a);
     disjunct_constraint!(model, a, x.exp() + x * x <= 3.0);
@@ -2658,7 +2659,7 @@ fn auto_is_the_default_quadratic_hull() {
     assert_eq!(HullQuadratic::default(), HullQuadratic::Auto(HullConeForm::Explicit));
 
     for (output, socs) in [(GdpConeOutput::Native, 1), (GdpConeOutput::Algebraic, 0)] {
-        let model = Model::new("auto convex row");
+        let model = Model::untyped("auto convex row");
         variable!(model, -2.0 <= x <= 2.0);
         variable!(model, -2.0 <= w <= 2.0);
         boolean_variable!(model, a);
@@ -2677,7 +2678,7 @@ fn auto_is_the_default_quadratic_hull() {
 fn auto_quadratic_hull_reports_the_form_of_each_fallback() {
     use oximo_gdp::{GdpHullFallbackForm, GdpHullQuadraticFallbackReason as Reason};
 
-    let model = Model::new("auto fallbacks");
+    let model = Model::untyped("auto fallbacks");
     variable!(model, 0.5 <= x <= 3.0);
     variable!(model, -1.0 <= w <= 4.0);
     boolean_variable!(model, a);
@@ -2719,7 +2720,7 @@ fn auto_quadratic_hull_reports_the_form_of_each_fallback() {
 #[test]
 fn auto_quadratic_hull_uses_rotated_cones_for_nonconvex_sides() {
     for output in [GdpConeOutput::Native, GdpConeOutput::Algebraic] {
-        let model = Model::new("auto rotated cones");
+        let model = Model::untyped("auto rotated cones");
         variable!(model, -2.0 <= x <= 2.0);
         variable!(model, 0.0 <= y <= 4.0);
         variable!(model, 0.0 <= z <= 4.0);
@@ -2774,7 +2775,7 @@ fn quadratic_rows_are_convex(model: &Model) -> bool {
 #[test]
 fn auto_quadratic_hull_keeps_generated_convex_rows_convex() {
     for quadratic in [HullQuadratic::Auto(HullConeForm::Explicit), conic().quadratic()] {
-        let model = Model::new("Big-M child under an enumerated Hull parent");
+        let model = Model::untyped("Big-M child under an enumerated Hull parent");
         variable!(model, -5.0 <= x <= 5.0);
         variable!(model, -5.0 <= w <= 5.0);
         let parent = disjunct!(model, parent, |d| {
@@ -2848,7 +2849,7 @@ fn auto_quadratic_hull_keeps_generated_convex_rows_convex() {
 fn auto_epsilon_affects_only_perspective_rows() {
     for (transcendental, differs) in [(false, false), (true, true)] {
         let formulation = |epsilon: f64| {
-            let model = Model::new("epsilon");
+            let model = Model::untyped("epsilon");
             variable!(model, 0.5 <= x <= 2.0);
             variable!(model, -2.0 <= w <= 2.0);
             boolean_variable!(model, a);
@@ -2870,7 +2871,7 @@ fn auto_quadratic_hull_keeps_uncertified_large_sides_convex() {
 
     let dimension = oximo_expr::QuadraticTerms::MAX_CURVATURE_DIMENSION + 8;
     for quadratic in [HullQuadratic::default(), conic().quadratic()] {
-        let model = Model::new("uncertified convex chain");
+        let model = Model::untyped("uncertified convex chain");
         let x: Vec<_> = (0..dimension)
             .map(|i| model.__var(format!("x{i}")).bounds(-1.0, 1.0).build())
             .collect();
@@ -2916,7 +2917,7 @@ fn auto_quadratic_hull_keeps_convex_sides_without_a_cone_convex() {
     for ((lower, upper), quadratic) in cases {
         let auto = matches!(quadratic, HullQuadratic::Auto(_));
         let name = format!("lower={lower} {quadratic:?}");
-        let model = Model::new("convex side without an epigraph bound");
+        let model = Model::untyped("convex side without an epigraph bound");
         variable!(model, -2.0 <= x <= 2.0);
         variable!(model, -1e308 <= w <= 1e308);
         boolean_variable!(model, a);
@@ -2985,7 +2986,7 @@ fn auto_quadratic_hull_keeps_convex_sides_without_a_cone_convex() {
 #[test]
 fn cancelled_quadratic_parts_keep_the_affine_hull() {
     for quadratic in [HullQuadratic::Homogeneous, HullQuadratic::Conic(HullConeForm::Explicit)] {
-        let model = Model::new("cancelled quadratic");
+        let model = Model::untyped("cancelled quadratic");
 
         variable!(model, -2.0 <= x <= 3.0);
         boolean_variable!(model, a);
@@ -3014,7 +3015,7 @@ fn cancelled_quadratic_parts_keep_the_affine_hull() {
 
 #[test]
 fn conic_epigraph_bound_rounds_outward() {
-    let model = Model::new("rounded epigraph bound");
+    let model = Model::untyped("rounded epigraph bound");
 
     variable!(model, 0.0 <= x <= 1.0);
     variable!(model, 0.0 <= y <= 1.0);
@@ -3038,7 +3039,7 @@ fn conic_epigraph_bound_rounds_outward() {
 
 #[test]
 fn conic_epigraph_bound_uses_merged_affine_coefficients() {
-    let model = Model::new("merged epigraph bound");
+    let model = Model::untyped("merged epigraph bound");
 
     variable!(model, -3.0 <= x <= 3.0);
     boolean_variable!(model, a);
@@ -3059,7 +3060,7 @@ fn conic_epigraph_bound_uses_merged_affine_coefficients() {
 
 #[test]
 fn quadratic_hull_fallbacks_display_names_and_losses() {
-    let model = Model::new("fallback display");
+    let model = Model::untyped("fallback display");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -1e308 <= w <= 1e308);
     boolean_variable!(model, a);

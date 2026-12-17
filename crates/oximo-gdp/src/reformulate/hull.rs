@@ -25,6 +25,7 @@ use super::{
     GdpSizeLimits, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic, Overrides,
 };
 use crate::bounds::{BoundError, Bounder, Bounds};
+use oximo_core::ModelCore;
 use oximo_core::gdp::{
     BooleanId, BoundSide, DisjunctConstraintId, DisjunctConstraintRecord, DisjunctSocConstraintId,
     DisjunctionId, DisjunctionKind, GdpDisjunctionArtifacts, GdpHullActivation,
@@ -35,7 +36,7 @@ use oximo_core::gdp::{
 };
 use oximo_core::{
     Domain, ExprArena, ExprId, ExprNode, GeneratedConstraintId, GeneratedSocConstraintId,
-    GeneratedVarId, Model, SocHead, VarId,
+    GeneratedVarId, SocHead, VarId,
 };
 use oximo_expr::{
     AffineResidual, CurvatureError, EvalContext, LinearTerms, ParamId, QuadraticFactor,
@@ -448,7 +449,7 @@ impl EvalContext for ReferenceContext<'_> {
 }
 
 struct Compiler<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     options: &'a GdpReformulationOptions,
     data: &'a GdpSnapshot,
     plan: &'a mut PlanBuilder,
@@ -482,7 +483,7 @@ struct Compiler<'a> {
 impl PlanBuilder {
     pub(super) fn plan_hull(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         options: &GdpReformulationOptions,
         data: &GdpSnapshot,
         starts: GdpPendingStarts,
@@ -609,7 +610,7 @@ fn empty_soc_report(index: usize) -> GdpSocArtifacts {
 }
 
 fn effective_boxes(
-    model: &Model,
+    model: &ModelCore,
     plan: &mut PlanBuilder,
     options: &GdpReformulationOptions,
     data: &GdpSnapshot,

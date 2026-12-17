@@ -23,7 +23,7 @@ fn auxiliary_feasible(model: &Model, a: bool, b: bool) -> bool {
 #[test]
 fn logical_negation_consumes_a_stored_formula() {
     for named in [false, true] {
-        let model = Model::new("stored negation");
+        let model = Model::untyped("stored negation");
         boolean_variable!(model, a);
         boolean_variable!(model, b);
         let formula = a & b;
@@ -44,7 +44,7 @@ fn logical_negation_consumes_a_stored_formula() {
 
 #[test]
 fn named_blocks_preserve_sources_ids_and_history() {
-    let m = Model::new("blocks");
+    let m = Model::untyped("blocks");
     variable!(m,0.0<=x<=10.0);
     let prior = constraint!(m, global, x >= 0.0);
     let a = disjunct!(m, low, |d| {
@@ -76,7 +76,7 @@ fn named_blocks_preserve_sources_ids_and_history() {
 
 #[test]
 fn indexed_filtered_tagged_rows_and_block_ranges() {
-    let m = Model::new("indexed");
+    let m = Model::untyped("indexed");
     variable!(m,0.0<=x[i in 0..3]<=10.0);
     boolean_variable!(m,y[i in 0..3]);
     let rows = disjunct_constraint!(m,y[i],cap[i in 0..3 if i!=1],x[i]<=2.0);
@@ -98,7 +98,7 @@ fn indexed_filtered_tagged_rows_and_block_ranges() {
 
 #[test]
 fn nested_disjunctions_disable_all_children_with_parent() {
-    let model = Model::new("nesting");
+    let model = Model::untyped("nesting");
     boolean_variable!(model, p);
     boolean_variable!(model, q);
     boolean_variable!(model, a);
@@ -128,7 +128,7 @@ fn nested_disjunctions_disable_all_children_with_parent() {
 
 #[test]
 fn inclusive_disjunctions_and_empty_branches() {
-    let m = Model::new("inclusive");
+    let m = Model::untyped("inclusive");
     let a = disjunct!(m, a, |_d| {});
     let b = disjunct!(m, b, |_d| {});
     disjunction!(m, [a, b], AtLeastOne);
@@ -140,7 +140,7 @@ fn inclusive_disjunctions_and_empty_branches() {
 #[test]
 fn truth_tables_for_all_logic_and_nested_cardinality() {
     for case in 0..15 {
-        let m = Model::new("logic");
+        let m = Model::untyped("logic");
         boolean_variable!(m, a);
         boolean_variable!(m, b);
         let expr = match case {
@@ -188,7 +188,7 @@ fn truth_tables_for_all_logic_and_nested_cardinality() {
 
 #[test]
 fn independent_method_overrides_and_m_precedence() {
-    let model = Model::new("overrides");
+    let model = Model::untyped("overrides");
     variable!(model, value);
     boolean_variable!(model, a);
     boolean_variable!(model, b);
@@ -223,7 +223,7 @@ fn independent_method_overrides_and_m_precedence() {
 
 #[test]
 fn unconfigured_disjunctions_nested_children_and_standalone_rows_use_base_method() {
-    let model = Model::new("mixed methods");
+    let model = Model::untyped("mixed methods");
     variable!(model, x);
     boolean_variable!(model, selected[i in 0..9]);
     disjunct_constraint!(model, selected[0], x <= 2.0);
@@ -259,7 +259,7 @@ fn unconfigured_disjunctions_nested_children_and_standalone_rows_use_base_method
 
 #[test]
 fn method_objects_and_enums_preserve_configuration_in_both_reformulation_apis() {
-    let model = Model::new("direct method");
+    let model = Model::untyped("direct method");
     variable!(model, x);
     boolean_variable!(model, active);
     disjunct_constraint!(model, active, x <= 2.0);
@@ -277,7 +277,7 @@ fn method_objects_and_enums_preserve_configuration_in_both_reformulation_apis() 
 
 #[test]
 fn estimates_win_over_fallback_and_zero_m_is_valid() {
-    let m = Model::new("zero");
+    let m = Model::untyped("zero");
     variable!(m,0.0<=x<=1.0);
     boolean_variable!(m, a);
     let row = disjunct_constraint!(m, a, row, x <= 2.0);
@@ -293,7 +293,7 @@ fn estimates_win_over_fallback_and_zero_m_is_valid() {
 
 #[test]
 fn nonlinear_equality_and_parameter_bounds() {
-    let m = Model::new("nonlinear");
+    let m = Model::untyped("nonlinear");
     variable!(m,-2.0<=x<=3.0);
     boolean_variable!(m, a);
     param!(m, p = 2.0);
@@ -313,7 +313,7 @@ fn nonlinear_equality_and_parameter_bounds() {
 
 #[test]
 fn failures_are_atomic_and_domains_are_checked_with_explicit_m() {
-    let model = Model::new("unsafe");
+    let model = Model::untyped("unsafe");
     variable!(model,-1.0<=x<=3.0);
     boolean_variable!(model, a);
     disjunct_constraint!(model, a, valid, x <= 1.0);
@@ -332,7 +332,7 @@ fn failures_are_atomic_and_domains_are_checked_with_explicit_m() {
     );
     assert!(model.gdp().rows.iter().all(|r| r.state() == ReformulationState::Pending));
     assert!(model.gdp_reformulations().is_empty());
-    let unbounded = Model::new("unbounded");
+    let unbounded = Model::untyped("unbounded");
     variable!(unbounded, z);
     boolean_variable!(unbounded, b);
     disjunct_constraint!(unbounded, b, row, z <= 1.0);
@@ -348,12 +348,12 @@ fn failures_are_atomic_and_domains_are_checked_with_explicit_m() {
 
 #[test]
 fn foreign_handles_and_structural_errors_are_rejected() {
-    let model = Model::new("ownership");
+    let model = Model::untyped("ownership");
     boolean_variable!(model, a);
     boolean_variable!(model, b);
     let choice = disjunction!(model, choice, [a, b]);
     assert!(catch_unwind(AssertUnwindSafe(|| disjunction!(model, [a, b]))).is_err());
-    let other = Model::new("other");
+    let other = Model::untyped("other");
     assert!(matches!(
         other.reformulate_gdp(
             GdpReformulationOptions::default().with_method(choice, BigM::default())
@@ -361,7 +361,7 @@ fn foreign_handles_and_structural_errors_are_rejected() {
         Err(GdpError::ForeignHandle("disjunction"))
     ));
     assert!(catch_unwind(AssertUnwindSafe(|| logical_constraint!(other, a))).is_err());
-    let cycle = Model::new("cycle");
+    let cycle = Model::untyped("cycle");
     boolean_variable!(cycle, p);
     boolean_variable!(cycle, q);
     disjunction!(cycle, child, [q], parent = p);
@@ -372,7 +372,7 @@ fn foreign_handles_and_structural_errors_are_rejected() {
 
 #[test]
 fn newly_added_gdp_is_transformed_once_and_sealed_groups_cannot_change() {
-    let m = Model::new("append");
+    let m = Model::untyped("append");
     variable!(m,0.0<=x<=3.0);
     boolean_variable!(m, a);
     disjunct_constraint!(m, a, row, x <= 1.0);
@@ -387,7 +387,7 @@ fn newly_added_gdp_is_transformed_once_and_sealed_groups_cannot_change() {
 
 #[test]
 fn clone_keeps_source_mutable_and_rebinds_logical_records() {
-    let m = Model::new("clone");
+    let m = Model::untyped("clone");
     variable!(m,0.0<=x<=3.0);
     boolean_variable!(m, a);
     disjunct_constraint!(m, a, row, x <= 1.0);
@@ -403,7 +403,7 @@ fn clone_keeps_source_mutable_and_rebinds_logical_records() {
 
 #[test]
 fn solver_lowering_rejects_pending_logic_even_without_conditional_rows() {
-    let m = Model::new("reject");
+    let m = Model::untyped("reject");
     boolean_variable!(m, a);
     logical_constraint!(m, a);
     objective!(m, Feasibility);
@@ -417,7 +417,7 @@ fn solver_lowering_rejects_pending_logic_even_without_conditional_rows() {
 
 #[test]
 fn semicontinuous_enclosures_include_zero_even_with_singleton_positive_branch() {
-    let m = Model::new("semi");
+    let m = Model::untyped("semi");
     let x = m.__var("x").bounds(2.0, 2.0).domain(Domain::SemiContinuous { threshold: 2.0 }).build();
     boolean_variable!(m, y);
     disjunct_constraint!(m, y, row, x >= 1.0);
@@ -429,7 +429,7 @@ fn semicontinuous_enclosures_include_zero_even_with_singleton_positive_branch() 
 
 #[test]
 fn boolean_bounds_remain_binary_but_fixing_a_selector_is_allowed() {
-    let m = Model::new("binary bounds");
+    let m = Model::untyped("binary bounds");
     boolean_variable!(m, y);
     logical_constraint!(m, y);
     m.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
@@ -440,14 +440,14 @@ fn boolean_bounds_remain_binary_but_fixing_a_selector_is_allowed() {
 
 #[test]
 fn parameter_dependent_affine_cancellation_and_integer_power() {
-    let m = Model::new("parameter algebra");
+    let m = Model::untyped("parameter algebra");
     variable!(m, x);
     param!(m, p = 2.0);
     boolean_variable!(m, y);
     disjunct_constraint!(m, y, cancel, p * x - p * x <= 1.0);
     let report = m.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
     assert_eq!(report.rows[0].upper_m.unwrap().value, 0.0);
-    let power = Model::new("power");
+    let power = Model::untyped("power");
     variable!(power,-2.0<=x<=3.0);
     param!(power, p = 2.0);
     boolean_variable!(power, y);
@@ -458,7 +458,7 @@ fn parameter_dependent_affine_cancellation_and_integer_power() {
 
 #[test]
 fn generated_names_avoid_user_collisions_and_display_marks_pending_gdp() {
-    let m = Model::new("names");
+    let m = Model::untyped("names");
     variable!(m,0.0<=x<=3.0);
     variable!(m, __oximo_gdp_boolean0, Binary);
     constraint!(m, name = String::from("__oximo_gdp_row1"), x >= 0.0);
@@ -473,7 +473,7 @@ fn generated_names_avoid_user_collisions_and_display_marks_pending_gdp() {
 
 #[test]
 fn every_parameter_setter_preserves_reformulated_rows() {
-    let model = Model::new("parameter locks");
+    let model = Model::untyped("parameter locks");
     variable!(model, 0.0 <= flow <= 10.0);
     param!(model, coefficient = 1.0);
     param!(model, unrelated = 1.0);
@@ -499,7 +499,7 @@ fn every_parameter_setter_preserves_reformulated_rows() {
 
 #[test]
 fn indexed_parameter_handles_and_model_setters_share_locks() {
-    let model = Model::new("indexed locks");
+    let model = Model::untyped("indexed locks");
     variable!(model, 0.0 <= flow <= 10.0);
     param!(model, coefficient[i in 0..2] = 1.0);
     boolean_variable!(model, active);
@@ -514,7 +514,7 @@ fn indexed_parameter_handles_and_model_setters_share_locks() {
 
 #[test]
 fn parameter_locks_are_preserved_by_clones_and_isolated_from_the_source() {
-    let model = Model::new("clone locks");
+    let model = Model::untyped("clone locks");
     variable!(model, 0.0 <= flow <= 10.0);
     param!(model, coefficient = 1.0);
     boolean_variable!(model, active);
@@ -534,7 +534,7 @@ fn parameter_locks_are_preserved_by_clones_and_isolated_from_the_source() {
 
 #[test]
 fn anonymous_declarations_use_available_names_in_each_disjunct_scope() {
-    let model = Model::new("scoped names");
+    let model = Model::untyped("scoped names");
     boolean_variable!(model, parent);
     let context = parent.context();
     logical_constraint!(context, _gdp0, true);
@@ -562,7 +562,7 @@ fn anonymous_declarations_use_available_names_in_each_disjunct_scope() {
 #[test]
 fn anonymous_conditional_rows_and_ranges_skip_explicit_names() {
     for case in 0..3 {
-        let model = Model::new("conditional names");
+        let model = Model::untyped("conditional names");
         variable!(model, 0.0 <= flow <= 10.0);
         variable!(model, 0.0 <= lower_bound <= 10.0);
         variable!(model, 0.0 <= upper_bound <= 10.0);
@@ -592,7 +592,7 @@ fn anonymous_conditional_rows_and_ranges_skip_explicit_names() {
 #[test]
 fn anonymous_disjunctions_accept_identifier_branch_lists_and_options() {
     for case in 0..3 {
-        let model = Model::new("identifier disjunction");
+        let model = Model::untyped("identifier disjunction");
         boolean_variable!(model, left);
         boolean_variable!(model, right);
         boolean_variable!(model, parent);
@@ -623,7 +623,7 @@ fn anonymous_disjunctions_accept_identifier_branch_lists_and_options() {
 
 #[test]
 fn wide_selection_emits_one_compact_linear_node() {
-    let model = Model::new("wide selection");
+    let model = Model::untyped("wide selection");
     let branches: Vec<_> = (0..4096).map(|i| model.add_boolean(format!("b{i}"))).collect();
     let selection = disjunction!(model, branches);
     let before = model.arena().len();
@@ -644,7 +644,7 @@ fn wide_selection_emits_one_compact_linear_node() {
 #[test]
 fn nested_exactly_one_omits_only_implied_child_rows() {
     for inclusive in [false, true] {
-        let model = Model::new("nested relaxation");
+        let model = Model::untyped("nested relaxation");
         boolean_variable!(model, parent);
         boolean_variable!(model, a);
         boolean_variable!(model, b);
@@ -665,7 +665,7 @@ fn nested_exactly_one_omits_only_implied_child_rows() {
 fn direct_assertions_preserve_guarded_cardinality_truth_tables() {
     for guarded in [false, true] {
         for case in 0..17 {
-            let model = Model::new("direct assertions");
+            let model = Model::untyped("direct assertions");
             boolean_variable!(model, a);
             boolean_variable!(model, b);
             boolean_variable!(model, parent);
@@ -719,7 +719,7 @@ fn direct_assertions_preserve_guarded_cardinality_truth_tables() {
 
 #[test]
 fn compact_rows_merge_repeated_boolean_coefficients() {
-    let model = Model::new("duplicate coefficients");
+    let model = Model::untyped("duplicate coefficients");
     boolean_variable!(model, a);
     boolean_variable!(model, b);
     logical_constraint!(model, exactly(1, [a, a, b]));
@@ -740,7 +740,7 @@ fn compact_rows_merge_repeated_boolean_coefficients() {
 
 #[test]
 fn no_op_reformulation_validates_options_and_preserves_pending_lifecycle() {
-    let model = Model::new("pending lifecycle");
+    let model = Model::untyped("pending lifecycle");
     boolean_variable!(model, parent);
     logical_constraint!(parent.context(), at_least(0, [parent]));
     assert!(model.has_unreformulated_gdp());
@@ -769,7 +769,7 @@ fn no_op_reformulation_validates_options_and_preserves_pending_lifecycle() {
 fn direct_binary_predicates_preserve_fractional_guard_relaxations() {
     for guarded in [false, true] {
         for case in 0..3 {
-            let model = Model::new("binary predicate");
+            let model = Model::untyped("binary predicate");
             boolean_variable!(model, a);
             boolean_variable!(model, b);
             boolean_variable!(model, parent);
@@ -810,7 +810,7 @@ fn direct_binary_predicates_preserve_fractional_guard_relaxations() {
 #[test]
 fn flattening_and_shared_definitions_preserve_cardinality_multiplicity() {
     for case in 0..4 {
-        let model = Model::new("shared logical terms");
+        let model = Model::untyped("shared logical terms");
         boolean_variable!(model, a);
         boolean_variable!(model, b);
         boolean_variable!(model, c);
@@ -843,7 +843,7 @@ fn flattening_and_shared_definitions_preserve_cardinality_multiplicity() {
 
 #[test]
 fn shared_predicate_definitions_work_across_distinct_guards() {
-    let model = Model::new("shared guarded predicates");
+    let model = Model::untyped("shared guarded predicates");
     boolean_variable!(model, a);
     boolean_variable!(model, b);
     boolean_variable!(model, p);
@@ -866,7 +866,7 @@ fn shared_predicate_definitions_work_across_distinct_guards() {
 
 #[test]
 fn global_affine_bounds_tighten_both_m_sides_and_lock_supporting_dependencies() {
-    let model = Model::new("global propagation");
+    let model = Model::untyped("global propagation");
     variable!(model, -1000.0 <= x <= 1000.0);
     variable!(model, 0.0 <= y <= 1000.0);
     variable!(model, 0.0 <= z <= 1000.0);
@@ -895,7 +895,7 @@ fn global_affine_bounds_tighten_both_m_sides_and_lock_supporting_dependencies() 
 
 #[test]
 fn conditional_sibling_bounds_are_not_used_for_m_estimates() {
-    let model = Model::new("conditional bounds");
+    let model = Model::untyped("conditional bounds");
     variable!(model, 0.0 <= x <= 1000.0);
     let a = disjunct!(model, a, |d| {
         constraint!(d, x <= 10.0);
@@ -911,7 +911,7 @@ fn conditional_sibling_bounds_are_not_used_for_m_estimates() {
 
 #[test]
 fn affine_sources_materialize_at_locked_parameter_values() {
-    let model = Model::new("materialized source");
+    let model = Model::untyped("materialized source");
     variable!(model, 0.0 <= x <= 10.0);
     param!(model, coefficient = 2.0);
     boolean_variable!(model, active);
@@ -934,7 +934,7 @@ fn affine_sources_materialize_at_locked_parameter_values() {
 
 #[test]
 fn failed_incremental_numeric_reformulation_keeps_pending_suffix_for_retry() {
-    let model = Model::new("pending retry");
+    let model = Model::untyped("pending retry");
     boolean_variable!(model, first);
     logical_constraint!(model, first);
     model.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
@@ -961,7 +961,7 @@ fn failed_incremental_numeric_reformulation_keeps_pending_suffix_for_retry() {
     disjunction!(model, [left, right]);
     disjunct_constraint!(model, left, new_capacity, flow <= 1.0);
     logical_constraint!(model, implies(left, !right));
-    let clone = model.__gdp_clone();
+    let clone = Model::from(model.__gdp_clone());
     let report = clone.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
     assert_eq!(
         (report.rows.len(), report.disjunctions.len(), report.logical_constraints.len()),
@@ -975,7 +975,7 @@ fn failed_incremental_numeric_reformulation_keeps_pending_suffix_for_retry() {
 #[test]
 fn global_bound_tightening_can_be_disabled_without_locking_global_parameters() {
     for tighten in [false, true] {
-        let model = Model::new("optional tightening");
+        let model = Model::untyped("optional tightening");
         variable!(model, 0.0 <= x <= 1000.0);
         param!(model, cap = 10.0);
         constraint!(model, x <= cap);
@@ -997,7 +997,7 @@ fn global_bound_tightening_can_be_disabled_without_locking_global_parameters() {
 
 #[test]
 fn unconditional_domain_bounds_can_validate_nonlinear_sources() {
-    let model = Model::new("global log domain");
+    let model = Model::untyped("global log domain");
 
     variable!(model, 0.0 <= x <= 1000.0);
     param!(model, cap = 10.0);
@@ -1022,7 +1022,7 @@ fn unconditional_domain_bounds_can_validate_nonlinear_sources() {
 #[test]
 fn nonnegative_sums_keep_safe_square_root_domains() {
     for squared in [false, true] {
-        let model = Model::new("nonnegative sum");
+        let model = Model::untyped("nonnegative sum");
         variable!(model, 0.0 <= x <= 1.0);
         variable!(model, 0.0 <= z <= 1.0);
         boolean_variable!(model, active);
@@ -1040,7 +1040,7 @@ fn nonnegative_sums_keep_safe_square_root_domains() {
 fn compound_affine_squares_keep_safe_square_root_domains() {
     for multiple_variables in [false, true] {
         for construction in 0..7 {
-            let model = Model::new("factored affine square domain");
+            let model = Model::untyped("factored affine square domain");
             variable!(model, 0.0 <= x <= 2.0);
             variable!(model, 0.0 <= y <= 2.0);
             boolean_variable!(model, active);
@@ -1078,7 +1078,7 @@ fn compound_affine_squares_keep_safe_square_root_domains() {
 #[test]
 fn global_zero_domain_bounds_work_with_either_coefficient_sign() {
     for negative in [false, true] {
-        let model = Model::new("global zero domain");
+        let model = Model::untyped("global zero domain");
         variable!(model, -1.0 <= x <= 1.0);
         boolean_variable!(model, active);
         if negative {
@@ -1095,7 +1095,7 @@ fn global_zero_domain_bounds_work_with_either_coefficient_sign() {
         assert!(satisfied(&model, &[0.0, 1.0]));
         assert!(satisfied(&model, &[1.0, 1.0]));
     }
-    let model = Model::new("actually negative domain");
+    let model = Model::untyped("actually negative domain");
     let x = model.__var("x").bounds(-f64::from_bits(1), 1.0).build();
     boolean_variable!(model, active);
     disjunct_constraint!(model, active, x.sqrt() <= 1.0);
@@ -1108,7 +1108,7 @@ fn global_zero_domain_bounds_work_with_either_coefficient_sign() {
 #[test]
 fn affine_constant_normalization_avoids_big_m_overflow() {
     for upper in [false, true] {
-        let model = Model::new("large source constant");
+        let model = Model::untyped("large source constant");
         variable!(model, -1e308 <= x <= 0.0);
         boolean_variable!(model, active);
         if upper {
@@ -1138,7 +1138,7 @@ fn scaled_quadratic_bounds_preserve_active_and_inactive_big_m_rows() {
         for diagonal in [false, true] {
             for negative_variables in [false, true] {
                 for lower_side in [false, true] {
-                    let model = Model::new("scaled quadratic bounds");
+                    let model = Model::untyped("scaled quadratic bounds");
                     let (lower, upper) =
                         if negative_variables { (-1e200, -1e199) } else { (1e199, 1e200) };
                     variable!(model, lower <= x <= upper);
@@ -1190,7 +1190,7 @@ fn scaled_quadratic_bounds_preserve_active_and_inactive_big_m_rows() {
 #[test]
 fn generated_numeric_overflow_is_rejected_before_any_mutation() {
     for case in 0..3 {
-        let model = Model::new("numeric overflow");
+        let model = Model::untyped("numeric overflow");
         variable!(model, -1.0 <= x <= 1.0);
         param!(model, offset = 0.0);
         boolean_variable!(model, active);
@@ -1219,7 +1219,7 @@ fn regression_global_tightening_merges_repeated_linear_coefficients() {
     for (coefficients, bound, expected_m, inactive_x) in
         [([1.0, -2.0], 1.0, 8.0, 10.0), ([1.0, -1.0], 1.0, 8.0, 10.0), ([1.0, 1.0], 10.0, 3.0, 5.0)]
     {
-        let model = Model::new("repeated global coefficients");
+        let model = Model::untyped("repeated global coefficients");
         variable!(model, -10.0 <= x <= 10.0);
         boolean_variable!(model, active);
         let variable = x.var_id().unwrap();
@@ -1243,7 +1243,7 @@ fn regression_big_m_precision_loss_is_rejected_atomically_on_both_sides() {
     for nonlinear in [false, true] {
         for upper in [false, true] {
             for method in 0..3 {
-                let model = Model::new("Big-M precision loss");
+                let model = Model::untyped("Big-M precision loss");
                 let extent = match method {
                     0 => 1e14,
                     1 => 10.0,
@@ -1308,7 +1308,7 @@ fn big_m_indicator_coefficient_precision_loss_is_atomic() {
         for upper in [false, true] {
             for coefficient in [-0.001, 0.001] {
                 for method in 0..3 {
-                    let model = Model::new("indicator coefficient precision");
+                    let model = Model::untyped("indicator coefficient precision");
                     let extent = match method {
                         0 => 1e14,
                         1 => 1.0,
@@ -1368,7 +1368,7 @@ fn big_m_indicator_coefficient_precision_loss_is_atomic() {
 #[test]
 fn big_m_checks_the_combined_source_indicator_coefficient() {
     for nonlinear in [false, true] {
-        let model = Model::new("repeated source indicator coefficients");
+        let model = Model::untyped("repeated source indicator coefficients");
         variable!(model, -1e14 <= x <= 1e14);
         boolean_variable!(model, active);
         let variable = x.var_id().unwrap();
@@ -1393,7 +1393,7 @@ fn big_m_checks_the_combined_source_indicator_coefficient() {
 fn big_m_preserves_the_effective_active_bound_after_coefficient_merging() {
     for nonlinear in [false, true] {
         for upper in [false, true] {
-            let model = Model::new("active bound cancellation");
+            let model = Model::untyped("active bound cancellation");
             variable!(model, -8.0 <= x <= 0.0);
             boolean_variable!(model, active);
             let bound = if upper { 1e14_f64 } else { -1e14_f64 };
@@ -1435,7 +1435,7 @@ fn big_m_preserves_the_effective_active_bound_after_coefficient_merging() {
 
 #[test]
 fn mixed_nonlinear_rows_preserve_affine_terms_constants_and_residual_signs() {
-    let model = Model::new("mixed nonlinear range");
+    let model = Model::untyped("mixed nonlinear range");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -1.0 <= z <= 1.0);
     param!(model, rate = 0.5);
@@ -1469,7 +1469,7 @@ fn mixed_nonlinear_rows_preserve_affine_terms_constants_and_residual_signs() {
 
 #[test]
 fn logical_auxiliary_bounds_remain_binary_and_preserve_truth_tables() {
-    let model = Model::new("logical auxiliary bounds");
+    let model = Model::untyped("logical auxiliary bounds");
     boolean_variable!(model, a);
     boolean_variable!(model, b);
     boolean_variable!(model, c);
@@ -1496,7 +1496,7 @@ fn logical_auxiliary_bounds_remain_binary_and_preserve_truth_tables() {
 #[test]
 fn deep_logic_snapshots_and_reformulated_copies_are_stack_safe() {
     for negate in [false, true] {
-        let model = Model::new("deep logical model");
+        let model = Model::untyped("deep logical model");
         boolean_variable!(model, selected);
         let mut formula: LogicalExpr = selected.into();
         for _ in 0..20_000 {

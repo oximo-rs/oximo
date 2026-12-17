@@ -1,7 +1,7 @@
 use oximo_gdp::prelude::*;
 
 fn main() {
-    let model = Model::new("gdp_trailing_commas");
+    let model = Model::untyped("gdp_trailing_commas");
     boolean_variable!(model, selected[i in 0..2, j in 0..2,],);
     variable!(model, 0.0 <= x <= 2.0,);
     logical_constraint!(model, selected[0,1,],);

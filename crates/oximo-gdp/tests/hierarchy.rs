@@ -17,7 +17,7 @@ fn near(actual: Option<f64>, expected: f64) {
 fn parent_bounds_strengthen_relaxations_independently_of_declaration_order() {
     for inner_first in [false, true] {
         for enabled in [false, true] {
-            let model = Model::new("nested relaxation");
+            let model = Model::untyped("nested relaxation");
             variable!(model, 0.0 <= x <= 10.0);
             boolean_variable!(model, parent);
             boolean_variable!(model, other);
@@ -61,7 +61,7 @@ fn parent_bounds_strengthen_relaxations_independently_of_declaration_order() {
 #[test]
 fn ranges_and_inclusive_disjunctions_preserve_integer_feasibility() {
     for inclusive in [false, true] {
-        let model = Model::new("nested range");
+        let model = Model::untyped("nested range");
         variable!(model, 0.0 <= x <= 10.0);
         boolean_variable!(model, parent);
         boolean_variable!(model, other);
@@ -117,7 +117,7 @@ fn ranges_and_inclusive_disjunctions_preserve_integer_feasibility() {
 
 #[test]
 fn multiple_ancestors_have_telescoping_relaxations() {
-    let model = Model::new("three levels");
+    let model = Model::untyped("three levels");
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, root);
     boolean_variable!(model, root_other);
@@ -166,7 +166,7 @@ fn multiple_ancestors_have_telescoping_relaxations() {
 
 #[test]
 fn nonlinear_children_use_affine_ancestor_bounds_and_keep_global_domain_checks() {
-    let model = Model::new("nonlinear child");
+    let model = Model::untyped("nonlinear child");
     variable!(model, 0.0 <= x <= 3.0);
     param!(model, rate = 2.0);
     boolean_variable!(model, parent);
@@ -190,7 +190,7 @@ fn nonlinear_children_use_affine_ancestor_bounds_and_keep_global_domain_checks()
     }
     assert!(rate.set_param_value(1.0).is_err());
 
-    let unsafe_model = Model::new("unsafe global domain");
+    let unsafe_model = Model::untyped("unsafe global domain");
     variable!(unsafe_model, 0.0 <= z <= 3.0);
     boolean_variable!(unsafe_model, p);
     boolean_variable!(unsafe_model, c);
@@ -210,7 +210,7 @@ fn nonlinear_children_use_affine_ancestor_bounds_and_keep_global_domain_checks()
 #[test]
 fn shared_nonlinear_rows_use_each_parents_bounds_in_small_and_large_models() {
     for padding in [0, 5000] {
-        let model = Model::new("shared nonlinear scopes");
+        let model = Model::untyped("shared nonlinear scopes");
         variable!(model, 0.0 <= x <= 3.0);
         for index in 0..padding {
             model.__var(format!("unrelated{index}")).build();
@@ -240,7 +240,7 @@ fn shared_nonlinear_rows_use_each_parents_bounds_in_small_and_large_models() {
 #[test]
 fn explicit_global_m_values_keep_their_origin_and_disabling_propagation_disables_splitting() {
     for enabled in [false, true] {
-        let model = Model::new("explicit nested M");
+        let model = Model::untyped("explicit nested M");
         variable!(model, 0.0 <= x <= 10.0);
         boolean_variable!(model, parent);
         boolean_variable!(model, child);
@@ -270,7 +270,7 @@ fn explicit_global_m_values_keep_their_origin_and_disabling_propagation_disables
 
 #[test]
 fn ancestor_indicator_coefficient_precision_loss_is_atomic() {
-    let model = Model::new("ancestor cancellation");
+    let model = Model::untyped("ancestor cancellation");
     variable!(model, -8.0 <= x <= 0.0);
     boolean_variable!(model, parent);
     boolean_variable!(model, child);
@@ -295,7 +295,7 @@ fn ancestor_indicator_coefficient_precision_loss_is_atomic() {
 
 #[test]
 fn zero_active_bounds_survive_multiple_ancestor_shifts() {
-    let model = Model::new("zero nested bound");
+    let model = Model::untyped("zero nested bound");
     variable!(model, -10.0 <= x <= 10.0);
     boolean_variable!(model, root);
     boolean_variable!(model, parent);

@@ -1,0 +1,31 @@
+error[E0277]: `MilpOnly` cannot solve `oximo_core::ScalarFunctionData<oximo_core::Quadratic>`-in-`oximo_core::LessThan`
+  --> tests/ui/target_fail/typed_disjunct_quadratic.rs:19:5
+   |
+19 |     disjunct_constraint!(model, a, disk, x * x <= 4.0);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+   |
+help: the trait `Supports<oximo_core::ScalarFunctionData<oximo_core::Quadratic>, oximo_core::LessThan>` is not implemented for `MilpOnly`
+  --> tests/ui/target_fail/typed_disjunct_quadratic.rs:5:1
+   |
+ 5 | enum MilpOnly {}
+   | ^^^^^^^^^^^^^
+   = note: see the generated support table in the documentation of `MilpOnly`
+   = note: or build the model with `Model::untyped` to defer the check to solve time
+help: `MilpOnly` implements trait `Supports<F, S>`
+  --> tests/ui/target_fail/typed_disjunct_quadratic.rs:7:1
+   |
+ 7 | impl Supports<SingleVariable, Binary> for MilpOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Supports<SingleVariable, oximo_core::Binary>`
+...
+10 | impl Supports<ScalarFunctionData<Affine>, LessThan> for MilpOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+note: required by a bound in `DisjunctContext::<'a, T>::add_constraint`
+  --> $WORKSPACE/crates/oximo-core/src/gdp.rs
+   |
+   | impl<'a, T: Target> DisjunctContext<'a, T> {
+...
+   |     pub fn add_constraint<C: ScalarConstraintInput>(
+...
+   |         T: Supports<C::Function, C::Set>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `DisjunctContext::<'a, T>::add_constraint`
+   = note: this error originates in the macro `disjunct_constraint` (in Nightly builds, run with -Z macro-backtrace for more info)

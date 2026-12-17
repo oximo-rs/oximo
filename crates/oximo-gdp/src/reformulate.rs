@@ -4,7 +4,7 @@ use oximo_core::gdp::{
     BooleanId, BoundSide, DisjunctConstraintHandle, DisjunctSocConstraintHandle, DisjunctionHandle,
     DisjunctionId, GdpPlanningStatistics, GdpRangeHandles, GdpReformulationReport,
 };
-use oximo_core::{Expr, Model, ModelId, ReformulatedModel, VarId};
+use oximo_core::{Expr, Model, ModelCore, ModelId, ReformulatedModel, VarId};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use thiserror::Error;
@@ -514,7 +514,7 @@ impl GdpReformulationOptions {
     ///
     /// ```
     /// use oximo_gdp::prelude::*;
-    /// let model = Model::new("indexed references");
+    /// let model = Model::untyped("indexed references");
     /// variable!(model, 1.0 <= x[i in 0..3] <= 4.0);
     /// let options = GdpReformulationOptions::new(Hull::default())
     ///     .with_hull_reference_coordinates(x.iter().map(|(_, variable)| (variable, 1.0)));
@@ -681,7 +681,7 @@ pub enum GdpError {
     PlanningLimit { resource: &'static str, required: usize, limit: usize },
 }
 
-/// Explicit transformations of an ordinary `Model`.
+/// Planning and copying GDP transformations of any model.
 pub trait GdpModelExt {
     /// Fully plan and validate pending GDP components without modifying the model.
     /// Returns exact committed sizes, including nested copies and pattern weights.
@@ -690,12 +690,24 @@ pub trait GdpModelExt {
     /// Subsequent reformulation plans again using the then-current source model.
     ///
     /// # Errors
-    /// Returns the same validation and size-limit errors as [`Self::reformulate_gdp`].
+    /// Returns the same validation and size-limit errors as [`GdpReformulateExt::reformulate_gdp`].
     fn plan_gdp(
         &self,
         options: impl Into<GdpReformulationOptions>,
     ) -> Result<GdpPlanningSummary, GdpError>;
 
+    /// Transform an independent copy while preserving numeric source IDs.
+    ///
+    /// # Errors
+    /// Returns the same validation errors as [`GdpReformulateExt::reformulate_gdp`].
+    fn to_reformulated_gdp_model(
+        &self,
+        options: impl Into<GdpReformulationOptions>,
+    ) -> Result<ReformulatedModel, GdpError>;
+}
+
+/// In-place GDP reformulation of an untyped model.
+pub trait GdpReformulateExt {
     /// Validate all pending components and reformulate them in place.
     ///
     /// Accepts [`BigM`] or [`Hull`] directly, or [`GdpReformulationOptions`]
@@ -710,18 +722,22 @@ pub trait GdpModelExt {
         &self,
         options: impl Into<GdpReformulationOptions>,
     ) -> Result<GdpReformulationReport, GdpError>;
-
-    /// Transform an independent copy while preserving numeric source IDs.
-    ///
-    /// # Errors
-    /// Returns the same validation errors as the in-place method.
-    fn to_reformulated_gdp_model(
-        &self,
-        options: impl Into<GdpReformulationOptions>,
-    ) -> Result<ReformulatedModel, GdpError>;
 }
 
-impl GdpModelExt for Model {
+impl<T: oximo_core::target::IsUntyped> GdpReformulateExt for Model<T> {
+    fn reformulate_gdp(
+        &self,
+        options: impl Into<GdpReformulationOptions>,
+    ) -> Result<GdpReformulationReport, GdpError> {
+        let model = T::as_untyped(self);
+        let options = options.into();
+        let plan = PlanBuilder::build(model, &options)?;
+
+        Ok(plan.apply(model))
+    }
+}
+
+impl GdpModelExt for ModelCore {
     // TODO: We can expose a reusable validated plan to avoid repeating expensive planning
     // for large enumerations. Before applying it, detect changes to parameters,
     // variable bounds, and model structure, and reject or revalidate stale plans.
@@ -732,23 +748,13 @@ impl GdpModelExt for Model {
         Ok(PlanBuilder::build(self, &options.into())?.summary())
     }
 
-    fn reformulate_gdp(
-        &self,
-        options: impl Into<GdpReformulationOptions>,
-    ) -> Result<GdpReformulationReport, GdpError> {
-        let options = options.into();
-        let plan = PlanBuilder::build(self, &options)?;
-
-        Ok(plan.apply(self))
-    }
-
     fn to_reformulated_gdp_model(
         &self,
         options: impl Into<GdpReformulationOptions>,
     ) -> Result<ReformulatedModel, GdpError> {
         let options = options.into();
         let plan = PlanBuilder::build(self, &options)?;
-        let clone = self.__gdp_clone();
+        let clone = Model::from(self.__gdp_clone());
         plan.apply(&clone);
 
         Ok(ReformulatedModel::__from_model(clone))

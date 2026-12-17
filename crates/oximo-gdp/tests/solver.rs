@@ -4,6 +4,15 @@ use oximo_solver::{
     DualStatus, PrimalStatus, Solver, SolverError, SolverResult, TerminationStatus,
 };
 
+oximo_solver::profile! {
+    /// Affine rows and objectives with integer and binary variables.
+    struct LinearMip;
+    name = "linear MIP";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
 #[derive(Debug, Default)]
 struct RecordingSolver {
     calls: usize,
@@ -17,21 +26,10 @@ impl Solver for RecordingSolver {
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([oximo_expr::ExprClass::Linear])
-                .with_scalar_objectives([oximo_expr::ExprClass::Linear])
-                .with_kinds(oximo_solver::MODEL_KINDS)
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-        })
+        std::borrow::Cow::Owned(LinearMip::static_profile().clone().named(self.name()))
     }
 
-    fn solve(&mut self, model: &Model, fail: &bool) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, fail: &bool) -> Result<SolverResult, SolverError> {
         self.calls += 1;
         model.ensure_gdp_reformulated()?;
         if *fail {
@@ -43,7 +41,7 @@ impl Solver for RecordingSolver {
 
 #[test]
 fn backend_hook_cannot_accept_unreformulated_gdp() {
-    let model = Model::new("GDP capabilities");
+    let model = Model::untyped("GDP capabilities");
     objective!(model, Feasibility);
 
     boolean_variable!(model, active);
@@ -58,7 +56,7 @@ fn backend_hook_cannot_accept_unreformulated_gdp() {
 
 #[test]
 fn solve_reformulates_in_place_and_processes_only_new_components_on_reuse() {
-    let model = Model::new("solve GDP");
+    let model = Model::untyped("solve GDP");
 
     boolean_variable!(model, active);
     logical_constraint!(model, active);
@@ -82,7 +80,7 @@ fn solve_reformulates_in_place_and_processes_only_new_components_on_reuse() {
 
 #[test]
 fn missing_m_leaves_model_unchanged_and_does_not_call_backend() {
-    let model = Model::new("invalid GDP");
+    let model = Model::untyped("invalid GDP");
 
     variable!(model, x);
     boolean_variable!(model, active);
@@ -104,10 +102,10 @@ fn missing_m_leaves_model_unchanged_and_does_not_call_backend() {
 
 #[test]
 fn foreign_override_is_rejected_before_calling_backend() {
-    let other = Model::new("foreign");
+    let other = Model::untyped("foreign");
     boolean_variable!(other, selected);
     let foreign = disjunction!(other, [selected]);
-    let model = Model::new("target");
+    let model = Model::untyped("target");
     boolean_variable!(model, active);
     logical_constraint!(model, active);
     let source = model.to_string();
@@ -126,7 +124,7 @@ fn foreign_override_is_rejected_before_calling_backend() {
 
 #[test]
 fn backend_failure_remains_distinct_and_retains_successful_reformulation() {
-    let model = Model::new("backend failure");
+    let model = Model::untyped("backend failure");
 
     boolean_variable!(model, active);
     logical_constraint!(model, active);
@@ -143,7 +141,7 @@ fn backend_failure_remains_distinct_and_retains_successful_reformulation() {
 
 #[test]
 fn ordinary_models_pass_through_without_a_gdp_transformation() {
-    let model = Model::new("ordinary");
+    let model = Model::untyped("ordinary");
 
     variable!(model, 0.0 <= x <= 1.0);
     objective!(model, Max, x);
@@ -167,21 +165,10 @@ impl Solver for PrimalSolver {
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([oximo_expr::ExprClass::Linear])
-                .with_scalar_objectives([oximo_expr::ExprClass::Linear])
-                .with_kinds(oximo_solver::MODEL_KINDS)
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-        })
+        std::borrow::Cow::Owned(LinearMip::static_profile().clone().named(self.name()))
     }
 
-    fn solve(&mut self, model: &Model, _opts: &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, _opts: &()) -> Result<SolverResult, SolverError> {
         self.calls += 1;
         model.ensure_gdp_reformulated()?;
         let mut result = SolverResult::for_model(model);
@@ -200,7 +187,7 @@ struct DualSolver;
 
 #[test]
 fn cached_projection_plan_refreshes_when_only_source_parameters_are_added() {
-    let model = Model::new("parameter-only source update");
+    let model = Model::untyped("parameter-only source update");
 
     param!(model, cost = 2.0);
     variable!(model, x);
@@ -230,22 +217,11 @@ impl Solver for DualSolver {
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([oximo_expr::ExprClass::Linear])
-                .with_scalar_objectives([oximo_expr::ExprClass::Linear])
-                .with_kinds(oximo_solver::MODEL_KINDS)
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-        })
+        std::borrow::Cow::Owned(LinearMip::static_profile().clone().named(self.name()))
     }
 
-    fn solve(&mut self, model: &Model, opts: &()) -> Result<SolverResult, SolverError> {
-        let mut result = PrimalSolver::default().solve(model, opts)?;
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
+        let mut result = PrimalSolver::default().solve_core(model, opts)?;
         result.dual_status = DualStatus::FeasiblePoint;
         result.dual = model
             .constraints()
@@ -267,7 +243,7 @@ impl Solver for DualSolver {
 #[test]
 fn mixed_soc_and_gdp_counts_only_algebraic_source_rows() {
     for cones in [1, 2] {
-        let model = Model::new("mixed SOC and GDP projection");
+        let model = Model::untyped("mixed SOC and GDP projection");
         variable!(model, 0.0 <= x <= 10.0);
         variable!(model, 0.0 <= t <= 10.0);
         constraint!(model, source_row, x <= 8.0);
@@ -287,7 +263,7 @@ fn mixed_soc_and_gdp_counts_only_algebraic_source_rows() {
 
 #[test]
 fn standalone_hull_drops_every_generated_row_on_reuse_and_fresh_wrappers() {
-    let model = Model::new("standalone Hull projection");
+    let model = Model::untyped("standalone Hull projection");
 
     variable!(model, -2.0 <= x <= 10.0);
     boolean_variable!(model, active);
@@ -314,7 +290,7 @@ fn standalone_hull_drops_every_generated_row_on_reuse_and_fresh_wrappers() {
 
 #[test]
 fn interleaved_source_rows_survive_multiple_gdp_generations_and_wrapper_reuse() {
-    let model = Model::new("interleaved source rows");
+    let model = Model::untyped("interleaved source rows");
 
     variable!(model, -2.0 <= x <= 10.0);
     boolean_variable!(model, active);
@@ -344,12 +320,14 @@ fn interleaved_source_rows_survive_multiple_gdp_generations_and_wrapper_reuse() 
     }
 }
 
-#[derive(Debug, Default)]
-struct AppendingSolver {
+/// Appends to the solved model during its first solve, as a callback would.
+#[derive(Debug)]
+struct AppendingSolver<'m> {
+    model: &'m Model,
     appended: bool,
 }
 
-impl Solver for AppendingSolver {
+impl Solver for AppendingSolver<'_> {
     type Options = ();
 
     fn name(&self) -> &str {
@@ -357,25 +335,15 @@ impl Solver for AppendingSolver {
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([oximo_expr::ExprClass::Linear])
-                .with_scalar_objectives([oximo_expr::ExprClass::Linear])
-                .with_kinds(oximo_solver::MODEL_KINDS)
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-        })
+        std::borrow::Cow::Owned(LinearMip::static_profile().clone().named(self.name()))
     }
 
-    fn solve(&mut self, model: &Model, opts: &()) -> Result<SolverResult, SolverError> {
-        let result = DualSolver.solve(model, opts)?;
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
+        let result = DualSolver.solve_core(model, opts)?;
         if !self.appended {
-            let later = model.__var("callback_variable").bounds(0.0, 1.0).build();
-            model.add_constraint("callback_row", later.le(1.0));
+            assert_eq!(self.model.id(), model.id());
+            let later = self.model.__var("callback_variable").bounds(0.0, 1.0).build();
+            self.model.__add_constraint("callback_row", later.le(1.0));
             self.appended = true;
         }
         Ok(result)
@@ -384,13 +352,13 @@ impl Solver for AppendingSolver {
 
 #[test]
 fn backend_additions_enter_the_next_source_snapshot_and_parameters_stay_solve_local() {
-    let model = Model::new("callback snapshot");
+    let model = Model::untyped("callback snapshot");
 
     variable!(model, 0.0 <= x <= 10.0);
     param!(model, cost = 2.0);
     boolean_variable!(model, active);
     logical_constraint!(model, active);
-    let mut solver = AppendingSolver::default().with_gdp(BigM::default());
+    let mut solver = AppendingSolver { model: &model, appended: false }.with_gdp(BigM::default());
     let first = solver.solve(&model, &()).unwrap();
     let later = model.variable_id("callback_variable").unwrap();
     assert!(first.primal().unwrap().get(later).is_none());
@@ -408,7 +376,7 @@ fn backend_additions_enter_the_next_source_snapshot_and_parameters_stay_solve_lo
 
 #[test]
 fn solve_projects_results_and_keeps_hull_activations_queryable() {
-    let model = Model::new("projected GDP solve");
+    let model = Model::untyped("projected GDP solve");
 
     variable!(model, -2.0 <= x <= 10.0);
     boolean_variable!(model, a);
@@ -472,7 +440,7 @@ fn solve_projects_results_and_keeps_hull_activations_queryable() {
 
 #[test]
 fn solve_after_adding_gdp_and_source_variables_keeps_the_source_set_queryable() {
-    let model = Model::new("incremental projected GDP solve");
+    let model = Model::untyped("incremental projected GDP solve");
 
     variable!(model, -2.0 <= x <= 10.0);
     boolean_variable!(model, left);
@@ -541,7 +509,7 @@ fn solve_after_adding_gdp_and_source_variables_keeps_the_source_set_queryable() 
 
 #[test]
 fn sos_then_gdp_projects_only_original_declarations_and_refreshes_after_more_sos() {
-    let model = Model::new("SOS then GDP projection");
+    let model = Model::untyped("SOS then GDP projection");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, 0.0 <= y <= 4.0);
@@ -580,7 +548,7 @@ fn sos_then_gdp_projects_only_original_declarations_and_refreshes_after_more_sos
 
 #[test]
 fn indicator_then_gdp_drops_generated_indicator_rows() {
-    let model = Model::new("indicator then GDP projection");
+    let model = Model::untyped("indicator then GDP projection");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, trigger, Bin);
@@ -600,7 +568,7 @@ fn indicator_then_gdp_drops_generated_indicator_rows() {
 
 #[test]
 fn nested_gdp_projection_keeps_declared_booleans_and_explicit_activation_weights() {
-    let model = Model::new("nested GDP source projection");
+    let model = Model::untyped("nested GDP source projection");
 
     variable!(model, 0.0 <= x <= 4.0);
     let original = constraint!(model, original, x <= 4.0);
@@ -653,7 +621,7 @@ fn nested_gdp_projection_keeps_declared_booleans_and_explicit_activation_weights
 
 #[test]
 fn sos_only_history_is_projected_even_without_a_gdp_report() {
-    let model = Model::new("SOS-only projection");
+    let model = Model::untyped("SOS-only projection");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, 0.0 <= y <= 4.0);
@@ -681,7 +649,7 @@ fn sos_only_history_is_projected_even_without_a_gdp_report() {
 
 #[test]
 fn pending_logic_invalidates_cached_requirements_before_any_native_rows_exist() {
-    let model = Model::new("pending logical edits");
+    let model = Model::untyped("pending logical edits");
     objective!(model, Feasibility);
 
     let solver = RecordingSolver::default();
@@ -706,13 +674,15 @@ fn pending_logic_invalidates_cached_requirements_before_any_native_rows_exist() 
 struct ConeSolver {
     soc: bool,
     rotated: bool,
+    /// Support is decided by an external component, as for GAMS sub-solvers.
+    uncertain: bool,
     cones: Vec<usize>,
     heads: Vec<SocKind>,
 }
 
 impl ConeSolver {
     const fn new(soc: bool, rotated: bool) -> Self {
-        Self { soc, rotated, cones: Vec::new(), heads: Vec::new() }
+        Self { soc, rotated, uncertain: false, cones: Vec::new(), heads: Vec::new() }
     }
 }
 
@@ -724,20 +694,23 @@ impl Solver for ConeSolver {
     }
 
     fn profile(&self, _opts: &()) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        let mut profile = oximo_solver::SolverProfile::new(self.name()).with_soc(self.soc);
-        if !self.rotated {
-            profile = profile.with_support(
-                oximo_solver::Requirement::Constraint(oximo_solver::ConstraintSignature::of::<
-                    oximo_gdp::core::VectorAffineData,
-                    oximo_gdp::core::RotatedSecondOrderCone,
-                >()),
-                oximo_solver::RequirementSupport::Unsupported,
-            );
+        use oximo_gdp::core::target::RouteKind;
+        use oximo_gdp::core::{RotatedSecondOrderCone, SecondOrderCone, VectorAffineData};
+        let mut profile = oximo_solver::SolverProfile::new(self.name());
+        if self.soc {
+            profile = profile.with_pair::<VectorAffineData, SecondOrderCone>(RouteKind::Native);
+            if self.rotated {
+                profile = profile
+                    .with_pair::<VectorAffineData, RotatedSecondOrderCone>(RouteKind::Native);
+            }
+        }
+        if self.uncertain {
+            profile = profile.with_external_uncertainty("an external sub-solver decides");
         }
         std::borrow::Cow::Owned(profile)
     }
 
-    fn solve(&mut self, model: &Model, (): &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, (): &()) -> Result<SolverResult, SolverError> {
         model.ensure_gdp_reformulated()?;
         self.cones.push(model.num_soc_constraints());
         self.heads.extend(model.soc_constraints().iter().map(oximo_gdp::core::SocConstraint::kind));
@@ -775,7 +748,7 @@ fn conic_hull() -> Hull {
 
 #[test]
 fn generated_cones_are_dropped_around_later_source_cones() {
-    let model = Model::new("interleaved cones");
+    let model = Model::untyped("interleaved cones");
     let (first, x, z) = conic_disks(&model);
     let mut solver = ConeSolver::new(true, true).with_gdp(conic_hull());
 
@@ -793,7 +766,7 @@ fn generated_cones_are_dropped_around_later_source_cones() {
 
 #[test]
 fn backends_without_rotated_cones_get_algebraic_cones() {
-    let model = Model::new("algebraic cones");
+    let model = Model::untyped("algebraic cones");
     conic_disks(&model);
     let mut solver = ConeSolver::new(false, false).with_gdp(conic_hull());
 
@@ -811,8 +784,20 @@ fn backends_without_rotated_cones_get_algebraic_cones() {
 }
 
 #[test]
+fn declared_cones_are_used_when_an_external_component_decides_support() {
+    let model = Model::untyped("uncertain cones");
+    conic_disks(&model);
+    let cones = ConeSolver { uncertain: true, ..ConeSolver::new(true, false) };
+    let mut solver = cones.with_gdp(conic_hull());
+
+    solver.solve(&model, &()).unwrap();
+    let reports = model.gdp_reformulations();
+    assert_eq!(reports[0].generated_soc_constraints, 1..3);
+}
+
+#[test]
 fn backends_with_only_standard_cones_get_exact_standard_cones() {
-    let model = Model::new("standard cones");
+    let model = Model::untyped("standard cones");
     conic_disks(&model);
     let mut solver = ConeSolver::new(true, false).with_gdp(conic_hull());
 

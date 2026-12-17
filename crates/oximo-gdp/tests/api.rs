@@ -2,7 +2,7 @@ use oximo_gdp::prelude::*;
 
 #[test]
 fn source_handles_rebind_to_independent_models_and_keep_option_provenance() {
-    let model = Model::new("handles");
+    let model = Model::untyped("handles");
 
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, a);
@@ -26,7 +26,7 @@ fn source_handles_rebind_to_independent_models_and_keep_option_provenance() {
     assert!(model.disjunction_handle_from_id(DisjunctionId(u32::MAX)).is_none());
     assert!(model.logical_constraint_handle_from_id(LogicalConstraintId(u32::MAX)).is_none());
 
-    let clone = model.__gdp_clone();
+    let clone = Model::from(model.__gdp_clone());
     let rebound = clone.disjunct_constraint_handle_from_id(row.id()).unwrap();
 
     assert_eq!(rebound.id(), row.id());
@@ -59,7 +59,7 @@ fn source_handles_rebind_to_independent_models_and_keep_option_provenance() {
 
 #[test]
 fn inspection_distinguishes_live_borrows_owned_snapshots_and_lifecycle() {
-    let model = Model::new("inspection");
+    let model = Model::untyped("inspection");
 
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, active);
@@ -88,7 +88,7 @@ fn inspection_distinguishes_live_borrows_owned_snapshots_and_lifecycle() {
 
 #[test]
 fn copied_family_handles_and_borrowed_booleans_feed_logical_builders() {
-    let model = Model::new("families");
+    let model = Model::untyped("families");
 
     let indices = Set::from_ints([0, 1, 2]);
     boolean_variable!(model, decisions[i in indices]);
@@ -110,7 +110,7 @@ fn copied_family_handles_and_borrowed_booleans_feed_logical_builders() {
 
 #[test]
 fn range_overrides_follow_lower_and_upper_sides_for_both_representations() {
-    let model = Model::new("ranges");
+    let model = Model::untyped("ranges");
 
     variable!(model, -10.0 <= x <= 10.0);
     variable!(model, -2.0 <= lo <= -1.0);
@@ -148,7 +148,7 @@ fn range_overrides_follow_lower_and_upper_sides_for_both_representations() {
 
 #[test]
 fn gdp_families_take_the_same_key_forms_as_other_families() {
-    let model = Model::new("gdp_keys");
+    let model = Model::untyped("gdp_keys");
     let modes = Set::strings(["on", "off"]);
     boolean_variable!(model, pick[_m in modes]);
     let on = pick.get("on").unwrap().id();
@@ -167,7 +167,7 @@ fn gdp_families_take_the_same_key_forms_as_other_families() {
 #[test]
 #[should_panic(expected = "must not repeat a key")]
 fn families_reject_repeated_keys() {
-    let model = Model::new("repeated_keys");
+    let model = Model::untyped("repeated_keys");
     let indices = Set::from_ints([5, 6, 5]);
     boolean_variable!(model, _decisions[i in indices]);
 }

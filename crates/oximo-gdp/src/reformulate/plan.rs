@@ -11,10 +11,11 @@ use oximo_core::gdp::{
     GdpReformulationReportData,
 };
 use oximo_core::{
-    Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, Model, ParamId,
+    Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, ParamId,
     ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
+use oximo_core::{Model, ModelCore};
 use oximo_expr::{QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -248,7 +249,7 @@ pub(super) struct ValidatedPlan(PlanBuilder);
 
 impl PlanBuilder {
     pub(super) fn build(
-        model: &Model,
+        model: &ModelCore,
         options: &GdpReformulationOptions,
     ) -> Result<ValidatedPlan, GdpError> {
         let options = &*options.planned();
@@ -369,7 +370,7 @@ impl PlanBuilder {
 
     fn selection_rows(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &oximo_core::gdp::GdpSnapshot,
         disjunction_start: usize,
         options: &GdpReformulationOptions,
@@ -633,7 +634,7 @@ impl PlanBuilder {
 
     pub(super) fn row(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         source: Option<&[SignedExpr]>,
         linear: Linear,
         lower: f64,
@@ -672,7 +673,7 @@ impl PlanBuilder {
     /// Plan the cone `||members|| <= t` or `||members||^2 <= 2 u v`.
     pub(super) fn cone(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         members: Vec<Linear>,
         head: SocHead<Linear>,
     ) -> Result<SocConstraintId, GdpError> {
@@ -721,7 +722,7 @@ impl PlanBuilder {
     /// algebraic output squares.
     pub(super) fn cone_constraints(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         members: Vec<Linear>,
         head: SocHead<Linear>,
     ) -> Result<(Vec<GdpGeneratedConstraint>, Vec<GeneratedVarId>), GdpError> {
@@ -757,7 +758,7 @@ impl PlanBuilder {
     /// Returns the new head and each copy with its definition `s - h`.
     pub(super) fn head_copies(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         head: SocHead<Linear>,
         mut upper: impl FnMut(&Linear) -> f64,
     ) -> Result<(SocHead<Linear>, HeadCopies), GdpError> {
@@ -779,7 +780,7 @@ impl PlanBuilder {
     /// distinct indicator coefficients.
     pub(super) fn numeric_row(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         source: Option<&[SignedExpr]>,
         linear: Linear,
         lower: f64,
@@ -796,13 +797,13 @@ impl PlanBuilder {
         self.variables.iter().map(|&(_, _, _, lower, upper)| (lower, upper))
     }
 
-    pub(super) fn auxiliary(&mut self, model: &Model) -> Result<Linear, GdpError> {
+    pub(super) fn auxiliary(&mut self, model: &ModelCore) -> Result<Linear, GdpError> {
         Ok(Linear::variable(self.variable(model, Domain::Binary, 0.0, 1.0)?))
     }
 
     pub(super) fn variable(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         domain: Domain,
         lower: f64,
         upper: f64,
@@ -816,7 +817,7 @@ impl PlanBuilder {
 
     fn push_variable(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         domain: Domain,
         lower: f64,
         upper: f64,
