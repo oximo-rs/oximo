@@ -1,3 +1,4 @@
+use oximo_core::ModelCore;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::{AffineTerms, Extracted, LoweringContext, PreparedExpressions};
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result};
@@ -6,8 +7,8 @@ use std::time::Instant;
 use gurobi_rs::expr::LinExpr;
 use gurobi_rs::prelude::*;
 use oximo_core::{
-    AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, IndicatorConstraintId, Model,
-    ModelId, ModelKind, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
+    AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, IndicatorConstraintId, ModelId,
+    ModelSignature, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
     SocForm, SosConstraint, SosConstraintId, SosType, VarId, var_name,
 };
 use oximo_expr::{ExprArena, ExprId, LinearTerms, QuadraticTerms, describe_nonlinear_term};
@@ -45,14 +46,14 @@ pub(crate) fn map_gurobi_err(e: gurobi_rs::Error) -> SolverError {
 /// # Panics
 ///
 /// Panics if model variable or constraint indices overflow `u32`.
-pub fn solve(model: &Model, opts: &GurobiOptions) -> Result<SolverResult, SolverError> {
-    let prepared = prepare_model(model)?;
-    let planned = plan_prepared(model, &prepared, opts, false)?;
-    let kind = prepared.kind();
+pub fn solve(model: &ModelCore, opts: &GurobiOptions) -> Result<SolverResult, SolverError> {
+    let prepared = crate::Gurobi::static_profile().prepare_checked(model)?;
+    let planned = plan_checked(&prepared, opts, false)?;
+    let signature = prepared.signature();
     let env = default_env()?;
     let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
-    run_and_collect(&mut built, kind, model)
+    run_and_collect(&mut built, signature, model)
 }
 
 /// Create the default Gurobi [`Env`].
@@ -382,15 +383,19 @@ fn remove_generated(
 /// Returns a [`SolverError`] if the model contains nonlinear expressions Gurobi
 /// cannot represent or Gurobi reports an error during setup.
 #[cfg(any(test, feature = "benchmark-support"))]
-pub(crate) fn build(model: &Model, opts: &GurobiOptions, env: &Env) -> Result<Built, SolverError> {
-    let prepared = prepare_model(model)?;
-    let planned = plan_prepared(model, &prepared, opts, false)?;
+pub(crate) fn build(
+    model: &ModelCore,
+    opts: &GurobiOptions,
+    env: &Env,
+) -> Result<Built, SolverError> {
+    let prepared = crate::Gurobi::static_profile().prepare_checked(model)?;
+    let planned = plan_checked(&prepared, opts, false)?;
     build_planned(model, opts, env, planned)
 }
 
 #[cfg(test)]
 pub(crate) fn build_prepared(
-    model: &Model,
+    model: &ModelCore,
     opts: &GurobiOptions,
     env: &Env,
     prepared: &LoweringContext<'_>,
@@ -415,58 +420,30 @@ impl<'m> std::ops::Deref for PlannedPreparation<'_, 'm> {
     }
 }
 
-pub(crate) fn validate_declarations(model: &Model) -> Result<(), SolverError> {
-    // Keep complete compatibility diagnostics when no context can be captured.
-    if model.ensure_objective_declared().is_err() || model.has_unreformulated_gdp() {
-        crate::PROFILE.check_model(model).into_result()?;
-    }
-
-    Ok(())
-}
-
-fn prepare_model(model: &Model) -> Result<LoweringContext<'_>, SolverError> {
-    validate_declarations(model)?;
-    LoweringContext::new(model)
-}
-
-fn check_psd(model: &Model) -> Result<(), SolverError> {
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    Ok(())
-}
-
-/// Check declared capabilities and reject PSD constraints.
-pub(crate) fn check_capabilities(
-    model: &Model,
-    prepared: &LoweringContext<'_>,
-) -> Result<(), SolverError> {
-    crate::PROFILE.check_prepared(model, prepared)?.into_result()?;
-    check_psd(model)
-}
-
-/// Check capabilities and every body's operators.
+/// Check the profile and every body's operators.
 #[cfg(test)]
 pub(crate) fn validate_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
 ) -> Result<(), SolverError> {
-    check_capabilities(model, prepared)?;
+    crate::Gurobi::static_profile().check_prepared(model, prepared)?.into_result()?;
     validate_model_operators(prepared)
 }
 
-/// Check capabilities, then validate and build every native buffer.
+/// Check the profile, then validate and build every native buffer.
+#[cfg(test)]
 pub(crate) fn plan_prepared<'p, 'm>(
-    model: &Model,
+    model: &ModelCore,
     prepared: &'p LoweringContext<'m>,
     opts: &GurobiOptions,
     retain_coefficients: bool,
 ) -> Result<PlannedPreparation<'p, 'm>, SolverError> {
-    check_capabilities(model, prepared)?;
+    crate::Gurobi::static_profile().check_prepared(model, prepared)?.into_result()?;
     plan_checked(prepared, opts, retain_coefficients)
 }
 
-/// Validate and build every native buffer, after [`check_capabilities`].
+/// Validate and build every native buffer, for a model that passed the
+/// profile check with `prepared` captured.
 pub(crate) fn plan_checked<'p, 'm>(
     prepared: &'p LoweringContext<'m>,
     opts: &GurobiOptions,
@@ -480,7 +457,7 @@ pub(crate) fn plan_checked<'p, 'm>(
         .map(|o| plan_objective(prepared, o.expr, o.sense, n_vars))
         .transpose()?;
     let algebraic = constraints.algebraic();
-    let linear_only = matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP);
+    let linear_only = prepared.signature().is_linear();
     let weight = if linear_only { Weight::Light } else { Weight::Heavy };
     let rows = plan_rows(
         prepared,
@@ -498,23 +475,15 @@ pub(crate) fn plan_checked<'p, 'm>(
 }
 
 pub(crate) fn build_planned(
-    model: &Model,
+    model: &ModelCore,
     opts: &GurobiOptions,
     env: &Env,
     planned: PlannedPreparation<'_, '_>,
 ) -> Result<Built, SolverError> {
     let PlannedPreparation { prepared, objective, rows, socs, indicators } = planned;
     let parallel = opts.parallel_build;
-    let kind = prepared.kind();
-    let nonlinear_kind = matches!(
-        kind,
-        ModelKind::QP
-            | ModelKind::MIQP
-            | ModelKind::QCP
-            | ModelKind::MIQCP
-            | ModelKind::NLP
-            | ModelKind::MINLP
-    );
+    let signature = prepared.signature();
+    let nonlinear_kind = !signature.is_linear() && !signature.is_second_order_conic();
 
     let vars = prepared.variables();
     let sos = prepared.constraints().special_ordered_sets();
@@ -622,20 +591,20 @@ fn validate_roots(
 /// Returns a [`SolverError`] if Gurobi reports an error during optimization.
 pub(crate) fn run_and_collect(
     built: &mut Built,
-    kind: ModelKind,
-    model: &Model,
+    signature: ModelSignature,
+    model: &ModelCore,
 ) -> Result<SolverResult, SolverError> {
     let started = Instant::now();
     built.model.optimize().map_err(map_gurobi_err)?;
-    collect_after_optimize(built, kind, model, started.elapsed())
+    collect_after_optimize(built, signature, model, started.elapsed())
 }
 
 /// Optimize with a user callback and collect results through the same path as
 /// an ordinary solve. Callback failures are surfaced as [`SolverError`].
 pub(crate) fn run_and_collect_with_callback<F>(
     built: &mut Built,
-    kind: ModelKind,
-    model: &Model,
+    signature: ModelSignature,
+    model: &ModelCore,
     callback: &mut F,
     mask: Option<gurobi_rs::callback::CallbackMask>,
 ) -> Result<SolverResult, SolverError>
@@ -648,13 +617,13 @@ where
         None => built.model.optimize_with_callback(callback),
     }
     .map_err(map_gurobi_err)?;
-    collect_after_optimize(built, kind, model, started.elapsed())
+    collect_after_optimize(built, signature, model, started.elapsed())
 }
 
 fn collect_after_optimize(
     built: &mut Built,
-    kind: ModelKind,
-    model: &Model,
+    signature: ModelSignature,
+    model: &ModelCore,
     elapsed: std::time::Duration,
 ) -> Result<SolverResult, SolverError> {
     let native_status = built.model.get_attr(attr::Status).map_err(map_gurobi_err)?;
@@ -662,7 +631,7 @@ fn collect_after_optimize(
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let iterations = built.model.get_attr(attr::IterCount).unwrap_or(0.0) as u64;
     let (solutions, reduced_costs, dual, soc_dual, dual_available) = collect_solution(
-        kind,
+        signature,
         &mut built.model,
         &built.vars,
         &built.constrs,
@@ -678,14 +647,12 @@ fn collect_after_optimize(
 
     let best_bound = built.model.get_attr(attr::ObjBound).ok().filter(|b| b.is_finite());
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let node_count = matches!(
-        kind,
-        ModelKind::MILP | ModelKind::MIQP | ModelKind::MIQCP | ModelKind::MISOCP | ModelKind::MINLP
-    )
-    .then(|| built.model.get_attr(attr::NodeCount).ok())
-    .flatten()
-    .filter(|count| count.is_finite() && *count >= 0.0)
-    .map(|count| count as u64);
+    let node_count = signature
+        .has_discrete_variables()
+        .then(|| built.model.get_attr(attr::NodeCount).ok())
+        .flatten()
+        .filter(|count| count.is_finite() && *count >= 0.0)
+        .map(|count| count as u64);
     let (major, minor, technical) = gurobi_rs::version();
 
     Ok(finalize_result(
@@ -694,7 +661,7 @@ fn collect_after_optimize(
             model_id: built.model_id,
             termination,
             primal_status: PrimalStatus::NoSolution,
-            dual_status: collected_dual_status(kind, dual_available, !solutions.is_empty()),
+            dual_status: collected_dual_status(signature, dual_available, !solutions.is_empty()),
             solutions,
             dual,
             soc_dual,
@@ -707,7 +674,7 @@ fn collect_after_optimize(
             node_count,
             raw_status: Some(format!("{native_status:?}").into()),
             raw_log: None,
-            solver_name: Some(crate::NAME.into()),
+            solver_name: Some(crate::Gurobi::NAME.into()),
             solver_version: Some(format!("{major}.{minor}.{technical}").into()),
             parameters: built.parameters.clone(),
         },
@@ -718,7 +685,7 @@ fn collect_after_optimize(
 
 /// Build, optimize with a callback, and collect the ordinary solver result.
 pub fn solve_with_callback<F>(
-    model: &Model,
+    model: &ModelCore,
     opts: &GurobiOptions,
     callback: &mut F,
     mask: Option<gurobi_rs::callback::CallbackMask>,
@@ -726,13 +693,13 @@ pub fn solve_with_callback<F>(
 where
     F: gurobi_rs::callback::Callback,
 {
-    let prepared = prepare_model(model)?;
-    let planned = plan_prepared(model, &prepared, opts, false)?;
-    let kind = prepared.kind();
+    let prepared = crate::Gurobi::static_profile().prepare_checked(model)?;
+    let planned = plan_checked(&prepared, opts, false)?;
+    let signature = prepared.signature();
     let env = default_env()?;
     let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
-    run_and_collect_with_callback(&mut built, kind, model, callback, mask)
+    run_and_collect_with_callback(&mut built, signature, model, callback, mask)
 }
 
 /// Build `model`, solve it, and when Gurobi finds it infeasible compute an
@@ -749,9 +716,9 @@ where
 /// # Panics
 ///
 /// Panics if a constraint, SOC, or variable index overflows `u32`.
-pub fn compute_iis(model: &Model, opts: &GurobiOptions) -> Result<Iis, SolverError> {
-    let prepared = prepare_model(model)?;
-    let planned = plan_prepared(model, &prepared, opts, false)?;
+pub fn compute_iis(model: &ModelCore, opts: &GurobiOptions) -> Result<Iis, SolverError> {
+    let prepared = crate::Gurobi::static_profile().prepare_checked(model)?;
+    let planned = plan_checked(&prepared, opts, false)?;
     let env = default_env()?;
     let mut built = build_planned(model, opts, &env, planned)?;
     drop(prepared);
@@ -1703,14 +1670,20 @@ type Collected = (
     bool,
 );
 
-fn supports_dual_attributes(kind: ModelKind) -> bool {
-    matches!(kind, ModelKind::LP | ModelKind::QP | ModelKind::QCP | ModelKind::SOCP)
+/// Gurobi exposes duals and reduced costs for continuous models without
+/// general nonlinear expressions.
+fn supports_dual_attributes(signature: ModelSignature) -> bool {
+    !signature.has_discrete_variables() && !signature.has_nonlinear()
 }
 
-fn collected_dual_status(kind: ModelKind, dual_available: bool, has_solution: bool) -> DualStatus {
+fn collected_dual_status(
+    signature: ModelSignature,
+    dual_available: bool,
+    has_solution: bool,
+) -> DualStatus {
     if dual_available {
         DualStatus::FeasiblePoint
-    } else if !has_solution || !supports_dual_attributes(kind) {
+    } else if !has_solution || !supports_dual_attributes(signature) {
         DualStatus::NoSolution
     } else {
         DualStatus::Unknown
@@ -1718,7 +1691,7 @@ fn collected_dual_status(kind: ModelKind, dual_available: bool, has_solution: bo
 }
 
 fn collect_solution(
-    kind: ModelKind,
+    signature: ModelSignature,
     model: &mut gurobi_rs::Model,
     vars: &[gurobi_rs::Var],
     constrs: &[ConstraintHandle],
@@ -1746,7 +1719,7 @@ fn collect_solution(
     // where Gurobi refuses the attributes.
     // LP/QP always have duals, QCP/SOCP rows only when the user opted into
     // `QCPDual=1`.
-    if !supports_dual_attributes(kind) {
+    if !supports_dual_attributes(signature) {
         return (
             solutions,
             SolutionValues::default(),
@@ -1916,7 +1889,7 @@ mod status_tests {
     #[test]
     fn pooled_points_share_translation_parameters_before_normalization() {
         use oximo_core::prelude::*;
-        let model = Model::new("pooled parameter snapshots");
+        let model = Model::untyped("pooled parameter snapshots");
         param!(model, p = 2.0);
         variable!(model, x, Binary);
         variable!(model, y, Binary);
@@ -1942,11 +1915,24 @@ mod status_tests {
 
     #[test]
     fn integer_incumbents_do_not_report_dual_status() {
-        assert_eq!(collected_dual_status(ModelKind::MILP, false, true), DualStatus::NoSolution);
-        assert_eq!(collected_dual_status(ModelKind::MINLP, false, true), DualStatus::NoSolution);
-        assert_eq!(collected_dual_status(ModelKind::QP, false, true), DualStatus::Unknown);
-        assert_eq!(collected_dual_status(ModelKind::QP, false, false), DualStatus::NoSolution);
-        assert_eq!(collected_dual_status(ModelKind::MILP, true, true), DualStatus::FeasiblePoint);
+        use oximo_core::prelude::*;
+        let milp = Model::untyped("milp");
+        variable!(milp, z, Bin);
+        objective!(milp, Min, z);
+        let milp = milp.signature();
+        let minlp = Model::untyped("minlp");
+        variable!(minlp, 0.0 <= z <= 1.0, Int);
+        objective!(minlp, Min, z.exp());
+        let minlp = minlp.signature();
+        let qp = Model::untyped("qp");
+        variable!(qp, x);
+        objective!(qp, Min, x * x);
+        let qp = qp.signature();
+        assert_eq!(collected_dual_status(milp, false, true), DualStatus::NoSolution);
+        assert_eq!(collected_dual_status(minlp, false, true), DualStatus::NoSolution);
+        assert_eq!(collected_dual_status(qp, false, true), DualStatus::Unknown);
+        assert_eq!(collected_dual_status(qp, false, false), DualStatus::NoSolution);
+        assert_eq!(collected_dual_status(milp, true, true), DualStatus::FeasiblePoint);
     }
 
     #[test]
@@ -1991,6 +1977,7 @@ mod status_tests {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
 
     use super::*;
@@ -1999,7 +1986,7 @@ pub mod benchmark_support {
     pub const THRESHOLD: usize = 1_024;
 
     pub fn model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("gurobi_extract_bench");
+        let model = Model::untyped("gurobi_extract_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let z = model.__var("z").lb(-5.0).ub(5.0).build();
@@ -2039,7 +2026,7 @@ pub mod benchmark_support {
 
     /// LP with about 20 nonzeros per row: half `<=` rows and half ranges.
     pub fn lp_dense(rows: usize) -> Model {
-        let model = Model::new("gurobi_lp_dense_bench");
+        let model = Model::untyped("gurobi_lp_dense_bench");
         let xs = columns(&model);
         for i in 0..rows {
             let body = affine(&xs, i, 20);
@@ -2060,7 +2047,7 @@ pub mod benchmark_support {
 
     /// QCP whose rows carry eight squares plus a cross term over spread columns.
     pub fn qcp(rows: usize) -> Model {
-        let model = Model::new("gurobi_qcp_bench");
+        let model = Model::untyped("gurobi_qcp_bench");
         let xs = columns(&model);
         for i in 0..rows {
             let a = xs[i % COLUMNS];
@@ -2076,7 +2063,7 @@ pub mod benchmark_support {
 
     /// NLP rows mixing products, exp/log trees and abs/min auxiliaries.
     pub fn nlp(rows: usize) -> Model {
-        let model = Model::new("gurobi_nlp_bench");
+        let model = Model::untyped("gurobi_nlp_bench");
         let xs = columns(&model);
         for i in 0..rows {
             let x = xs[i % COLUMNS];
@@ -2096,7 +2083,7 @@ pub mod benchmark_support {
     /// Explicit cones with affine heads and a mix of single-variable and affine
     /// terms.
     pub fn soc(rows: usize) -> Model {
-        let model = Model::new("gurobi_soc_bench");
+        let model = Model::untyped("gurobi_soc_bench");
         let xs = columns(&model);
         let spread = |i: usize, width: usize| -> oximo_expr::Expr<'_, oximo_expr::Affine> {
             (0..width)
@@ -2147,12 +2134,13 @@ pub mod benchmark_support {
 #[cfg(test)]
 mod refresh_tests {
     use super::*;
+    use oximo_core::Model;
     use oximo_core::prelude::*;
     use oximo_solver::resident::PreparationChange;
 
     #[test]
     fn linear_row_refresh_sums_repeated_variables_and_clears_removed_coefficients() {
-        let m = Model::new("repeated row coefficients");
+        let m = Model::untyped("repeated row coefficients");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         let row = constraint!(m, row, x + y <= 6.0);
@@ -2189,7 +2177,7 @@ mod refresh_tests {
 
     #[test]
     fn refresh_rebuilds_for_missing_active_mappings() {
-        let m = Model::new("missing active mappings");
+        let m = Model::untyped("missing active mappings");
 
         param!(m, p = 1.0);
         variable!(m, -2.0 <= x <= 2.0);
@@ -2220,10 +2208,11 @@ mod refresh_tests {
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
 
     fn mixed_model(rows: usize) -> Model {
-        let model = Model::new("parallel_equivalence");
+        let model = Model::untyped("parallel_equivalence");
         let xs: Vec<_> =
             (0..64).map(|j| model.__var(format!("x{j}")).lb(-2.0).ub(2.0).build()).collect();
         for i in 0..rows {
@@ -2287,7 +2276,7 @@ mod parallel_tests {
     }
 
     fn build_with(model: &Model, env: &Env, parallel: bool) -> Built {
-        let prepared = prepare_model(model).unwrap();
+        let prepared = crate::Gurobi::static_profile().prepare_checked(model).unwrap();
         let options = GurobiOptions::default().parallel_build(parallel);
         let planned = plan_prepared(model, &prepared, &options, true).unwrap();
         build_planned(model, &options, env, planned).unwrap()

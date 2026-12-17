@@ -1,15 +1,15 @@
 use gurobi_rs::prelude::*;
-use oximo_core::{Model, ModelKind};
-use oximo_solver::incremental::{refresh_snapshot, snapshot_prepared};
+use oximo_core::ModelCore;
+use oximo_core::ModelSignature;
+use oximo_solver::incremental::{SnapshotObjective, refresh_snapshot, snapshot_prepared};
 use oximo_solver::resident::{PersistentPreparation, PreparationChange};
 use oximo_solver::{Iis, Snapshot, Solver, SolverError, SolverResult};
 
 use crate::GurobiOptions;
 use crate::options::apply as apply_options;
 use crate::translate::{
-    Built, PlannedPreparation, build_planned, check_capabilities, compute_iis_resident,
-    default_env, map_gurobi_err, plan_checked, run_and_collect, validate_declarations,
-    validate_model_operators,
+    Built, PlannedPreparation, build_planned, compute_iis_resident, default_env, map_gurobi_err,
+    plan_checked, run_and_collect, validate_model_operators,
 };
 use crate::{Callback, CallbackMask};
 
@@ -98,7 +98,7 @@ impl GurobiPersistent {
     /// Discard any resident instance and rebuild from the current model state.
     fn rebuild(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         planned: PlannedPreparation<'_, '_>,
         opts: &GurobiOptions,
     ) -> Result<(), SolverError> {
@@ -109,10 +109,10 @@ impl GurobiPersistent {
         // The fast path needs a linear snapshot and is unsafe for SC/SI variables
         // (whose Gurobi lower bound is the gap floor, not `Variable::lb`), so
         // those rebuild every solve.
-        let snap = if matches!(planned.kind(), ModelKind::LP | ModelKind::MILP)
+        let snap = if planned.signature().is_linear()
             && !planned.variables().iter().any(|v| v.domain.semi_threshold().is_some())
         {
-            Some(snapshot_prepared(model, &planned)?)
+            Some(snapshot_prepared(model, &planned, SnapshotObjective::RequireLinear)?)
         } else {
             None
         };
@@ -126,25 +126,23 @@ impl GurobiPersistent {
     /// solve.
     fn solve_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
     ) -> Result<SolverResult, SolverError> {
-        let kind = self.update_resident(model, opts)?;
+        let signature = self.update_resident(model, opts)?;
         let st = self.state.as_mut().expect("state present before solve");
-        run_and_collect(&mut st.built, kind, model)
+        run_and_collect(&mut st.built, signature, model)
     }
 
     fn update_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
-    ) -> Result<ModelKind, SolverError> {
-        validate_declarations(model)?;
-        let prepared = self.preparation.prepare(model)?;
-        let kind = prepared.kind();
+    ) -> Result<ModelSignature, SolverError> {
+        let prepared = self.preparation.prepare_checked(model, crate::Gurobi::static_profile())?;
+        let signature = prepared.signature();
         let callback_rebuild = self.callback_state
             && !matches!(self.preparation.change(), PreparationChange::Unchanged);
-        check_capabilities(model, &prepared)?;
         if !callback_rebuild
             && let Some(st) = self.state.as_mut()
             && st.built.refresh(&prepared, self.preparation.change())?
@@ -154,10 +152,14 @@ impl GurobiPersistent {
             let row_changes = matches!(self.preparation.change(),PreparationChange::Selected(targets)
                 if targets.iter().any(|target| !matches!(target,oximo_core::ParameterTarget::Objective | oximo_core::ParameterTarget::VariableBound(_))));
             match &st.snap {
-                Some(base) if !row_changes && matches!(kind, ModelKind::LP | ModelKind::MILP) => {
-                    if let std::borrow::Cow::Owned(snapshot) =
-                        refresh_snapshot(model, &prepared, self.preparation.change(), base)?
-                    {
+                Some(base) if !row_changes && signature.is_linear() => {
+                    if let std::borrow::Cow::Owned(snapshot) = refresh_snapshot(
+                        model,
+                        &prepared,
+                        self.preparation.change(),
+                        base,
+                        SnapshotObjective::RequireLinear,
+                    )? {
                         st.snap = Some(snapshot);
                     }
                 }
@@ -167,15 +169,15 @@ impl GurobiPersistent {
             {
                 self.updates += 1;
             }
-            return Ok(kind);
+            return Ok(signature);
         }
         let mut updated = false;
         if !callback_rebuild
-            && matches!(kind, ModelKind::LP | ModelKind::MILP)
+            && signature.is_linear()
             && let Some(st) = self.state.as_mut()
             && let Some(base) = st.snap.as_ref()
         {
-            let snap = snapshot_prepared(model, &prepared)?;
+            let snap = snapshot_prepared(model, &prepared, SnapshotObjective::RequireLinear)?;
             if snap.fingerprint == base.fingerprint {
                 validate_model_operators(&prepared)?;
                 push_deltas(&mut st.built, base, &snap, opts)?;
@@ -194,12 +196,12 @@ impl GurobiPersistent {
             self.updates += 1;
         }
 
-        Ok(kind)
+        Ok(signature)
     }
 
     fn solve_resident_with_callback<F>(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
         callback: &mut F,
         mask: Option<CallbackMask>,
@@ -207,10 +209,16 @@ impl GurobiPersistent {
     where
         F: Callback,
     {
-        let kind = self.update_resident(model, opts)?;
+        let signature = self.update_resident(model, opts)?;
         self.callback_state = true;
         let st = self.state.as_mut().expect("state present before solve");
-        crate::translate::run_and_collect_with_callback(&mut st.built, kind, model, callback, mask)
+        crate::translate::run_and_collect_with_callback(
+            &mut st.built,
+            signature,
+            model,
+            callback,
+            mask,
+        )
     }
 
     /// Solve the resident model while receiving Gurobi callback events.
@@ -220,7 +228,7 @@ impl GurobiPersistent {
     /// optimization failures. On failure, the resident state is cleared.
     pub fn solve_with_callback<F>(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
         callback: &mut F,
     ) -> Result<SolverResult, SolverError>
@@ -249,7 +257,7 @@ impl GurobiPersistent {
     /// optimization failures. On failure, the resident state is cleared.
     pub fn solve_with_callback_filtered<F>(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
         callback: &mut F,
         locations: impl Into<CallbackMask>,
@@ -282,17 +290,21 @@ impl Solver for GurobiPersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&crate::Gurobi, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        crate::NAME
+        crate::Gurobi::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &GurobiOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &GurobiOptions,
+    ) -> Result<SolverResult, SolverError> {
         // A mid-update failure (a failed rebuild, a partial delta push, or a solve
         // error) can leave the resident model partially modified or its snapshot
         // stale. Drop the resident state on any error so the next solve rebuilds from
@@ -356,11 +368,11 @@ mod tests {
 
     #[test]
     fn switching_binary_to_integer_model_rebuilds_native_domain() {
-        let first = Model::new("domain");
+        let first = Model::untyped("domain");
 
         let x = first.__var("x").domain(Domain::Binary).lb(0.0).ub(1.0).build();
         first.__maximize(x);
-        let second = Model::new("domain");
+        let second = Model::untyped("domain");
         let y = second.__var("x").domain(Domain::Integer).lb(0.0).ub(2.0).build();
         second.__maximize(y);
         let mut solver = Gurobi.persistent();
@@ -373,7 +385,7 @@ mod tests {
     #[test]
     fn replacing_nonlinear_and_range_groups_does_not_leak_auxiliaries() {
         use gurobi_rs::attr;
-        let m = Model::new("owned groups");
+        let m = Model::untyped("owned groups");
 
         param!(m, p = 1.0);
         variable!(m,0.1<=x<=2.0);
@@ -402,7 +414,7 @@ mod tests {
 
     #[test]
     fn persistent_parameter_snapshots_refresh_on_native_reuse() {
-        let model = Model::new("resident parameter snapshots");
+        let model = Model::untyped("resident parameter snapshots");
         param!(model, p = 2.0);
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 3.0);
@@ -442,12 +454,12 @@ mod tests {
 
     #[test]
     fn fast_path_batches_changed_costs_and_bounds_including_zero_costs() {
-        let first = Model::new("linear data");
+        let first = Model::untyped("linear data");
         let x1 = first.__var("x").lb(0.0).ub(4.0).build();
         let y1 = first.__var("y").lb(-2.0).ub(2.0).build();
         objective!(first, Max, 2.0 * x1 + y1 + 3.0);
 
-        let second = Model::new("linear data");
+        let second = Model::untyped("linear data");
         let x2 = second.__var("x").lb(1.0).ub(3.0).build();
         let y2 = second.__var("y").lb(0.0).ub(1.0).build();
         objective!(second, Max, 0.0 * x2 + 3.0 * y2 + 5.0);
@@ -473,11 +485,11 @@ mod tests {
 
     #[test]
     fn fast_path_retags_results_for_a_distinct_structurally_identical_model() {
-        let first = Model::new("first");
+        let first = Model::untyped("first");
         variable!(first, 0.0 <= x1 <= 1.0);
         objective!(first, Max, x1);
 
-        let second = Model::new("second");
+        let second = Model::untyped("second");
         variable!(second, 0.0 <= x2 <= 1.0);
         objective!(second, Max, x2);
         assert_ne!(first.id(), second.id());

@@ -32,7 +32,7 @@ impl Callback for Locations {
 
 #[test]
 fn callback_solve_uses_common_result_collection() {
-    let m = Model::new("callback");
+    let m = Model::untyped("callback");
     variable!(m, x[i in 0..4], Bin);
     constraint!(m, cap, sum!(x[i] for i in 0..4) <= 2.0);
     objective!(m, Max, sum!(x[i] for i in 0..4));
@@ -75,7 +75,7 @@ impl Callback for RebindParameter<'_> {
 
 #[test]
 fn callback_parameter_rebinding_does_not_change_solved_snapshot() {
-    let model = Model::new("callback parameters");
+    let model = Model::untyped("callback parameters");
     param!(model, p = 2.0);
     variable!(model, 0.0 <= x <= 3.0);
     objective!(model, Max, p * x);
@@ -109,7 +109,7 @@ impl Callback for FailingCallback {
 
 #[test]
 fn callback_errors_are_solver_errors() {
-    let m = Model::new("callback_error");
+    let m = Model::untyped("callback_error");
     variable!(m, x, Bin);
     objective!(m, Max, x);
 
@@ -123,7 +123,7 @@ fn callback_errors_are_solver_errors() {
 
 #[test]
 fn persistent_callback_error_clears_and_rebuilds_resident_model() {
-    let m = Model::new("persistent_callback_error");
+    let m = Model::untyped("persistent_callback_error");
     variable!(m, x, Bin);
     objective!(m, Max, x);
 
@@ -148,7 +148,7 @@ fn persistent_callback_error_clears_and_rebuilds_resident_model() {
 #[test]
 fn preflight_aggregates_failures_before_any_callback_entry_point() {
     use oximo_solver::Solver;
-    let model = Model::new("unsupported callback model");
+    let model = Model::untyped("unsupported callback model");
 
     variable!(model, x);
     constraint!(model, unsupported, x.asin() <= 1.0);

@@ -4,7 +4,7 @@ use oximo_solver::Solver;
 
 #[test]
 fn native_sos1_and_sos2_solve() {
-    let m = Model::new("sos");
+    let m = Model::untyped("sos");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, 0.0 <= y <= 20.0);
     variable!(m, 0.0 <= z <= 30.0);
@@ -14,14 +14,15 @@ fn native_sos1_and_sos2_solve() {
     assert!(Gurobi.validate_model(&m, &oximo_gurobi::GurobiOptions::default()).is_supported());
     let result = Gurobi.solve(&m, &GurobiOptions::default()).expect("Gurobi SOS solve");
     assert!(result.has_solution());
-    assert_eq!(m.kind(), ModelKind::MILP);
+    assert!(m.signature().is_linear());
+    assert!(m.signature().has_discrete_variables());
     assert!(result.value_of(y).unwrap().unwrap() > 19.0);
     assert!(result.value_of(x).unwrap().unwrap().abs() < 1e-6);
 }
 
 #[test]
 fn native_sos2_rejects_nonadjacent_optimum() {
-    let m = Model::new("sos2_adjacency");
+    let m = Model::untyped("sos2_adjacency");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     variable!(m, 0.0 <= z <= 1.0);
@@ -41,7 +42,7 @@ fn native_sos2_rejects_nonadjacent_optimum() {
 
 #[test]
 fn reformulated_sos1_solves_and_preserves_original_ids() {
-    let m = Model::new("reformulated_sos1");
+    let m = Model::untyped("reformulated_sos1");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     objective!(m, Max, x + y);

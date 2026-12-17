@@ -1,6 +1,7 @@
 #![allow(clippy::float_cmp)] // Canonical coefficients and native attributes are exact here.
 
 use super::*;
+use oximo_core::Model;
 use oximo_core::prelude::*;
 use oximo_solver::resident::{PersistentPreparation, PreparationChange};
 
@@ -25,7 +26,7 @@ fn quadratic_coefficients(
 
 #[test]
 fn sparse_upload_matches_polynomial_values_at_fixed_points() {
-    let model = Model::new("sparse evaluation");
+    let model = Model::untyped("sparse evaluation");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -2.0 <= y <= 2.0);
     let root = 2.0 * (x + 2.0 * y + 1.0).square() + x * y - 3.0 * y * y + 2.0 * x - 7.0;
@@ -70,7 +71,7 @@ fn sparse_upload_matches_polynomial_values_at_fixed_points() {
 
 #[test]
 fn sparse_affine_batches_keep_duplicates_constants_ranges_and_source_slots() {
-    let model = Model::new("sparse affine batches");
+    let model = Model::untyped("sparse affine batches");
     variable!(model, -10.0 <= x <= 10.0);
     variable!(model, -10.0 <= y <= 10.0);
     let arena = model.__sum_context();
@@ -134,7 +135,7 @@ fn sparse_affine_batches_keep_duplicates_constants_ranges_and_source_slots() {
 
 #[test]
 fn polynomial_refresh_clears_quadratics_without_losing_small_replacement_coefficients() {
-    let model = Model::new("absolute objective refresh");
+    let model = Model::untyped("absolute objective refresh");
     variable!(model, -1.0 <= x <= 1.0);
     param!(model, p = 1.0);
     objective!(model, Min, p * x * x + (p - 1.0) * x + 3.0 * p);
@@ -169,7 +170,7 @@ fn polynomial_refresh_clears_quadratics_without_losing_small_replacement_coeffic
 
 #[test]
 fn batched_refresh_survives_quadratic_recreation_and_bound_updates() {
-    let model = Model::new("mixed batched refresh");
+    let model = Model::untyped("mixed batched refresh");
     param!(model, p = 1.0);
     variable!(model, p <= x <= 10.0);
     variable!(model, -10.0 <= y <= 10.0);
@@ -213,7 +214,7 @@ fn batched_refresh_survives_quadratic_recreation_and_bound_updates() {
 
 #[test]
 fn shared_operator_proofs_preserve_numeric_and_hidden_operator_checks() {
-    let model = Model::new("zero denominator");
+    let model = Model::untyped("zero denominator");
     variable!(model, x);
     param!(model, p = 1.0);
     objective!(model, Min, x / p);
@@ -221,7 +222,11 @@ fn shared_operator_proofs_preserve_numeric_and_hidden_operator_checks() {
     for value in [1.0, 0.0] {
         p.set_param_value(value).unwrap();
         let prepared = LoweringContext::new(&model).unwrap();
-        crate::PROFILE.check_prepared(&model, &prepared).unwrap().into_result().unwrap();
+        crate::Gurobi::static_profile()
+            .check_prepared(&model, &prepared)
+            .unwrap()
+            .into_result()
+            .unwrap();
         let result = validate_model_operators(&prepared);
         if value == 0.0 {
             assert!(result.unwrap_err().to_string().contains("division by zero"));
@@ -233,14 +238,14 @@ fn shared_operator_proofs_preserve_numeric_and_hidden_operator_checks() {
     objective!(model, Min, hidden);
 
     let prepared = LoweringContext::new(&model).unwrap();
-    let report = crate::PROFILE.check_prepared(&model, &prepared).unwrap();
+    let report = crate::Gurobi::static_profile().check_prepared(&model, &prepared).unwrap();
     assert!(report.into_result().is_err());
     assert!(validate_model_operators(&prepared).is_err());
 }
 
 #[test]
 fn indicator_divisions_are_validated_before_native_rows() {
-    let model = Model::new("indicator zero denominator");
+    let model = Model::untyped("indicator zero denominator");
     variable!(model, b, Binary);
     variable!(model, x);
     param!(model, p = 1.0);
@@ -268,7 +273,7 @@ fn indicator_divisions_are_validated_before_native_rows() {
 
 #[test]
 fn sparse_conversion_matches_generic_coefficients_and_evaluations() {
-    let model = Model::new("quadratic coefficient convention");
+    let model = Model::untyped("quadratic coefficient convention");
     variable!(model, -2.0 <= x <= 2.0);
     variable!(model, -2.0 <= y <= 2.0);
     param!(model, p = 2.0);
@@ -331,7 +336,7 @@ fn converter_preserves_small_nonzero_coefficients_and_cancellation() {
     assert_eq!(linear[&x], 1e-100);
     assert_eq!(constant, 3.0);
 
-    let model = Model::new("cancelled quadratic");
+    let model = Model::untyped("cancelled quadratic");
     variable!(model, -1.0 <= y <= 1.0);
     let square = y * y;
     let cancelled = constraint!(model, cancel, &square - &square + y <= 1.0);
@@ -348,7 +353,7 @@ fn converter_preserves_small_nonzero_coefficients_and_cancellation() {
 
 #[test]
 fn quadratic_roots_do_not_hide_unsupported_active_expressions() {
-    let model = Model::new("quadratic plus unsupported operator");
+    let model = Model::untyped("quadratic plus unsupported operator");
     variable!(model, x >= 1.0);
     objective!(model, Min, x * x);
     constraint!(model, unsupported, x.cbrt() <= 2.0);
@@ -363,7 +368,7 @@ fn quadratic_roots_do_not_hide_unsupported_active_expressions() {
 
 #[test]
 fn missing_declarations_retain_compatibility_diagnostics_before_native_setup() {
-    let model = Model::new("missing objective");
+    let model = Model::untyped("missing objective");
     let error = solve(&model, &GurobiOptions::default()).unwrap_err();
     assert!(matches!(error, SolverError::IncompatibleModel(_)));
 
@@ -375,7 +380,7 @@ fn missing_declarations_retain_compatibility_diagnostics_before_native_setup() {
 
 #[test]
 fn constant_division_by_zero_is_rejected_before_native_setup() {
-    let model = Model::new("zero denominator preflight");
+    let model = Model::untyped("zero denominator preflight");
     variable!(model, x >= 1.0);
     param!(model, denominator = 0.0);
     objective!(model, Min, x * x / denominator);
@@ -393,7 +398,7 @@ fn deep_prepared_quadratics_are_stack_safe() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let model = Model::new("deep direct quadratic");
+            let model = Model::untyped("deep direct quadratic");
             variable!(model, -1.0 <= x <= 1.0);
             let cell = model.__sum_context();
             let mut root = (x * x).id();
@@ -419,7 +424,7 @@ fn deep_prepared_quadratics_are_stack_safe() {
 
 #[test]
 fn direct_quadratic_rows_keep_iis_provenance() {
-    let model = Model::new("quadratic IIS provenance");
+    let model = Model::untyped("quadratic IIS provenance");
     variable!(model, -1.0 <= x <= 1.0);
     let row = constraint!(model, impossible, x * x <= -1.0);
     objective!(model, Min, x * x + 3.0);
@@ -434,7 +439,7 @@ fn direct_quadratic_rows_keep_iis_provenance() {
 
 #[test]
 fn quadratic_rows_keep_bounds_names_constants_and_source_slots() {
-    let model = Model::new("quadratic bound forms");
+    let model = Model::untyped("quadratic bound forms");
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, x * x + 3.0);
 
@@ -488,7 +493,7 @@ fn objectives_preserve_sense_offset_and_have_no_nonlinear_auxiliaries() {
     let env = quiet_env();
     for integer in [false, true] {
         for maximize in [false, true] {
-            let model = Model::new("quadratic objective");
+            let model = Model::untyped("quadratic objective");
             let x = if integer {
                 model.__var("x").integer().lb(-1.0).ub(1.0).build()
             } else {
@@ -515,7 +520,7 @@ fn objectives_preserve_sense_offset_and_have_no_nonlinear_auxiliaries() {
 
 #[test]
 fn parameter_refresh_replaces_quadratics_and_clears_cancelled_terms() {
-    let model = Model::new("parameterized quadratic recreation");
+    let model = Model::untyped("parameterized quadratic recreation");
     variable!(model, -1.0 <= x <= 1.0);
     param!(model, p = 1.0);
     let row = constraint!(model, row, p * x * x <= 1.0);
@@ -551,7 +556,7 @@ fn parameter_refresh_replaces_quadratics_and_clears_cancelled_terms() {
 #[test]
 fn persistent_parameter_powers_transition_between_polynomial_and_nonlinear_paths() {
     use oximo_solver::Solver;
-    let model = Model::new("parameter power transitions");
+    let model = Model::untyped("parameter power transitions");
     variable!(model, 1.0 <= x <= 2.0);
     param!(model, power = 2.0);
     constraint!(model, row, x.pow(power) <= 4.0);

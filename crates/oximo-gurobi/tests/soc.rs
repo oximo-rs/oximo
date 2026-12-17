@@ -12,14 +12,15 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 
 #[test]
 fn explicit_socp_min_linear_over_disk() {
-    let m = Model::new("socp");
+    let m = Model::untyped("socp");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     variable!(m, t >= 0.0);
     m.fix(t, 1.0).unwrap();
     m.add_soc_constraint("disk", [x, y], t);
     objective!(m, Min, x + y);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default()).expect("solve");
     assert!(r.has_solution());
@@ -30,7 +31,7 @@ fn explicit_socp_min_linear_over_disk() {
 #[test]
 fn explicit_soc_dual_matches_norm_form_multiplier() {
     // KKT gives z0 = ||grad obj|| = sqrt(2)
-    let m = Model::new("socp_dual");
+    let m = Model::untyped("socp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     variable!(m, t >= 0.0);
@@ -56,7 +57,7 @@ fn explicit_soc_dual_matches_norm_form_multiplier() {
 
 #[test]
 fn detected_socp_hypotenuse() {
-    let m = Model::new("socp_detected");
+    let m = Model::untyped("socp_detected");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -64,7 +65,8 @@ fn detected_socp_hypotenuse() {
     m.fix(y, 4.0).unwrap();
     constraint!(m, cone, x.powi(2) + y.powi(2) <= t.powi(2));
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default()).expect("solve");
     assert!(r.has_solution());
@@ -74,7 +76,7 @@ fn detected_socp_hypotenuse() {
 
 #[test]
 fn misocp_with_binary_var() {
-    let m = Model::new("misocp");
+    let m = Model::untyped("misocp");
     variable!(m, x);
     variable!(m, y >= 1.0);
     variable!(m, t >= 0.0);
@@ -82,7 +84,8 @@ fn misocp_with_binary_var() {
     m.add_soc_constraint("cone", [x, y], t);
     constraint!(m, cx, x >= 1.0 + z);
     objective!(m, Min, t + 10.0 * z);
-    assert_eq!(m.kind(), ModelKind::MISOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default()).expect("solve");
     assert!(r.has_solution());
@@ -92,7 +95,7 @@ fn misocp_with_binary_var() {
 
 #[test]
 fn soc_with_affine_members() {
-    let m = Model::new("socp_affine");
+    let m = Model::untyped("socp_affine");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= -1.0);
@@ -100,7 +103,8 @@ fn soc_with_affine_members() {
     m.fix(y, 1.0).unwrap();
     m.add_soc_constraint("cone", [x - y, y + 1.0], u + 2.0);
     objective!(m, Min, u);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default()).expect("solve");
     assert!(r.has_solution());
@@ -110,7 +114,7 @@ fn soc_with_affine_members() {
 
 #[test]
 fn soc_iis_maps_the_generated_head_bound() {
-    let m = Model::new("socp_iis_sign");
+    let m = Model::untyped("socp_iis_sign");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 0.0).unwrap();
@@ -128,7 +132,7 @@ fn rotated_soc_is_recognized_as_convex_with_vector_dual() {
     // s.t.  x^2 + y^2 <= 2 u v, x = y = 1.
     // Optimum 2 at u = v = 1.
     // `NonConvex=0` makes Gurobi reject the model unless it sees the cone.
-    let m = Model::new("rsocp");
+    let m = Model::untyped("rsocp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -137,7 +141,8 @@ fn rotated_soc_is_recognized_as_convex_with_vector_dual() {
     m.fix(y, 1.0).unwrap();
     let cone = m.add_rotated_soc_constraint("r", [x, y], u, v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let opts = GurobiOptions::default().non_convex(0).qcp_dual(1);
     let r = Gurobi.solve(&m, &opts).expect("solve");
@@ -152,26 +157,28 @@ fn rotated_soc_is_recognized_as_convex_with_vector_dual() {
 
 #[test]
 fn ge_detected_cones_solve_without_nonconvex() {
-    let m = Model::new("socp_detected_ge");
+    let m = Model::untyped("socp_detected_ge");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
     constraint!(m, cone, t * t >= x * x + y * y);
     constraint!(m, link, x + y >= 1.0);
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default().non_convex(0)).expect("standard");
     let obj = r.objective().expect("obj");
     assert!(close(obj, std::f64::consts::FRAC_1_SQRT_2, 1e-5), "obj = {obj}");
 
-    let m = Model::new("rsocp_detected_ge");
+    let m = Model::untyped("rsocp_detected_ge");
     variable!(m, x >= 2.0);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
     constraint!(m, cone, 2.0 * u * v >= x * x);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default().non_convex(0)).expect("rotated");
     let obj = r.objective().expect("obj");
@@ -180,14 +187,15 @@ fn ge_detected_cones_solve_without_nonconvex() {
 
 #[test]
 fn rotated_soc_detected_from_quadratic_solves() {
-    let m = Model::new("rsocp_detected");
+    let m = Model::untyped("rsocp_detected");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
     m.fix(x, 2.0).unwrap();
     constraint!(m, cone, x * x <= 2.0 * u * v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Gurobi.solve(&m, &GurobiOptions::default().non_convex(0)).expect("solve");
     assert!(close(r.objective().unwrap(), 2.0 * std::f64::consts::SQRT_2, 1e-5));
@@ -198,7 +206,7 @@ fn rotated_soc_with_free_and_affine_heads_stays_convex() {
     // `NonConvex=0` rejects the model unless every cone keeps Gurobi's shape.
     let opts = GurobiOptions::default().non_convex(0).qcp_dual(1);
 
-    let m = Model::new("rsocp_free_heads");
+    let m = Model::untyped("rsocp_free_heads");
     variable!(m, x);
     variable!(m, u);
     variable!(m, v);
@@ -210,7 +218,7 @@ fn rotated_soc_with_free_and_affine_heads_stays_convex() {
     let z = r.soc_dual_of(cone).unwrap().expect("vector dual").as_slice().to_vec();
     assert!(close(z[0], 1.0, 1e-3) && close(z[1], 1.0, 1e-3), "{z:?}");
 
-    let m = Model::new("rsocp_affine_heads");
+    let m = Model::untyped("rsocp_affine_heads");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -220,7 +228,7 @@ fn rotated_soc_with_free_and_affine_heads_stays_convex() {
     let r = Gurobi.solve(&m, &opts).expect("affine heads solve");
     assert!(close(r.objective().unwrap(), 1.0, 1e-5));
 
-    let m = Model::new("socp_free_bound");
+    let m = Model::untyped("socp_free_bound");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 1.0).unwrap();
@@ -232,7 +240,7 @@ fn rotated_soc_with_free_and_affine_heads_stays_convex() {
 
 #[test]
 fn persistent_cone_head_bound_turning_negative_keeps_the_cone() {
-    let m = Model::new("rsocp_head_bound");
+    let m = Model::untyped("rsocp_head_bound");
     param!(m, lower = 0.0);
     variable!(m, x);
     variable!(m, u >= lower);
@@ -255,7 +263,7 @@ fn persistent_cone_head_bound_turning_negative_keeps_the_cone() {
 fn rotated_soc_constant_and_shared_heads_stay_convex() {
     let opts = GurobiOptions::default().non_convex(0).qcp_dual(1);
 
-    let m = Model::new("rsocp_constant_head");
+    let m = Model::untyped("rsocp_constant_head");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 3.0).unwrap();
@@ -268,7 +276,7 @@ fn rotated_soc_constant_and_shared_heads_stay_convex() {
     let SocHead::Rotated(zu, zv) = z.head() else { panic!("rotated dual") };
     assert!(zu >= -1e-7 && zv >= -1e-7 && 2.0 * zu * zv >= z.terms()[0].powi(2) - 1e-4);
 
-    let m = Model::new("rsocp_shared_head_term");
+    let m = Model::untyped("rsocp_shared_head_term");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -278,7 +286,7 @@ fn rotated_soc_constant_and_shared_heads_stay_convex() {
     let r = Gurobi.solve(&m, &opts).expect("shared head solve");
     assert!(close(r.objective().unwrap(), 3.0_f64.sqrt(), 1e-5));
 
-    let m = Model::new("rsocp_negative_head");
+    let m = Model::untyped("rsocp_negative_head");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 1.0).unwrap();
@@ -290,7 +298,7 @@ fn rotated_soc_constant_and_shared_heads_stay_convex() {
 
 #[test]
 fn persistent_rebuilds_when_a_direct_head_loses_its_sign() {
-    let m = Model::new("rsocp_head_bound");
+    let m = Model::untyped("rsocp_head_bound");
     param!(m, lower = 0.0);
     variable!(m, x);
     variable!(m, u >= lower);
