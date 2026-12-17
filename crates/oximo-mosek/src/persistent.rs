@@ -1,12 +1,12 @@
 use mosek::{Streamtype, TaskCB};
-use oximo_core::{Model, ModelKind};
-use oximo_solver::incremental::{refresh_snapshot, snapshot_prepared};
+use oximo_core::ModelCore;
+use oximo_solver::incremental::{SnapshotObjective, refresh_snapshot, snapshot_prepared};
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Snapshot, Solver, SolverError, SolverResult};
 
 use crate::translate::{Meta, build_task_prepared, refresh_task, solve_task};
-use crate::{MosekOptions, NAME};
+use crate::{Mosek, MosekOptions};
 
 /// The persistent MOSEK task and the information needed to update it safely.
 struct State {
@@ -59,7 +59,7 @@ impl MosekPersistent {
 
     fn rebuild(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &MosekOptions,
     ) -> Result<(), SolverError> {
@@ -72,21 +72,10 @@ impl MosekPersistent {
 
     fn solve_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &MosekOptions,
     ) -> Result<SolverResult, SolverError> {
-        if model.has_active_sos_constraints() {
-            return Err(SolverError::UnsupportedSos);
-        }
-        if !crate::psd_compatible(model) {
-            return Err(SolverError::UnsupportedConstraint(
-                "MOSEK PSD requires a continuous affine objective and linear/SOC rows",
-            ));
-        }
-        if !crate::supported(prepared.kind()) {
-            return Err(SolverError::UnsupportedKind(prepared.kind()));
-        }
         if self.state.is_none() {
             self.rebuild(model, prepared, opts)?;
             let state = self.state.as_mut().expect("resident state after rebuild");
@@ -101,13 +90,14 @@ impl MosekPersistent {
             let row_changes = matches!(self.preparation.change(),oximo_solver::resident::PreparationChange::Selected(targets)
                 if targets.iter().any(|target| !matches!(target,oximo_core::ParameterTarget::Objective | oximo_core::ParameterTarget::VariableBound(_))));
             match &state.snapshot {
-                Some(base)
-                    if !row_changes
-                        && matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP) =>
-                {
-                    if let std::borrow::Cow::Owned(snapshot) =
-                        refresh_snapshot(model, prepared, self.preparation.change(), base)?
-                    {
+                Some(base) if !row_changes && prepared.signature().is_linear() => {
+                    if let std::borrow::Cow::Owned(snapshot) = refresh_snapshot(
+                        model,
+                        prepared,
+                        self.preparation.change(),
+                        base,
+                        SnapshotObjective::RequireLinear,
+                    )? {
                         state.snapshot = Some(snapshot);
                     }
                 }
@@ -135,7 +125,7 @@ impl MosekPersistent {
             opts.apply_cb(&mut state.task)?;
             attach_verbose_stream(&mut state.task, opts)?;
             state.meta.parameters = fresh.parameters.clone();
-            state.meta.kind = prepared.kind();
+            state.meta.signature = prepared.signature();
             state.snapshot = Some(fresh);
             updated = true;
         }
@@ -161,19 +151,23 @@ impl Solver for MosekPersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&crate::Mosek, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        NAME
+        Mosek::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &MosekOptions,
+    ) -> Result<SolverResult, SolverError> {
         let profile = oximo_solver::Solver::profile(&crate::Mosek, opts);
-        let prepared = self.preparation.prepare_checked(model, &profile, || Ok(()))?;
+        let prepared = self.preparation.prepare_checked(model, &profile)?;
 
         match self.solve_resident(model, &prepared, opts) {
             Ok(result) => {
@@ -190,17 +184,17 @@ impl Solver for MosekPersistent {
 }
 
 fn linear_snapshot(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
 ) -> Result<Option<Snapshot>, SolverError> {
-    if matches!(prepared.kind(), ModelKind::LP | ModelKind::MILP) {
-        snapshot_prepared(model, prepared).map(Some)
+    if prepared.signature().is_linear() {
+        snapshot_prepared(model, prepared, SnapshotObjective::RequireLinear).map(Some)
     } else {
         Ok(None)
     }
 }
 
-fn initial_values(model: &Model) -> Vec<Option<f64>> {
+fn initial_values(model: &ModelCore) -> Vec<Option<f64>> {
     model.resolved_variables().iter().map(|variable| variable.initial).collect()
 }
 
@@ -259,7 +253,7 @@ mod tests {
 
     #[test]
     fn persistent_parameter_snapshots_refresh_on_native_reuse() {
-        let model = Model::new("resident parameter snapshots");
+        let model = Model::untyped("resident parameter snapshots");
         param!(model, p = 2.0);
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 3.0);

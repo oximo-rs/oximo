@@ -13,72 +13,68 @@ pub use options::MosekOptions;
 pub use persistent::MosekPersistent;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
-use oximo_solver::{
-    ExpressionOperator, MODEL_KINDS, PersistentSolver, Solver, SolverError, SolverProfile,
-    SolverResult,
-};
-use std::{borrow::Cow, sync::LazyLock};
+use oximo_core::ModelCore;
+use oximo_core::ModelSignature;
+use oximo_solver::{PersistentSolver, Solver, SolverError, SolverProfile, SolverResult};
+use std::borrow::Cow;
 
-/// MOSEK solver backend.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Mosek;
+oximo_solver::profile! {
+    /// MOSEK solver backend.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Mosek;
 
-pub(crate) const NAME: &str = "MOSEK";
-
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(
-        kind,
-        ModelKind::SDP
-            | ModelKind::LP
-            | ModelKind::MILP
-            | ModelKind::QP
-            | ModelKind::MIQP
-            | ModelKind::QCP
-            | ModelKind::MIQCP
-            | ModelKind::SOCP
-            | ModelKind::MISOCP
-    )
+    name = "MOSEK";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SymmetricAffine in [PositiveSemidefiniteCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    Indicator in [IndicatorSet] => native;
+    VariableVector in [Sos1, Sos2] => after(SosBinary);
+    operators = all;
+    reject(
+        |f| psd_conflict(f.signature),
+        "MOSEK PSD models require continuous variables, an affine objective, affine or conic rows, and no indicators"
+    );
 }
 
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Quadratic};
-    use oximo_solver::VariableDomain::{Binary, Integer, Real};
-
-    SolverProfile::new(NAME)
-        .with_scalar_constraints([Linear, Quadratic])
-        .with_scalar_objectives([Linear, Quadratic])
-        .with_soc(true)
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| supported(*kind)))
-        .with_domains([Real, Integer, Binary])
-        .with_operators(ExpressionOperator::ALL.iter().copied())
-        .with_psd(true)
-        .with_indicators(true)
-        .reject_combination(
-            |f| {
-                f.has_psd
-                    && (f.kind != ModelKind::SDP || f.has_indicators || f.objective_class != Linear)
-            },
-            "MOSEK PSD models require a continuous SDP with an affine objective and no indicators",
-        )
+/// PSD cones only in continuous models with an affine objective, affine or
+/// conic rows, and no indicators. MOSEK rejects semidefinite variables next to
+/// quadratic terms with error 1501 ("The problem contains both conic and
+/// nonlinear constraints"); the translation emits a PSD cone as semidefinite
+/// variables and quadratic rows and objectives as quadratic terms.
+pub(crate) fn psd_conflict(signature: ModelSignature) -> bool {
+    signature.has_psd()
+        && (signature.has_discrete_variables()
+            || signature.has_quadratic_rows()
+            || signature.has_nonlinear()
+            || signature.has_indicators()
+            || signature.objective_class() != oximo_solver::ExprClass::Linear)
 }
 
 impl Solver for Mosek {
     type Options = MosekOptions;
 
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &MosekOptions,
+    ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts)
     }
+}
+
+/// A model typed for [`Mosek`] may be solved by its persistent handle.
+impl oximo_core::target::SolverHandle for MosekPersistent {
+    type Base = Mosek;
 }
 
 impl PersistentSolver for Mosek {
@@ -89,21 +85,9 @@ impl PersistentSolver for Mosek {
     }
 }
 
-/// Native quadratic objectives are not included in the initial MOSEK SDP path.
-pub(crate) fn psd_compatible(model: &Model) -> bool {
-    if !model.has_active_psd_constraints() {
-        return true;
-    }
-    model.kind() == ModelKind::SDP
-        && !model.has_active_indicator_constraints()
-        && model
-            .objective()
-            .as_ref()
-            .is_none_or(|o| oximo_expr::extract_linear(&model.arena(), o.expr).is_some())
-}
-
 #[cfg(test)]
 mod tests {
+
     use oximo_core::prelude::*;
 
     use super::*;
@@ -118,7 +102,7 @@ mod tests {
 
     #[test]
     fn shared_checks_accept_indicators_and_reject_sos() {
-        let model = Model::new("shared capabilities");
+        let model = Model::untyped("shared capabilities");
         variable!(model, x);
         variable!(model, y, Bin);
         objective!(model, Min, x);
@@ -130,8 +114,9 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::many_single_char_names, reason = "algebraic variable names")]
     fn backend_hook_preserves_psd_restrictions() {
-        let linear = Model::new("linear SDP");
+        let linear = Model::untyped("linear SDP");
         variable!(linear, x);
         psd_constraint!(linear, SymmetricMatrix::from_upper_triangle(1, [x]));
         objective!(linear, Min, x);
@@ -140,11 +125,23 @@ mod tests {
         linear.add_indicator_constraint("conditional", y, true, x.le(1.0));
         assert_support(&linear, false);
 
-        let quadratic = Model::new("quadratic SDP");
+        let quadratic = Model::untyped("quadratic SDP");
         variable!(quadratic, z);
         psd_constraint!(quadratic, SymmetricMatrix::from_upper_triangle(1, [z]));
         objective!(quadratic, Min, z.square());
-        assert_eq!(quadratic.kind(), ModelKind::SDP);
+        assert!(quadratic.signature().has_psd());
+        assert!(!quadratic.signature().has_quadratic_rows());
+        assert!(!quadratic.signature().has_nonlinear());
+        assert!(!quadratic.signature().has_discrete_variables());
         assert_support(&quadratic, false);
+
+        // MOSEK error 1501: semidefinite variables with quadratic rows.
+        let rows = Model::untyped("PSD with a quadratic row");
+        variable!(rows, u);
+        variable!(rows, v);
+        psd_constraint!(rows, SymmetricMatrix::from_upper_triangle(1, [u]));
+        constraint!(rows, disk, u * u + v * v <= 1.0);
+        objective!(rows, Min, u);
+        assert_support(&rows, false);
     }
 }

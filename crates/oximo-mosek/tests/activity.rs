@@ -4,7 +4,7 @@ use oximo_solver::{PersistentSolver, Solver};
 
 #[test]
 fn inactive_cones_are_omitted_and_active_cones_retain_source_ids() {
-    let model = Model::new("SOC activity");
+    let model = Model::untyped("SOC activity");
 
     variable!(model, 3.0 <= fixed_x <= 3.0);
     variable!(model, bound >= 0.0);
@@ -23,7 +23,8 @@ fn inactive_cones_are_omitted_and_active_cones_retain_source_ids() {
     let mut resident = solver.persistent();
     let _ = resident.solve(&model, &options).unwrap();
     model.set_constraint_active(active, false).unwrap();
-    assert_eq!(model.kind(), ModelKind::LP);
+    assert!(model.signature().is_linear());
+    assert!(!model.signature().has_discrete_variables());
 
     for result in
         [solver.solve(&model, &options).unwrap(), resident.solve(&model, &options).unwrap()]

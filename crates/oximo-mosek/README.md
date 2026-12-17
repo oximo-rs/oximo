@@ -8,21 +8,6 @@ SOCP/MISOCP, and continuous SDP models. MOSEK validates convexity.
 Install [MOSEK 11.2](https://www.mosek.com/downloads/), configure a valid license, and point `MOSEK_BINDIR_112` at
 the platform `bin` directory when it is not in MOSEK's default location.
 
-## Supported model kinds
-
-| Kind             | Support                                                                       |
-| ---------------- | ----------------------------------------------------------------------------- |
-| `LP`, `MILP`     | Yes                                                                           |
-| `QP`, `MIQP`     | Yes when the objective is convex for minimization or concave for maximization |
-| `QCP`, `MIQCP`   | Yes when the quadratic rows and objective satisfy MOSEK's convexity rules     |
-| `SDP`            | Yes, with an affine objective and linear/SOC rows                             |
-| `MISDP`          | No                                                                            |
-| `SOCP`, `MISOCP` | Yes, for explicit oximo cones and detected diagonal quadratic cones           |
-
-Quadratic expressions use MOSEK's lower-triangular `0.5 x'Qx` convention.
-Indefinite and otherwise nonconvex data is sent to MOSEK and its native
-validation message is returned as a backend error.
-
 ```toml
 [dependencies]
 oximo = { version = "0.7.0", features = ["mosek"] }
@@ -35,7 +20,7 @@ mosek = "11.2"
 use oximo::prelude::*;
 use oximo::solvers::Mosek;
 
-let model = Model::new("example");
+let model = Model::<Mosek>::new("example");
 variable!(model, x >= 0.0);
 objective!(model, Min, x);
 

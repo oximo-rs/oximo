@@ -4,7 +4,6 @@ use oximo_core::prelude::*;
 use oximo_mosek::{Mosek, MosekOptions, solve};
 use oximo_solver::{
     PersistentSolver, Requirement, RequirementEntity, Solver, SolverError, TerminationStatus,
-    VariableDomain,
 };
 
 fn close(actual: f64, expected: f64) {
@@ -13,7 +12,7 @@ fn close(actual: f64, expected: f64) {
 
 #[test]
 fn lp_range_duals_reduced_costs_and_maximization() {
-    let model = Model::new("lp");
+    let model = Model::untyped("lp");
     variable!(model, x >= 0.0);
     variable!(model, y >= 0.0);
     constraint!(model, band, 1.0 <= x + y <= 3.0);
@@ -38,7 +37,7 @@ fn lp_range_duals_reduced_costs_and_maximization() {
 
 #[test]
 fn milp_and_quadratic_model_classes() {
-    let milp = Model::new("milp");
+    let milp = Model::untyped("milp");
     variable!(milp, x, Bin);
     variable!(milp, y, Bin);
     constraint!(milp, cap, 2.0 * x + 3.0 * y <= 4.0);
@@ -47,7 +46,7 @@ fn milp_and_quadratic_model_classes() {
     close(result.value_of(x).unwrap().unwrap(), 0.0);
     close(result.value_of(y).unwrap().unwrap(), 1.0);
 
-    let qp = Model::new("qp");
+    let qp = Model::untyped("qp");
     variable!(qp, qx >= 0.0);
     variable!(qp, qy >= 0.0);
     constraint!(qp, sum, qx + qy == 1.0);
@@ -57,7 +56,7 @@ fn milp_and_quadratic_model_classes() {
     close(result.value_of(qy).unwrap().unwrap(), 0.5);
     close(result.objective().unwrap(), 0.5);
 
-    let miqp = Model::new("miqp");
+    let miqp = Model::untyped("miqp");
     variable!(miqp, 0.0 <= z <= 5.0, Int);
     objective!(miqp, Min, (z - 2.2).powi(2));
     let result = solve(&miqp, &MosekOptions::default()).unwrap();
@@ -67,14 +66,14 @@ fn milp_and_quadratic_model_classes() {
 
 #[test]
 fn qcp_and_miqcp() {
-    let qcp = Model::new("qcp");
+    let qcp = Model::untyped("qcp");
     variable!(qcp, x >= 0.0);
     constraint!(qcp, ball, (x - 2.0).powi(2) <= 1.0);
     objective!(qcp, Min, x);
     let result = solve(&qcp, &MosekOptions::default()).unwrap();
     close(result.value_of(x).unwrap().unwrap(), 1.0);
 
-    let miqcp = Model::new("miqcp");
+    let miqcp = Model::untyped("miqcp");
     variable!(miqcp, 0.0 <= z <= 4.0, Int);
     constraint!(miqcp, ball, (z - 2.0).powi(2) <= 1.0);
     objective!(miqcp, Max, z);
@@ -84,7 +83,7 @@ fn qcp_and_miqcp() {
 
 #[test]
 fn explicit_detected_and_mixed_integer_socp() {
-    let explicit = Model::new("explicit");
+    let explicit = Model::untyped("explicit");
     variable!(explicit, x);
     variable!(explicit, y);
     variable!(explicit, t >= 0.0);
@@ -96,7 +95,7 @@ fn explicit_detected_and_mixed_integer_socp() {
     close(result.value_of(t).unwrap().unwrap(), 5.0);
     close(result.soc_dual_of(cone).unwrap().unwrap().standard_bound().unwrap(), 1.0);
 
-    let detected = Model::new("detected");
+    let detected = Model::untyped("detected");
     variable!(detected, dx);
     variable!(detected, dy);
     variable!(detected, dt >= 0.0);
@@ -107,7 +106,7 @@ fn explicit_detected_and_mixed_integer_socp() {
     let result = solve(&detected, &MosekOptions::default()).unwrap();
     close(result.value_of(dt).unwrap().unwrap(), 5.0);
 
-    let mixed = Model::new("mixed_socp");
+    let mixed = Model::untyped("mixed_socp");
     variable!(mixed, 3.0 <= ix <= 3.0, Int);
     variable!(mixed, iy);
     variable!(mixed, it >= 0.0);
@@ -120,7 +119,7 @@ fn explicit_detected_and_mixed_integer_socp() {
 
 #[test]
 fn infeasible_unbounded_and_public_solver_trait() {
-    let infeasible = Model::new("infeasible");
+    let infeasible = Model::untyped("infeasible");
     variable!(infeasible, x);
     constraint!(infeasible, lo, x >= 1.0);
     constraint!(infeasible, hi, x <= 0.0);
@@ -129,7 +128,7 @@ fn infeasible_unbounded_and_public_solver_trait() {
     assert_eq!(result.termination, TerminationStatus::Infeasible);
     assert!(!result.has_solution());
 
-    let unbounded = Model::new("unbounded");
+    let unbounded = Model::untyped("unbounded");
     variable!(unbounded, y);
     objective!(unbounded, Min, y);
     let result = solve(&unbounded, &MosekOptions::default()).unwrap();
@@ -143,7 +142,7 @@ fn infeasible_unbounded_and_public_solver_trait() {
 
 #[test]
 fn feasibility_model_returns_a_point() {
-    let model = Model::new("feasibility");
+    let model = Model::untyped("feasibility");
     variable!(model, x);
     constraint!(model, bounds, 2.0 <= x <= 3.0);
     objective!(model, Feasibility);
@@ -156,48 +155,46 @@ fn feasibility_model_returns_a_point() {
 
 #[test]
 fn unsupported_nonlinear_and_semi_domains() {
-    let nonlinear = Model::new("nonlinear");
+    let nonlinear = Model::untyped("nonlinear");
     variable!(nonlinear, x);
     objective!(nonlinear, Min, x.sin());
     assert!(matches!(
         solve(&nonlinear, &MosekOptions::default()),
         Err(SolverError::IncompatibleModel(report)) if report.errors.iter().any(|diagnostic|
-            matches!(diagnostic.requirement, Requirement::Objective { function, .. }
-                if function.is::<ScalarFunctionData<Nonlinear>>()))
+            diagnostic.requirement == Requirement::objective::<ScalarFunctionData<Nonlinear>>())
     ));
 
-    let mixed_nonlinear = Model::new("mixed_nonlinear");
+    let mixed_nonlinear = Model::untyped("mixed_nonlinear");
     variable!(mixed_nonlinear, z, Int);
     objective!(mixed_nonlinear, Min, z.sin());
     assert!(matches!(
         solve(&mixed_nonlinear, &MosekOptions::default()),
         Err(SolverError::IncompatibleModel(report)) if report.errors.iter().any(|diagnostic|
-            matches!(diagnostic.requirement, Requirement::Objective { function, .. }
-                if function.is::<ScalarFunctionData<Nonlinear>>()))
+            diagnostic.requirement == Requirement::objective::<ScalarFunctionData<Nonlinear>>())
     ));
 
-    let semi = Model::new("semi");
+    let semi = Model::untyped("semi");
     variable!(semi, s <= 10.0, SemiCont(2.0));
     objective!(semi, Min, s);
     let error = solve(&semi, &MosekOptions::default()).unwrap_err();
     assert!(matches!(error, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d|
-            d.requirement == Requirement::Domain(VariableDomain::SemiContinuous)
+            d.requirement == Requirement::pair::<oximo_core::SingleVariable, oximo_core::SemiContinuous>()
                 && d.origins.iter().any(|origin|
                     origin.entity == RequirementEntity::Variable(s.var_id().unwrap())))));
 
-    let semi_integer = Model::new("semi_integer");
+    let semi_integer = Model::untyped("semi_integer");
     variable!(semi_integer, si <= 10.0, SemiInt(2.0));
     objective!(semi_integer, Min, si);
     let error = solve(&semi_integer, &MosekOptions::default()).unwrap_err();
     assert!(matches!(error, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d|
-            d.requirement == Requirement::Domain(VariableDomain::SemiInteger)
+            d.requirement == Requirement::pair::<oximo_core::SingleVariable, oximo_core::SemiInteger>()
                 && d.origins.iter().any(|origin|
                     origin.entity == RequirementEntity::Variable(si.var_id().unwrap())))));
 }
 
 #[test]
 fn unsupported_sos_reports_explicit_reformulation_hint() {
-    let model = Model::new("mosek_sos");
+    let model = Model::untyped("mosek_sos");
     variable!(model, 0.0 <= x <= 1.0);
     variable!(model, 0.0 <= y <= 1.0);
     objective!(model, Max, x + y);
@@ -207,7 +204,7 @@ fn unsupported_sos_reports_explicit_reformulation_hint() {
     assert!(
         matches!(&error, SolverError::IncompatibleModel(report)
         if report.errors.len() == 1
-            && report.errors[0].requirement == Requirement::Sos(SosType::Sos1)
+            && report.errors[0].requirement == Requirement::sos(SosType::Sos1)
             && report.errors[0].constraint() == Some(choice.id())),
         "{error}"
     );
@@ -217,7 +214,7 @@ fn unsupported_sos_reports_explicit_reformulation_hint() {
 #[test]
 fn native_indicators_cover_active_inactive_equality_and_range() {
     for (fixed, expected) in [(1.0, 3.0), (0.0, 10.0)] {
-        let model = Model::new("indicator");
+        let model = Model::untyped("indicator");
         variable!(model, b, Binary);
         variable!(model, 0.0 <= x <= 10.0);
         constraint!(model, fix, b == fixed);
@@ -227,7 +224,7 @@ fn native_indicators_cover_active_inactive_equality_and_range() {
         close(result.value_of(x).unwrap().unwrap(), expected);
     }
 
-    let model = Model::new("indicator_forms");
+    let model = Model::untyped("indicator_forms");
     variable!(model, b, Binary);
     variable!(model, -10.0 <= x <= 10.0);
     variable!(model, -10.0 <= y <= 10.0);
@@ -242,7 +239,7 @@ fn native_indicators_cover_active_inactive_equality_and_range() {
 
 #[test]
 fn mosek_reports_nonconvex_quadratic_data() {
-    let model = Model::new("nonconvex");
+    let model = Model::untyped("nonconvex");
     variable!(model, -1.0 <= x <= 1.0);
     objective!(model, Min, -x.powi(2));
     let error = solve(&model, &MosekOptions::default()).unwrap_err();
@@ -257,7 +254,7 @@ fn mosek_reports_nonconvex_quadratic_data() {
 
 #[test]
 fn branch_limit_keeps_constructed_incumbent() {
-    let model = Model::new("limited_mip");
+    let model = Model::untyped("limited_mip");
     let items = Set::range(0..40);
     variable!(model, x[i in items], Bin);
     for i in 0..40 {
@@ -285,7 +282,7 @@ fn branch_limit_keeps_constructed_incumbent() {
 
 #[test]
 fn persistent_updates_linear_objective_and_bounds() {
-    let model = Model::new("persistent_lp");
+    let model = Model::untyped("persistent_lp");
     param!(model, price = 1.0);
     variable!(model, 0.0 <= x <= 10.0);
     objective!(model, Max, price * x);
@@ -304,7 +301,7 @@ fn persistent_updates_linear_objective_and_bounds() {
 
 #[test]
 fn persistent_rebuilds_after_linear_row_change() {
-    let model = Model::new("persistent_rebuild");
+    let model = Model::untyped("persistent_rebuild");
     param!(model, capacity = 5.0);
     variable!(model, x >= 0.0);
     constraint!(model, cap, x <= capacity);
@@ -327,7 +324,7 @@ fn rotated_soc_explicit_and_detected_with_vector_dual() {
     // x = y = 1.
     // Optimum 2 at u = v = 1.
     let build = |explicit: bool| {
-        let m = Model::new("rsoc");
+        let m = Model::untyped("rsoc");
         variable!(m, x);
         variable!(m, y);
         variable!(m, u >= 0.0);
@@ -345,7 +342,8 @@ fn rotated_soc_explicit_and_detected_with_vector_dual() {
     };
 
     let (explicit, handle) = build(true);
-    assert_eq!(explicit.kind(), ModelKind::SOCP);
+    assert!(explicit.signature().is_second_order_conic());
+    assert!(!explicit.signature().has_discrete_variables());
 
     let result = solve(&explicit, &MosekOptions::default()).unwrap();
     assert_eq!(result.termination, TerminationStatus::Optimal);
@@ -364,7 +362,7 @@ fn rotated_soc_explicit_and_detected_with_vector_dual() {
 
 #[test]
 fn rotated_soc_persistent_parameter_update() {
-    let m = Model::new("rsoc param");
+    let m = Model::untyped("rsoc param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -385,7 +383,7 @@ fn rotated_soc_persistent_parameter_update() {
 fn rotated_soc_with_constant_head() {
     // min t
     // s.t. x^2 <= 2 t * 1, x = 3  =>  t = 4.5.
-    let m = Model::new("rsoc_constant_head");
+    let m = Model::untyped("rsoc_constant_head");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 3.0).unwrap();
