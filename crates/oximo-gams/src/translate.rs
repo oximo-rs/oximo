@@ -50,7 +50,7 @@ pub fn solve(
         oximo_solver::Solver::profile(&crate::Gams::default(), opts).prepare_checked(model)?;
     let parameters = prepared.arena().parameter_snapshot();
     let mixed_integer = prepared.signature().has_discrete_variables();
-    let solve_type = validated_solve_type(&prepared)?;
+    let solve_type = validated_solve_type(&prepared, opts)?;
     for indicator in prepared.constraints().indicators().iter().filter(|c| c.active) {
         prepared.require_linear(indicator.lhs, || {
             format!("the consequent of indicator constraint {:?}", indicator.name)
@@ -937,12 +937,29 @@ impl GamsModelType {
     }
 }
 
-/// The GAMS solve type of a checked model. The profile's combination rules
-/// already rejected a type the selected sub-solver does not accept; this
-/// analysis also rejects operators GAMS cannot write.
-fn validated_solve_type(prepared: &LoweringContext<'_>) -> Result<&'static str, SolverError> {
+/// The GAMS solve type of a checked model, also rejecting operators GAMS
+/// cannot write.
+///
+/// The profile's combination rules admit the sub-solver from the model's
+/// features before preparation, while the solve type comes from the prepared
+/// model.
+fn validated_solve_type(
+    prepared: &LoweringContext<'_>,
+    opts: &GamsOptions,
+) -> Result<&'static str, SolverError> {
     let nonsmooth = analyze_gams_expressions(prepared)?;
-    Ok(GamsModelType::of(prepared.signature(), nonsmooth).as_str())
+    let model_type = GamsModelType::of(prepared.signature(), nonsmooth);
+    if let Some(solver) = &opts.solver
+        && !solver.supports_model_type(model_type)
+    {
+        return Err(SolverError::Backend(format!(
+            "GAMS solver {} does not support {} models; select a solver that supports {}",
+            solver.gams_name(),
+            model_type.as_str(),
+            model_type.as_str()
+        )));
+    }
+    Ok(model_type.as_str())
 }
 
 /// Native indicator mappings require a recognized, explicitly selected interface.
@@ -2925,6 +2942,35 @@ mod tests {
         objective!(m, Min, x.powf(0.5));
         let gms = render(&m, &GamsOptions::default());
         assert!(gms.contains(" **"), "expected ** for real Pow:\n{gms}");
+    }
+
+    #[test]
+    fn the_emitted_solve_type_is_checked_against_the_selected_solver() {
+        use crate::GamsSolver;
+        use crate::solver_options::{GamsCplexOptions, GamsIpoptOptions, GamsSolverConfig};
+
+        let nonsmooth = Model::untyped("dnlp");
+        variable!(nonsmooth, -1.0 <= y <= 2.0);
+        objective!(nonsmooth, Min, y.abs());
+        let prepared = LoweringContext::new(&nonsmooth).unwrap();
+        let solve_type = |solver: Option<GamsSolverConfig>| {
+            let options = match solver {
+                Some(solver) => GamsOptions::default().solver(solver),
+                None => GamsOptions::default(),
+            };
+            validated_solve_type(&prepared, &options)
+        };
+
+        let error = solve_type(Some(GamsSolverConfig::Cplex(GamsCplexOptions::default())))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("CPLEX does not support DNLP models"), "{error}");
+
+        let ipopt = GamsSolverConfig::Ipopt(GamsIpoptOptions::default());
+        assert_eq!(solve_type(Some(ipopt)).unwrap(), "DNLP");
+        assert_eq!(solve_type(None).unwrap(), "DNLP", "GAMS picks the default solver");
+        let custom = GamsSolverConfig::Named(GamsSolver::Custom("MYSOLVER".into()));
+        assert_eq!(solve_type(Some(custom)).unwrap(), "DNLP", "unknown solvers are not validated");
     }
 
     #[test]
