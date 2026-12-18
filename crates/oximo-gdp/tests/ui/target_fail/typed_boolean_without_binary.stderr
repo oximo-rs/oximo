@@ -1,0 +1,24 @@
+error[E0277]: `LpOnly` cannot solve `SingleVariable`-in-`oximo_core::Binary`
+  --> tests/ui/target_fail/typed_boolean_without_binary.rs:12:5
+   |
+12 |     boolean_variable!(model, a);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+   |
+   = note: see the generated support table in the documentation of `LpOnly`
+   = note: or build the model with `Model::untyped` to defer the check to solve time
+help: the trait `Supports<SingleVariable, oximo_core::Binary>` is not implemented for `LpOnly`
+      but trait `Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>` is implemented for it
+  --> tests/ui/target_fail/typed_boolean_without_binary.rs:6:1
+   |
+ 6 | impl Supports<ScalarFunctionData<Affine>, LessThan> for LpOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `oximo_core::Model::<T>::add_boolean`
+  --> $WORKSPACE/crates/oximo-core/src/model/typed.rs
+   |
+   | impl<T: Target> Model<T> {
+...
+   |     pub fn add_boolean(&self, name: impl Into<SmolStr>) -> crate::gdp::BooleanHandle<'_, T>
+   |     where
+   |         T: Supports<crate::SingleVariable, crate::Binary>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::add_boolean`
+   = note: this error originates in the macro `boolean_variable` (in Nightly builds, run with -Z macro-backtrace for more info)

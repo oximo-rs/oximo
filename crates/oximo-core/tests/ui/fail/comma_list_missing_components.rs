@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("missing_list_entries");
+    let model = Model::untyped("missing_list_entries");
     variable!(model, x);
     variable!(model, y);
     variable!(model, active, Bin);

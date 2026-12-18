@@ -12,7 +12,7 @@ fn section_list<'a>(text: &'a str, header: &str) -> Option<&'a str> {
 /// Build: min s + t  s.t. s + t >= 3, with s semicontinuous (0 or [2, 10]) and
 /// t semi-integer (0 or integer in [1, 5]).
 fn semi_model() -> Model {
-    let m = Model::new("semi");
+    let m = Model::untyped("semi");
     variable!(m, s <= 10.0, SemiCont(2.0));
     variable!(m, t <= 5.0, SemiInt(1.0));
     objective!(m, Min, s + t);

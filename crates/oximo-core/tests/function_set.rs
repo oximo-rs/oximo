@@ -6,7 +6,7 @@ use oximo_expr::{ExprClass, evaluate, extract_linear, extract_quadratic};
 
 #[test]
 fn affine_builder_registers_typed_and_parallel_constraints() {
-    let m = Model::new("builder");
+    let m = Model::untyped("builder");
     variable!(m, x[i in 0..128]);
     param!(m, p = 2.0);
     let mut builder: AffineBuilder<'_> = m.affine_builder();
@@ -21,7 +21,8 @@ fn affine_builder_registers_typed_and_parallel_constraints() {
     let terms = extract_linear(&snapshot, expression.id()).unwrap();
     assert_eq!(terms.coeffs.len(), 128);
     assert!((terms.coeffs[0].1 - 13.0).abs() < f64::EPSILON);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     drop(snapshot);
 
     constraint!(m, rows[i in 0..2048], {
@@ -34,7 +35,7 @@ fn affine_builder_registers_typed_and_parallel_constraints() {
 
 #[test]
 fn compensated_builder_keeps_small_coefficient_in_registered_row() {
-    let m = Model::new("compensated builder");
+    let m = Model::untyped("compensated builder");
     variable!(m, x);
     let mut builder = m.compensated_affine_builder();
     for weight in [1e16, 1.0, -1e16] {
@@ -47,12 +48,13 @@ fn compensated_builder_keeps_small_coefficient_in_registered_row() {
     let arena = m.arena();
     let terms = extract_linear(&arena, registered).unwrap();
     assert_eq!(terms.coeffs, vec![(x.var_id().unwrap(), 1.0)]);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn operators_and_families_carry_static_degree() {
-    let m = Model::new("degrees");
+    let m = Model::untyped("degrees");
     variable!(m, x[i in 0..3]);
     param!(m, p[i in 0..3] = 2.0);
     let _: Expr<'_, Affine> = (p[0]) * (x[0]) + (x[1]) + 3.0;
@@ -74,7 +76,7 @@ fn operators_and_families_carry_static_degree() {
 
 #[test]
 fn scalar_function_narrowing_returns_recoverable_expressions() {
-    let m = Model::new("recoverable conversions");
+    let m = Model::untyped("recoverable conversions");
     variable!(m, x);
 
     let original = ScalarAffineFunction::try_from(x.square().into_dynamic()).unwrap_err();
@@ -86,12 +88,13 @@ fn scalar_function_narrowing_returns_recoverable_expressions() {
     let original = ScalarQuadraticFunction::try_from(x.sin().into_dynamic()).unwrap_err();
     let original: Expr<'_, Dynamic> = ScalarAffineFunction::try_from(original).unwrap_err();
     m.add_constraint("nonlinear", original.into_nonlinear().le(1.0));
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn dynamic_relations_retain_expressions_and_checked_classification() {
-    let m = Model::new("dynamic relations");
+    let m = Model::untyped("dynamic relations");
     variable!(m, x);
     let expressions = [x.as_dynamic(), x.square().as_dynamic(), x.sin().as_dynamic()];
     let before = m.arena().len();
@@ -118,19 +121,22 @@ fn dynamic_relations_retain_expressions_and_checked_classification() {
     assert!(matches!((expressions[0]).clone().into_function(), AnyScalarFunction::Affine(_)));
     assert!(matches!((expressions[1]).clone().into_function(), AnyScalarFunction::Quadratic(_)));
     assert!(matches!((expressions[2]).clone().into_function(), AnyScalarFunction::Nonlinear(_)));
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn indexed_dynamic_relations_remap_local_roots_and_keep_parameters_live() {
-    let m = Model::new("dynamic indexed relations");
+    let m = Model::untyped("dynamic indexed relations");
     variable!(m, x[i in 0..2048]);
     param!(m, p = 2.0);
     let rows = constraint!(
         m, rows[i in 0..2048], (x[i].square() + p * x[i]).as_dynamic() <= 10.0
     );
     assert_eq!(m.num_constraints(), 2048);
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     let point = vec![2.0; 2048];
     for parameter in [2.0, 5.0] {
         m.set_param(p, parameter).unwrap();
@@ -148,7 +154,7 @@ fn indexed_dynamic_relations_remap_local_roots_and_keep_parameters_live() {
 
 #[test]
 fn static_lowering_reuses_nodes_and_matches_macro_rows() {
-    let m = Model::new("rows");
+    let m = Model::untyped("rows");
     variable!(m, x);
     variable!(m, y);
     let affine = x + 2.0 * y + 3.0;
@@ -187,7 +193,7 @@ fn static_lowering_reuses_nodes_and_matches_macro_rows() {
 
 #[test]
 fn symbolic_rhs_and_parameter_coefficients_remain_live() {
-    let m = Model::new("parameters");
+    let m = Model::untyped("parameters");
     variable!(m, x);
     param!(m, p = 2.0);
     let c = constraint!(m, row, p * x + 3.0 <= p);
@@ -205,7 +211,7 @@ fn symbolic_rhs_and_parameter_coefficients_remain_live() {
 
 #[test]
 fn constant_arithmetic_agrees_with_checked_degrees_and_extraction() {
-    let m = Model::new("constant arithmetic");
+    let m = Model::untyped("constant arithmetic");
     variable!(m, x);
     let c = Expr::constant(x.arena(), 2.0);
     for coefficient in
@@ -225,7 +231,7 @@ fn constant_arithmetic_agrees_with_checked_degrees_and_extraction() {
 
 #[test]
 fn intervals_keep_macro_split_policy_and_direct_ir_bounds() {
-    let m = Model::new("intervals");
+    let m = Model::untyped("intervals");
     variable!(m, x);
     assert!(matches!(constraint!(m, 0.0 <= x <= 2.0), RangeConstraintHandles::Interval(_)));
     assert!(matches!(
@@ -252,7 +258,7 @@ fn intervals_keep_macro_split_policy_and_direct_ir_bounds() {
 
 #[test]
 fn typed_and_macro_soc_share_the_registry() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t);
     let vector = VectorAffineFunction::new([t.into_function(), x.into_function()]);
@@ -288,7 +294,7 @@ fn custom_sets_require_an_explicit_lowering_to_a_supported_view() {
             Constraint::new(self.0, EqualTo(set.0)).into_ir()
         }
     }
-    let m = Model::new("extension");
+    let m = Model::untyped("extension");
     variable!(m, x);
     let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         m.add_constraint(
@@ -314,8 +320,8 @@ fn custom_sets_require_an_explicit_lowering_to_a_supported_view() {
 #[test]
 fn invalid_runtime_data_cannot_register_rows() {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    let m = Model::new("local");
-    let other = Model::new("other");
+    let m = Model::untyped("local");
+    let other = Model::untyped("other");
     variable!(m, x);
     variable!(other, y);
     assert!(

@@ -11,7 +11,7 @@ fn nl_pure_lp() {
     // min  x + 2y
     // s.t. x + y >= 3
     // x, y free
-    let m = Model::new("tinylp");
+    let m = Model::untyped("tinylp");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, x + 2.0 * y);
@@ -55,7 +55,7 @@ fn nl_milp() {
     // min  z + y
     // s.t. z + y <= 4
     // z continuous, y binary
-    let m = Model::new("milp");
+    let m = Model::untyped("milp");
     variable!(m, 0.0 <= z <= 10.0);
     variable!(m, y, Bin);
     objective!(m, Min, z + y);
@@ -100,7 +100,7 @@ G0 2
 fn nl_nlp_rosenbrock() {
     // min (1 - x)^2 + 100 (y - x^2)^2
     // x, y free
-    let m = Model::new("rosen");
+    let m = Model::untyped("rosen");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2));
@@ -122,7 +122,7 @@ fn nl_nlp_rosenbrock() {
 #[test]
 fn nl_abs_objective() {
     // min |x|, x free
-    let m = Model::new("absobj");
+    let m = Model::untyped("absobj");
     variable!(m, x);
     objective!(m, Min, x.abs());
 
@@ -137,7 +137,7 @@ fn nl_minlp() {
     // min  x*x + 3*y
     // s.t. x + y >= 1
     // x continuous free, y integer in [0, 5]
-    let m = Model::new("mi");
+    let m = Model::untyped("mi");
     variable!(m, x);
     variable!(m, 0.0 <= y <= 5.0, Int);
     objective!(m, Min, x * x + 3.0 * y);
@@ -168,7 +168,7 @@ fn nl_nonlinear_integer_order() {
     // Gay Table 4 groups the nonlinear block by appearance (both, con-only,
     // obj-only), continuous before integer within each group. So NlBothI (y)
     // precedes NlOnlyC (x): var_order = [y, x], i.e. y -> v0, x -> v1.
-    let m = Model::new("minlp_nl_int");
+    let m = Model::untyped("minlp_nl_int");
     variable!(m, x);
     variable!(m, 0.0 <= y <= 5.0, Int);
     objective!(m, Min, y * y);
@@ -195,7 +195,7 @@ fn shifted_square_nonlinear_values_survive_nl_roundtrips() {
     use oximo_expr::evaluate;
     use oximo_io::{WriteOptions, read_nl, write_nl_with};
 
-    let model = Model::new("shifted square NL roundtrip");
+    let model = Model::untyped("shifted square NL roundtrip");
     variable!(model, x);
     let shift = 100_000_000.0_f64;
     objective!(model, Min, (x - shift).square().ln());
@@ -222,7 +222,7 @@ fn compact_quadratics_preserve_affine_parts_and_objective_offsets_in_nl() {
     use oximo_expr::evaluate;
     use oximo_io::{WriteOptions, read_nl, write_nl_with};
 
-    let model = Model::new("compact NL roundtrip");
+    let model = Model::untyped("compact NL roundtrip");
     variable!(model, x);
     variable!(model, y);
     let mut builder = model.quadratic_builder();
@@ -261,7 +261,7 @@ fn compact_quadratic_residuals_roundtrip_in_additions_negations_and_functions() 
     use oximo_expr::evaluate;
     use oximo_io::{WriteOptions, read_nl, write_nl_with};
 
-    let model = Model::new("nested compact NL roundtrip");
+    let model = Model::untyped("nested compact NL roundtrip");
     variable!(model, x);
     variable!(model, y);
     let mut builder = model.quadratic_builder();
@@ -297,7 +297,7 @@ fn polynomial_affine_cancellation_preserves_nl_objective_offsets_and_row_bounds(
     use oximo_io::{WriteOptions, read_nl, write_nl_with};
     use std::sync::Arc;
 
-    let model = Model::new("compensated polynomial NL split");
+    let model = Model::untyped("compensated polynomial NL split");
     variable!(model, x);
     let variable = x.var_id().unwrap();
     let root = {

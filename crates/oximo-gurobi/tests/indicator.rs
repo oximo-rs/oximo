@@ -5,7 +5,7 @@ use oximo_solver::Solver;
 #[test]
 fn native_indicators_enforce_only_the_selected_branch() {
     for (fixed, expected) in [(1.0, 3.0), (0.0, 10.0)] {
-        let model = Model::new("indicator");
+        let model = Model::untyped("indicator");
         variable!(model, b, Binary);
         variable!(model, 0.0 <= x <= 10.0);
         constraint!(model, fix, b == fixed);
@@ -13,7 +13,7 @@ fn native_indicators_enforce_only_the_selected_branch() {
         objective!(model, Max, x);
         assert_eq!(
             Gurobi.profile(&GurobiOptions::default()).constraint_support(
-                oximo_solver::ConstraintSignature::of::<
+                oximo_solver::PairSignature::of::<
                     oximo_core::IndicatorFunctionData,
                     oximo_core::IndicatorSet,
                 >()
@@ -27,7 +27,7 @@ fn native_indicators_enforce_only_the_selected_branch() {
 
 #[test]
 fn native_indicator_equality_and_range() {
-    let model = Model::new("indicator_forms");
+    let model = Model::untyped("indicator_forms");
     variable!(model, b, Binary);
     variable!(model, -10.0 <= x <= 10.0);
     variable!(model, -10.0 <= y <= 10.0);

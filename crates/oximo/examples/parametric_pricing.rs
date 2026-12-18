@@ -21,7 +21,7 @@ use oximo::prelude::*;
 use oximo::solvers::Highs;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let m = Model::new("parametric_pricing");
+    let m = Model::<Highs>::new("parametric_pricing");
 
     // Per-unit margin of product 1: a market price we re-bind per scenario.
     param!(m, p1 = 0.0);
@@ -36,10 +36,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // profit = p1 * x1 + 5 * x2  (product 2's margin is fixed at 5)
     objective!(m, Max, p1 * x1 + 5.0 * x2);
-
-    // The model kind is inferred and does not change as we re-bind `p1`.
-    assert_eq!(m.kind(), ModelKind::LP);
-    println!("model kind: {:?}  (param * var stays linear)\n", m.kind());
 
     println!("  p1  |    x1    |    x2    |  profit");
     println!("------+----------+----------+---------");

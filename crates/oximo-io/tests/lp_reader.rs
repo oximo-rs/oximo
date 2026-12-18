@@ -12,7 +12,7 @@ fn objective_terms(model: &Model) -> oximo_expr::QuadraticTerms {
 
 #[test]
 fn indicator_constraints_round_trip() {
-    let model = Model::new("indicators");
+    let model = Model::untyped("indicators");
     variable!(model, b, Binary);
     variable!(model, -10.0 <= x <= 10.0);
     indicator_constraint!(model, on, b == 1 => x <= 4.0);
@@ -142,7 +142,7 @@ End
     let model = read_lp(text.as_bytes()).expect("quadratic LP should parse");
     assert_eq!(model.num_variables(), 2);
     assert_eq!(model.num_constraints(), 1);
-    assert!(matches!(model.kind(), ModelKind::QCP | ModelKind::QP));
+    assert!(!model.signature().is_linear() && !model.signature().has_nonlinear());
 }
 
 #[test]
@@ -195,7 +195,7 @@ fn negative_upper_bound_without_lower_bound_is_invalid() {
 
 #[test]
 fn writer_output_round_trips() {
-    let m = Model::new("roundtrip");
+    let m = Model::untyped("roundtrip");
     variable!(m, 0.0 <= x <= 5.0);
     variable!(m, y, Integer);
     constraint!(m, c, x + y >= 2.0);
@@ -209,7 +209,7 @@ fn writer_output_round_trips() {
 
 #[test]
 fn writer_preserves_objective_constant() {
-    let m = Model::new("constant");
+    let m = Model::untyped("constant");
     variable!(m, x);
     objective!(m, Min, x + 4.0);
     let text = to_lp_string(&m).expect("write LP");
@@ -220,7 +220,7 @@ fn writer_preserves_objective_constant() {
 
 #[test]
 fn writer_formats_negative_objective_constant() {
-    let m = Model::new("negative_constant");
+    let m = Model::untyped("negative_constant");
     variable!(m, x);
     objective!(m, Min, x - 4.0);
     let text = to_lp_string(&m).expect("write LP");
@@ -297,7 +297,8 @@ fn sos_sections_round_trip() {
     let text = "Minimize\n obj: x + y + z\nSOS\n s1: S1 :: x : 1 y : 2\n s2: S2 :: x : 1 y : 2 z : 3\nEnd\n";
     let model = read_lp(text.as_bytes()).expect("SOS LP");
     assert_eq!(model.num_sos_constraints(), 2);
-    assert_eq!(model.kind(), oximo_core::ModelKind::MILP);
+    assert!(model.signature().is_linear());
+    assert!(model.signature().has_discrete_variables());
     let output = to_lp_string(&model).expect("write SOS LP");
     let roundtrip = read_lp(output.as_bytes()).expect("read written SOS LP");
     assert_eq!(roundtrip.num_sos_constraints(), 2);
@@ -308,7 +309,7 @@ fn sos_sections_round_trip() {
 
 #[test]
 fn sos_name_with_colon_is_rejected_by_writer() {
-    let m = Model::new("sos_colon_name");
+    let m = Model::untyped("sos_colon_name");
     variable!(m, x);
     m.add_sos_constraint("choice:colon", SosType::Sos1, [(x, 1.0)]);
     objective!(m, Min, x);

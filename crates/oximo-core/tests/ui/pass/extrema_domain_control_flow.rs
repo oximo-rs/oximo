@@ -10,7 +10,7 @@ fn allowed(i: usize) -> Result<bool, &'static str> {
 }
 
 async fn async_extrema() -> Result<(), &'static str> {
-    let model = Model::new("async_extrema");
+    let model = Model::untyped("async_extrema");
     variable!(model, x[i in 0..3]);
     let _ = min!(x[i] for i in async { domain() }.await? if async { allowed(i) }.await?);
     let _ = max!(x[i] for i in async { domain() }.await? if async { allowed(i) }.await?);
@@ -18,7 +18,7 @@ async fn async_extrema() -> Result<(), &'static str> {
 }
 
 fn main() -> Result<(), &'static str> {
-    let model = Model::new("fallible_extrema");
+    let model = Model::untyped("fallible_extrema");
     variable!(model, x[i in 0..3]);
     let lo = min!(x[i] for i in domain()?);
     let hi = max!(x[i] for i in domain()?);

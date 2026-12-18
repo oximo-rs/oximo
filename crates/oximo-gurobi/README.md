@@ -45,7 +45,7 @@ oximo = { version = "0.7.0", features = ["gurobi"] }
 use oximo::prelude::*;
 use oximo::solvers::Gurobi;
 
-let m = Model::new("knapsack");
+let m = Model::<Gurobi>::new("knapsack");
 let weights = [3.0, 4.0, 2.0, 5.0];
 let values  = [10.0, 12.0, 5.0, 14.0];
 

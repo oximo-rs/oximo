@@ -1,15 +1,37 @@
 //! Apply GDP reformulation at solve time without modifying backend options.
 
+use oximo_core::ModelCore;
 use std::ops::Range;
 
 use oximo_core::{ConstraintId, Model, ModelId, SocConstraintId, VarId};
 use oximo_solver::reconstruct::{
     ProjectionError, SourceCoordinates, SourceProjection, SourceProjectionPlan,
 };
-use oximo_solver::{Solver, SolverError, SolverResult};
+use oximo_solver::{PairSignature, Solver, SolverError, SolverProfile, SolverResult};
 use thiserror::Error;
 
-use crate::{GdpConeOutput, GdpError, GdpModelExt, GdpReformulationOptions};
+use crate::{GdpConeOutput, GdpError, GdpReformulateExt, GdpReformulationOptions};
+
+/// Whether the backend takes explicit cones of kind `S` as they are, so the
+/// reformulation may keep them.
+///
+/// A route under a condition the profile or a requirement alternative must
+/// resolve, or behind a reformulation, may still reject explicit cones, so
+/// those get the algebraic form. External uncertainty about the sub-solver
+/// does not change the declared route and keeps the cones, as before.
+fn routes_natively<S: 'static>(profile: &SolverProfile) -> bool {
+    use oximo_core::target::{ConditionInfo, ConditionResolution, RouteKind};
+    matches!(
+        profile.route(PairSignature::of::<oximo_core::VectorAffineData, S>()),
+        Some(
+            RouteKind::Native
+                | RouteKind::NativeIf(ConditionInfo {
+                    resolution: ConditionResolution::ByBackend,
+                    ..
+                })
+        )
+    )
+}
 
 /// A reformulation or backend failure from [`GdpSolver::solve`].
 #[derive(Debug, Error)]
@@ -71,13 +93,20 @@ impl<S: Solver> GdpSolver<S> {
     /// remains applied in that case. Returns [`GdpSolveError::Projection`] if the
     /// backend result does not belong to this model or the captured coordinates
     /// no longer exist.
+    ///
+    /// The model is untyped because the in-place reformulation adds pairs
+    /// that depend on the disjunct contents. For a typed model, convert it with
+    /// `Model::into_untyped`, or reformulate a copy with
+    /// [`GdpModelExt::to_reformulated_gdp_model`](crate::GdpModelExt::to_reformulated_gdp_model)
+    /// and solve that.
     pub fn solve(
         &mut self,
         model: &Model,
         opts: &S::Options,
     ) -> Result<SolverResult, GdpSolveError> {
         let profile = self.solver.profile(opts);
-        let (soc, rotated) = (profile.supports_soc(), profile.supports_rotated_soc());
+        let soc = routes_natively::<oximo_core::SecondOrderCone>(&profile);
+        let rotated = routes_natively::<oximo_core::RotatedSecondOrderCone>(&profile);
         drop(profile);
         let requested = self.options.cone_output();
         let accepted = match requested {
@@ -106,7 +135,7 @@ impl<S: Solver> GdpSolver<S> {
             && model.sos_reformulations().is_empty()
             && model.indicator_reformulations().is_empty()
         {
-            return Ok(self.solver.solve(model, opts)?);
+            return Ok(self.solver.solve_core(model, opts)?);
         }
 
         // Capture after reformulation so the first repeated solve hits the
@@ -117,7 +146,7 @@ impl<S: Solver> GdpSolver<S> {
             self.source = None;
         }
         let (_, plan) = self.source.get_or_insert_with(|| (key, source_plan(model)));
-        let result = self.solver.solve(model, opts)?;
+        let result = self.solver.solve_core(model, opts)?;
 
         Ok(SourceProjection::with_plan(model, plan).project(result)?)
     }
@@ -144,7 +173,7 @@ struct SourceKey {
 }
 
 impl SourceKey {
-    fn capture(model: &Model) -> Self {
+    fn capture(model: &ModelCore) -> Self {
         Self {
             model: model.id(),
             reports: model.gdp_reformulations().len(),
@@ -160,7 +189,7 @@ impl SourceKey {
 }
 
 /// Derive original declaration membership from every registered reformulation.
-fn source_plan(model: &Model) -> SourceProjectionPlan {
+fn source_plan(model: &ModelCore) -> SourceProjectionPlan {
     let reports = model.gdp_reformulations();
     let total_variables = model.num_variables();
     let total_rows = model.constraints().algebraic().len();

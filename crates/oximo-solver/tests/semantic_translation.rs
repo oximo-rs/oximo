@@ -2,45 +2,91 @@ use oximo_core::prelude::*;
 use oximo_core::{ModelId, ScalarFunctionData, SemanticFunction, SemanticType};
 use oximo_expr::{ExprClass, ExprId, ExprIdRemap};
 use oximo_solver::{
-    AffineRowTranslator, ConstraintSignature, DualStatus, RequirementSupport, Solver, SolverError,
+    AffineRowTranslator, DualStatus, PairSignature, RequirementSupport, Solver, SolverError,
     SolverResult, TranslationContext,
 };
 
-#[derive(Debug)]
-struct BoundRows;
+oximo_solver::profile! {
+    /// Affine bound rows without intervals, affine or quadratic objectives.
+    #[derive(Debug)]
+    struct BoundRows;
+    name = "bound rows";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, ObjectiveSet] => native;
+    ScalarQuadratic in [ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+    reject(
+        |f| f.signature.has_discrete_variables()
+            && f.signature.objective_class() == ExprClass::Quadratic,
+        "no mixed-integer quadratic objectives"
+    );
+}
+
+oximo_solver::profile! {
+    /// `BoundRows` with intervals, the base of `RestrictedRows`.
+    struct RestrictedBase;
+    name = "restricted rows";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+    reject(
+        |f| f.signature.has_discrete_variables()
+            && f.signature.objective_class() == ExprClass::Quadratic,
+        "no mixed-integer quadratic objectives"
+    );
+}
+
+oximo_solver::profile! {
+    /// Affine rows, SOS1 constraints and indicators.
+    #[derive(Debug)]
+    struct Sos1Rows;
+    name = "SOS1 rows";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    VariableVector in [Sos1] => native;
+    Indicator in [IndicatorSet] => native;
+    operators = all;
+}
+
+oximo_solver::profile! {
+    /// Affine objectives only.
+    struct NoScalarRows;
+    name = "no scalar rows";
+    ScalarAffine in [ObjectiveSet] => native;
+    operators = all;
+}
+
+fn restricted<F: 'static, S: 'static>(
+    profile: oximo_solver::SolverProfile,
+    support: &RequirementSupport,
+) -> oximo_solver::SolverProfile {
+    use oximo_core::target::{ConditionInfo, ConditionResolution, RouteKind};
+    match support {
+        RequirementSupport::Supported => profile.with_pair::<F, S>(RouteKind::Native),
+        RequirementSupport::Conditional(detail) => {
+            profile.with_pair::<F, S>(RouteKind::NativeIf(ConditionInfo {
+                name: "LocalCheck",
+                description: detail,
+                resolution: ConditionResolution::ByProfile,
+            }))
+        }
+        RequirementSupport::Unsupported => profile.without_pair::<F, S>(),
+    }
+}
 
 impl Solver for BoundRows {
     type Options = ();
 
     fn name(&self) -> &str {
-        "bound rows"
+        Self::NAME
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([ExprClass::Linear])
-                .with_scalar_objectives([ExprClass::Linear, ExprClass::Quadratic])
-                .with_kinds(oximo_solver::MODEL_KINDS.into_iter().filter(|&kind| {
-                    matches!(kind, ModelKind::LP | ModelKind::MILP | ModelKind::QP)
-                }))
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-                .with_support(
-                    oximo_solver::Requirement::Constraint(ConstraintSignature::of::<
-                        ScalarFunctionData<Affine>,
-                        Interval,
-                    >()),
-                    RequirementSupport::Unsupported,
-                )
-        })
+        std::borrow::Cow::Borrowed(Self::static_profile())
     }
 
-    fn solve(&mut self, model: &Model, opts: &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
         self.validate_model(model, opts).into_result()?;
         let mut result = SolverResult::for_model(model);
         result.dual_status = DualStatus::FeasiblePoint;
@@ -62,22 +108,26 @@ impl Solver for BoundRows {
 #[test]
 fn pair_support_does_not_imply_supported_combinations() {
     let solver = BoundRows;
-    let m = Model::new("MIQP combination");
+    let m = Model::untyped("MIQP combination");
 
     variable!(m, x, Integer);
     objective!(m, Min, x.square());
-    assert_eq!(solver.profile(&()).domain_support(Domain::Integer), RequirementSupport::Supported);
     assert_eq!(
-        solver.profile(&()).objective_support(
-            SemanticType::of::<ScalarFunctionData<Quadratic>>(),
-            ObjectiveSense::Minimize
-        ),
+        solver
+            .profile(&())
+            .constraint_support(
+                PairSignature::of::<oximo_core::SingleVariable, oximo_core::Integer>()
+            ),
+        RequirementSupport::Supported
+    );
+    assert_eq!(
+        solver.profile(&()).objective_support(SemanticType::of::<ScalarFunctionData<Quadratic>>()),
         RequirementSupport::Supported
     );
 
     let report = solver.validate_model(&m, &());
     assert!(!report.is_supported());
-    assert!(report.errors.iter().any(|d| d.reason.contains("combination")));
+    assert!(report.errors.iter().any(|d| d.reason.contains("mixed-integer quadratic")));
 }
 
 #[derive(Clone, Debug)]
@@ -121,38 +171,18 @@ impl ConstraintSet for CustomSet {}
 impl FunctionInSet<CustomSet> for CustomFunction {}
 impl FunctionInSet<oximo_core::SpecialOrderedSet> for CustomFunction {}
 
-#[derive(Debug)]
-struct Sos1Rows;
-
 impl Solver for Sos1Rows {
     type Options = ();
 
     fn name(&self) -> &str {
-        "SOS1 rows"
+        Self::NAME
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([ExprClass::Linear])
-                .with_scalar_objectives([ExprClass::Linear])
-                .with_kinds(
-                    oximo_solver::MODEL_KINDS
-                        .into_iter()
-                        .filter(|&kind| matches!(kind, ModelKind::LP | ModelKind::MILP)),
-                )
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-                .with_sos([SosType::Sos1])
-                .with_indicators(true)
-        })
+        std::borrow::Cow::Borrowed(Self::static_profile())
     }
 
-    fn solve(&mut self, model: &Model, opts: &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
         self.validate_model(model, opts).into_result()?;
         Ok(SolverResult::for_model(model))
     }
@@ -189,8 +219,8 @@ impl FunctionInSet<LessThan> for Described<ScalarFunctionData<Affine>> {}
 
 #[test]
 fn custom_function_diagnostics_retain_native_alternatives_and_live_origins() {
-    use oximo_solver::{Requirement, SolverProfile, VariableDomain};
-    let model = Model::new("custom scalar alternatives");
+    use oximo_solver::Requirement;
+    let model = Model::untyped("custom scalar alternatives");
 
     variable!(model, x);
     let row = model.add_constraint(
@@ -198,19 +228,12 @@ fn custom_function_diagnostics_retain_native_alternatives_and_live_origins() {
         Constraint::new(Described(ScalarFunctionData::from_expression(x)), LessThan(2.0)),
     );
     objective!(model, Min, x);
-    let source = Requirement::Constraint(ConstraintSignature::of::<
-        Described<ScalarFunctionData<Affine>>,
-        LessThan,
-    >());
+    let source =
+        Requirement::Pair(PairSignature::of::<Described<ScalarFunctionData<Affine>>, LessThan>());
 
-    let native =
-        Requirement::Constraint(ConstraintSignature::of::<ScalarFunctionData<Affine>, LessThan>());
+    let native = Requirement::Pair(PairSignature::of::<ScalarFunctionData<Affine>, LessThan>());
 
-    let profile = SolverProfile::new("no scalar rows")
-        .with_scalar_objectives([ExprClass::Linear])
-        .with_kinds([ModelKind::LP])
-        .with_domains([VariableDomain::Real])
-        .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied());
+    let profile = NoScalarRows::static_profile().clone();
 
     let report = profile.check_model(&model);
     assert_eq!(report.errors.len(), 1);
@@ -234,7 +257,8 @@ fn custom_function_diagnostics_retain_native_alternatives_and_live_origins() {
 
     let detail = "native scalar data needs a local check";
     let support = RequirementSupport::Conditional(detail);
-    let report = profile.with_support(native.clone(), support.clone()).check_model(&model);
+    let report =
+        restricted::<ScalarFunctionData<Affine>, LessThan>(profile, &support).check_model(&model);
     assert!(report.is_supported() && !report.is_confirmed());
     assert_eq!(report.conditions.len(), 1);
 
@@ -248,7 +272,7 @@ fn custom_function_diagnostics_retain_native_alternatives_and_live_origins() {
 
 #[test]
 fn custom_structured_representations_are_classified_without_erasing_their_identity() {
-    let model = Model::new("described native constraints");
+    let model = Model::untyped("described native constraints");
 
     variable!(model, x);
     variable!(model, trigger, Bin);
@@ -294,7 +318,7 @@ fn custom_structured_representations_are_classified_without_erasing_their_identi
 
 #[test]
 fn opaque_pairs_are_rejected_before_backend_validation() {
-    let model = Model::new("custom SOS representation");
+    let model = Model::untyped("custom SOS representation");
 
     variable!(model, x);
     objective!(model, Feasibility);
@@ -337,7 +361,7 @@ fn opaque_pairs_are_rejected_before_backend_validation() {
 
 #[test]
 fn typed_translation_checks_snapshot_ownership_and_numeric_data() {
-    let m = Model::new("typed translator");
+    let m = Model::untyped("typed translator");
 
     variable!(m, x);
     param!(m, p = 2.0);
@@ -363,7 +387,7 @@ fn typed_translation_checks_snapshot_ownership_and_numeric_data() {
 
 #[test]
 fn newer_function_roots_require_a_fresh_translation_context() {
-    let model = Model::new("new expression after snapshot");
+    let model = Model::untyped("new expression after snapshot");
 
     variable!(model, x);
     let context = TranslationContext::new(&model).unwrap();
@@ -382,55 +406,28 @@ impl Solver for RestrictedRows {
     type Options = ();
 
     fn name(&self) -> &str {
-        "restricted rows"
+        RestrictedBase::NAME
     }
 
     fn profile(&self, _opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([ExprClass::Linear])
-                .with_scalar_objectives([ExprClass::Linear, ExprClass::Quadratic])
-                .with_kinds(
-                    oximo_solver::MODEL_KINDS
-                        .into_iter()
-                        .filter(|&kind| BoundRows.profile(&()).supports_kind(kind)),
-                )
-                .with_domains([
-                    oximo_solver::VariableDomain::Real,
-                    oximo_solver::VariableDomain::Integer,
-                    oximo_solver::VariableDomain::Binary,
-                ])
-                .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-                .with_support(
-                    oximo_solver::Requirement::Constraint(ConstraintSignature::of::<
-                        ScalarFunctionData<Affine>,
-                        LessThan,
-                    >()),
-                    self.0.clone(),
-                )
-                .with_support(
-                    oximo_solver::Requirement::Objective {
-                        function: SemanticType::of::<ScalarFunctionData<Affine>>(),
-                        sense: ObjectiveSense::Minimize,
-                    },
-                    self.0.clone(),
-                )
-                .with_support(
-                    oximo_solver::Requirement::Domain(oximo_solver::VariableDomain::Real),
-                    self.0.clone(),
-                )
-        })
+        let profile = restricted::<ScalarFunctionData<Affine>, LessThan>(
+            RestrictedBase::static_profile().clone(),
+            &self.0,
+        );
+        std::borrow::Cow::Owned(restricted::<ScalarFunctionData<Affine>, oximo_core::ObjectiveSet>(
+            profile, &self.0,
+        ))
     }
 
-    fn solve(&mut self, model: &Model, opts: &()) -> Result<SolverResult, SolverError> {
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
         self.validate_model(model, opts).into_result()?;
-        BoundRows.solve(model, opts)
+        BoundRows.solve_core(model, opts)
     }
 }
 
 #[test]
 fn validation_preserves_capability_reasons() {
-    let model = Model::new("capability diagnostics");
+    let model = Model::untyped("capability diagnostics");
 
     variable!(model, x);
     let cap = constraint!(model, cap, x <= 2.0);
@@ -442,11 +439,10 @@ fn validation_preserves_capability_reasons() {
     let detail = "custom data check is required";
     let validation =
         RestrictedRows(RequirementSupport::Conditional(detail)).validate_model(&model, &());
-    assert_eq!(validation.conditions.len(), 3);
+    assert_eq!(validation.conditions.len(), 2);
     assert!(validation.conditions.iter().all(|error| error.reason.contains(detail)));
     assert!(validation.conditions.iter().any(|error| error.constraint() == Some(cap.id())));
     assert!(validation.conditions.iter().any(|error| error.location() == "objective"));
-    assert!(validation.conditions.iter().any(|error| error.location() == "variable \"x\""));
     assert!(!validation.is_confirmed());
     assert!(validation.into_result().is_ok());
 
@@ -457,7 +453,7 @@ fn validation_preserves_capability_reasons() {
 
 #[test]
 fn prepared_entries_keep_their_snapshot_when_parameters_and_contexts_change() {
-    let model = Model::new("prepared entries");
+    let model = Model::untyped("prepared entries");
 
     variable!(model, x);
     param!(model, coefficient = 2.0);
@@ -476,7 +472,7 @@ fn prepared_entries_keep_their_snapshot_when_parameters_and_contexts_change() {
 
 #[test]
 fn scalar_view_checks_preserve_identity_and_reject_foreign_or_conic_handles() {
-    let model = Model::new("scalar views");
+    let model = Model::untyped("scalar views");
 
     variable!(model, x);
     let row = constraint!(model, x <= 1.0);
@@ -490,7 +486,7 @@ fn scalar_view_checks_preserve_identity_and_reject_foreign_or_conic_handles() {
         Err(oximo_core::ScalarDualHandleError::MissingScalarView(cone.id()))
     );
 
-    let other = Model::new("foreign scalar view");
+    let other = Model::untyped("foreign scalar view");
     let error = other.scalar_dual_handle(row).unwrap_err();
     assert_eq!(error, oximo_core::ModelMismatchError::new(other.id(), model.id()));
     assert_eq!(
@@ -521,7 +517,7 @@ impl oximo_solver::TypedConstraintTranslator<CustomData, LessThan> for CustomRoo
 
 #[test]
 fn immutable_custom_functions_remain_supported_by_prepared_translation() {
-    let model = Model::new("immutable custom function");
+    let model = Model::untyped("immutable custom function");
 
     variable!(model, x);
     let function = CustomData { model: model.id(), root: x.id() };

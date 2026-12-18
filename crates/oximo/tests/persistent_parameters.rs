@@ -27,7 +27,7 @@ fn parity<S: Solver>(
 }
 
 fn linear_and_quadratic<S: PersistentSolver>(mut cold: S, opts: S::Options) {
-    let m = Model::new("parameter updates");
+    let m = Model::untyped("parameter updates");
 
     param!(m, p = 1.0);
     param!(m, cap = 4.0);
@@ -79,7 +79,7 @@ fn linear_and_quadratic<S: PersistentSolver>(mut cold: S, opts: S::Options) {
     feature = "mosek"
 ))]
 fn conic<S: PersistentSolver>(mut cold: S, opts: S::Options) {
-    let m = Model::new("cone updates");
+    let m = Model::untyped("cone updates");
 
     param!(m, p = 1.0);
     param!(m, radius = 3.0);
@@ -98,7 +98,7 @@ fn conic<S: PersistentSolver>(mut cold: S, opts: S::Options) {
 
 #[cfg(any(feature = "pounce", feature = "scip", feature = "gurobi"))]
 fn nonlinear<S: PersistentSolver>(mut cold: S, opts: S::Options) {
-    let m = Model::new("nonlinear updates");
+    let m = Model::untyped("nonlinear updates");
 
     param!(m, p = 1.0);
     param!(m, cap = 3.0);
@@ -112,13 +112,13 @@ fn nonlinear<S: PersistentSolver>(mut cold: S, opts: S::Options) {
         parity(&mut cold, &mut warm, &m, &opts);
     }
 
-    let first = Model::new("colliding nonlinear IDs");
+    let first = Model::untyped("colliding nonlinear IDs");
     variable!(first,0.1<=first_x<=2.0);
     constraint!(first, row, first_x.exp() <= 1.5);
     objective!(first, Max, first_x);
     parity(&mut cold, &mut warm, &first, &opts);
 
-    let second = Model::new("colliding nonlinear IDs");
+    let second = Model::untyped("colliding nonlinear IDs");
     variable!(second,0.1<=second_x<=2.0);
     constraint!(second, row, second_x.ln() <= 1.5);
     objective!(second, Max, second_x);
@@ -128,7 +128,7 @@ fn nonlinear<S: PersistentSolver>(mut cold: S, opts: S::Options) {
 
 #[cfg(any(feature = "pounce", feature = "scip", feature = "gurobi", feature = "mosek"))]
 fn quadratic_rows<S: PersistentSolver>(mut cold: S, opts: S::Options) {
-    let model = Model::new("quadratic row clearing");
+    let model = Model::untyped("quadratic row clearing");
 
     param!(model, scale = 1.0);
     variable!(model,0.0<=x<=3.0);
@@ -186,7 +186,7 @@ fn scip() {
     nonlinear(oximo_scip::Scip::new(), oximo_scip::ScipOptions::default());
     quadratic_rows(oximo_scip::Scip::new(), oximo_scip::ScipOptions::default());
 
-    let model = Model::new("coefficient cancellation");
+    let model = Model::untyped("coefficient cancellation");
     param!(model, scale = 1e16);
     variable!(model,0.0<=x<=2.0);
     constraint!(model, row, scale * x <= 1.0);
@@ -216,7 +216,7 @@ fn mosek() {
     conic(oximo_mosek::Mosek, oximo_mosek::MosekOptions::default());
     quadratic_rows(oximo_mosek::Mosek, oximo_mosek::MosekOptions::default());
 
-    let m = Model::new("PSD updates");
+    let m = Model::untyped("PSD updates");
     param!(m, p = 1.0);
     variable!(m,0.0<=t<=5.0);
     let matrix: SymmetricMatrix<Expr<'_, Affine>> =

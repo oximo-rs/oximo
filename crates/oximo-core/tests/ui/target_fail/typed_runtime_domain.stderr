@@ -1,0 +1,26 @@
+error[E0277]: this operation needs an untyped model, not one targeting `AffineOnly`
+ --> tests/ui/target_fail/typed_runtime_domain.rs:9:26
+  |
+9 |     let _ = m.__var("x").domain(Domain::Integer);
+  |                          ^^^^^^ carries no compile-time function-in-set pair
+  |
+help: the trait `IsUntyped` is not implemented for `AffineOnly`
+ --> tests/ui/target_fail/../common/affine_only.rs
+  |
+  | pub enum AffineOnly {}
+  | ^^^^^^^^^^^^^^^^^^^
+  = note: call `Model::into_untyped` first, or use the typed registration methods
+help: the trait `IsUntyped` is implemented for `Untyped`
+ --> src/target.rs
+  |
+  | impl IsUntyped for Untyped {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `VarBuilder::<'a, T>::domain`
+ --> src/var.rs
+  |
+  | impl<'a, T: crate::Target> VarBuilder<'a, T> {
+...
+  |     pub fn domain(mut self, d: Domain) -> Self
+  |     where
+  |         T: crate::target::IsUntyped,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `VarBuilder::<'a, T>::domain`

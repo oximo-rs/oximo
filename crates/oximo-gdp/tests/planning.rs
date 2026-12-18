@@ -2,7 +2,7 @@ use oximo_gdp::prelude::*;
 
 #[test]
 fn generated_names_skip_existing_suffixes_without_colliding_with_other_planned_rows() {
-    let model = Model::new("name collisions");
+    let model = Model::untyped("name collisions");
     variable!(model, 0.0 <= x <= 10.0);
     for suffix in 0..9 {
         let name = if suffix == 0 {
@@ -35,7 +35,7 @@ fn generated_names_skip_existing_suffixes_without_colliding_with_other_planned_r
 #[test]
 fn checked_numeric_rows_remove_only_exactly_cancelled_indicator_coefficients() {
     for nested in [false, true] {
-        let model = Model::new("cancelled indicator");
+        let model = Model::untyped("cancelled indicator");
         variable!(model, 0.0 <= x <= 10.0);
         boolean_variable!(model, parent);
         boolean_variable!(model, child);
@@ -73,7 +73,7 @@ fn checked_numeric_rows_remove_only_exactly_cancelled_indicator_coefficients() {
 
 #[test]
 fn report_clones_share_data_and_mutations_preserve_model_and_clone_history() {
-    let model = Model::new("report sharing");
+    let model = Model::untyped("report sharing");
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, active);
     disjunct_constraint!(model, active, x <= 2.0);

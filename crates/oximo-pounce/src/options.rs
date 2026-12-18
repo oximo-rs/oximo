@@ -1,5 +1,5 @@
 use crate::PounceMinimaOptions;
-use oximo_core::ModelKind;
+use oximo_core::ModelSignature;
 use oximo_solver::{HasUniversal, UniversalOptions};
 
 /// POUNCE-specific solver options.
@@ -58,7 +58,7 @@ pub enum MuStrategy {
 
 /// POUNCE algorithms available through its Rust library API.
 ///
-/// Both algorithms accept every continuous [`ModelKind`] supported by this
+/// Both algorithms accept every continuous model structure supported by this
 /// backend. `ActiveSetSqp` is a general NLP algorithm despite its QP
 /// subproblems, so oximo intentionally permits it for LP, QP, QCP, and NLP
 /// models. Specialized convex engines are selected separately with
@@ -123,19 +123,43 @@ impl PounceAlgorithm {
             Self::ActiveSetSqp => "active-set-sqp",
         }
     }
+}
 
-    pub(crate) const fn supports(self, kind: ModelKind) -> bool {
-        match self {
-            Self::InteriorPoint | Self::ActiveSetSqp => {
-                matches!(
-                    kind,
-                    ModelKind::LP
-                        | ModelKind::QP
-                        | ModelKind::QCP
-                        | ModelKind::SOCP
-                        | ModelKind::NLP
-                )
-            }
+/// The continuous model structures POUNCE's routes distinguish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Structure {
+    /// Affine rows and objective.
+    Lp,
+    /// Affine rows and a quadratic objective.
+    Qp,
+    /// Quadratic rows outside recognized cones, no nonlinear expressions.
+    Qcp,
+    /// Second-order cones with affine rows and an affine or quadratic objective.
+    Socp,
+    /// General nonlinear expressions.
+    Nlp,
+}
+
+impl Structure {
+    /// `None` for structures POUNCE cannot solve: discrete variables, SOS,
+    /// indicators, and PSD cones.
+    pub(crate) fn of(signature: ModelSignature) -> Option<Self> {
+        if signature.has_discrete_variables()
+            || signature.has_psd()
+            || signature.has_indicators()
+            || signature.has_sos()
+        {
+            None
+        } else if signature.has_nonlinear() {
+            Some(Self::Nlp)
+        } else if signature.has_quadratic_rows() {
+            Some(Self::Qcp)
+        } else if signature.has_second_order_cones() {
+            Some(Self::Socp)
+        } else if signature.objective_class() == oximo_expr::ExprClass::Quadratic {
+            Some(Self::Qp)
+        } else {
+            Some(Self::Lp)
         }
     }
 }
@@ -688,18 +712,12 @@ mod tests {
     }
 
     #[test]
-    fn algorithms_report_their_names_and_supported_model_kinds() {
+    fn algorithms_report_their_names() {
         for (algorithm, name) in [
             (PounceAlgorithm::InteriorPoint, "interior-point"),
             (PounceAlgorithm::ActiveSetSqp, "active-set-sqp"),
         ] {
             assert_eq!(algorithm.as_str(), name);
-            for kind in
-                [ModelKind::LP, ModelKind::QP, ModelKind::QCP, ModelKind::SOCP, ModelKind::NLP]
-            {
-                assert!(algorithm.supports(kind), "{algorithm:?} should support {kind:?}");
-            }
-            assert!(!algorithm.supports(ModelKind::MILP));
         }
     }
 

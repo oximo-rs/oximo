@@ -30,7 +30,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
     match binds {
         None => Ok(quote!( let #name = (#model).__param(#name_str, f64::from(#value)); )),
         Some(binds) => {
-            let root = oximo_root();
+            let root = oximo_root()?;
             let param = family_closure_param(&binds);
             let used = mark_bindings_used(&binds);
             let set = build_set(&binds, &root)?;

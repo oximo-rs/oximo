@@ -6,7 +6,7 @@ use oximo_expr::{
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use super::Model;
+use super::ModelCore;
 use crate::{
     ConstraintId, IndicatorConstraintId, PsdConstraintId, SemanticConstraintId, SocConstraintId,
 };
@@ -34,7 +34,7 @@ pub enum ParameterTarget {
 
 /// Immutable parameter values captured with their model identity.
 ///
-/// Capture through [`Model::parameter_snapshot`]. Unlike an arena's raw
+/// Capture through [`Model::parameter_snapshot`](crate::ModelCore::parameter_snapshot). Unlike an arena's raw
 /// [`ParameterSnapshot`], this can be checked against a dependency index.
 #[derive(Clone, Debug)]
 pub struct ModelParameterSnapshot {
@@ -251,7 +251,7 @@ fn unique<T: Copy + Eq + std::hash::Hash>(
     })
 }
 
-impl Model {
+impl ModelCore {
     /// Capture parameter values with this model's identity for dependency queries.
     #[must_use]
     pub fn parameter_snapshot(&self) -> ModelParameterSnapshot {

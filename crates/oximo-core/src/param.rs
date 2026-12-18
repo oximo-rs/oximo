@@ -15,9 +15,9 @@ use std::sync::Arc;
 /// indexed form of the `param!` macro and surfaced as an
 /// [`IndexedParam`](crate::IndexedParam).
 ///
-/// [`Model::param_value`]: crate::Model::param_value
-/// [`Model::param_value_of`]: crate::Model::param_value_of
-/// [`Model::set_param_idx`]: crate::Model::set_param_idx
+/// [`Model::param_value`]: crate::ModelCore::param_value
+/// [`Model::param_value_of`]: crate::ModelCore::param_value_of
+/// [`Model::set_param_idx`]: crate::ModelCore::set_param_idx
 #[derive(Clone, Debug)]
 pub struct Parameter {
     pub id: ParamId,

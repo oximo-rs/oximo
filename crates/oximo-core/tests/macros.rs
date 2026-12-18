@@ -5,7 +5,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn sum_preserves_indexed_mutating_receivers_and_assignment_places() {
-    let model = Model::new("ordinary Rust inside macros");
+    let model = Model::untyped("ordinary Rust inside macros");
     variable!(model, x);
     let mut weights = [vec![1.0, 2.0, 3.0]];
     let expression = sum!(model,weights[0].pop().unwrap()*x for _i in 0..3);
@@ -51,7 +51,7 @@ fn chained_indexing_never_clones_an_intermediate_row() {
         }
     }
 
-    let model = Model::new("nested lookups");
+    let model = Model::untyped("nested lookups");
     variable!(model, x);
     let data = [Row(vec![1.0, 2.0]), Row(vec![3.0, 4.0])];
     let expression = sum!(model,data[i][j]*x for i in 0..2,j in 0..2);
@@ -84,7 +84,7 @@ fn copy_coefficients_do_not_invoke_user_defined_clone() {
             self.0 * rhs
         }
     }
-    let model = Model::new("copy semantics");
+    let model = Model::untyped("copy semantics");
     variable!(model, x);
     let weights = [Coefficient(1.0), Coefficient(2.0)];
     let expression = sum!(model,weights[i]*x for i in 0..2);
@@ -96,7 +96,7 @@ fn copy_coefficients_do_not_invoke_user_defined_clone() {
 
 #[test]
 fn scalar_variables_bounds_and_objective() {
-    let m = Model::new("scalar");
+    let m = Model::untyped("scalar");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 10.0);
     variable!(m, z, Bin);
@@ -106,12 +106,13 @@ fn scalar_variables_bounds_and_objective() {
 
     assert_eq!(m.num_variables(), 3);
     assert_eq!(m.num_constraints(), 1);
-    assert_eq!(m.kind(), ModelKind::MILP);
+    assert!(m.signature().is_linear());
+    assert!(m.signature().has_discrete_variables());
 }
 
 #[test]
 fn variable_bounds_apply() {
-    let m = Model::new("bounds");
+    let m = Model::untyped("bounds");
     variable!(m, 1.5 <= x <= 4.0);
     objective!(m, Min, x);
     let vars = m.resolved_variables();
@@ -122,7 +123,7 @@ fn variable_bounds_apply() {
 
 #[test]
 fn indexed_variable_sum_and_family() {
-    let m = Model::new("indexed");
+    let m = Model::untyped("indexed");
     let assets = Set::range(0..3);
     variable!(m, 0.0 <= w[i in assets] <= 1.0);
 
@@ -132,7 +133,8 @@ fn indexed_variable_sum_and_family() {
 
     assert_eq!(m.num_variables(), 3);
     assert_eq!(m.num_constraints(), 1 + 3);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     assert!(m.constraint_id("budget").is_some());
     assert!(m.constraint_id("ub[0]").is_some());
     assert!(m.constraint_id("ub[2]").is_some());
@@ -140,7 +142,7 @@ fn indexed_variable_sum_and_family() {
 
 #[test]
 fn anonymous_constraints_are_auto_named() {
-    let m = Model::new("anon");
+    let m = Model::untyped("anon");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, x + y >= 1.0);
@@ -152,18 +154,19 @@ fn anonymous_constraints_are_auto_named() {
 
 #[test]
 fn nested_sum_is_quadratic() {
-    let m = Model::new("qp");
+    let m = Model::untyped("qp");
     let n = Set::range(0..2);
     let sigma = [[1.0, 0.2], [0.2, 1.0]];
     variable!(m, w[i in n] >= 0.0);
     constraint!(m, budget, sum!(w[i] for i in n) == 1);
     objective!(m, Min, sum!(sigma[i][j] * w[i] * w[j] for i in n, j in n));
-    assert_eq!(m.kind(), ModelKind::QP);
+    assert!(m.signature().is_quadratic_objective_only());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn filtered_sum_skips_nonmatching_keys() {
-    let m = Model::new("filter");
+    let m = Model::untyped("filter");
     let items = Set::range(0..5);
     variable!(m, x[i in items] >= 0.0);
     objective!(m, Max, sum!(x[i] for i in items if i % 2 == 0));
@@ -177,7 +180,7 @@ fn filtered_sum_skips_nonmatching_keys() {
 
 #[test]
 fn anchored_sum_uses_zero_for_empty_domain_and_filter() {
-    let m = Model::new("empty_sum");
+    let m = Model::untyped("empty_sum");
     let items = Set::range(0..0);
     variable!(m, x[i in 0..3] >= 0.0);
 
@@ -198,20 +201,21 @@ fn anchored_sum_uses_zero_for_empty_domain_and_filter() {
 
 #[test]
 fn anchored_empty_sum_can_be_used_in_constraints_and_objectives() {
-    let m = Model::new("empty_sum_model");
+    let m = Model::untyped("empty_sum_model");
     let items = Set::range(0..0);
     variable!(m, x >= 0.0);
     constraint!(m, c, sum!(m, x for _i in items) <= 3.0);
     objective!(m, Min, sum!(m, x for _i in items));
 
     assert_eq!(m.num_constraints(), 1);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn large_sum_builds_correctly() {
     const N: usize = 2000;
-    let m = Model::new("bigsum");
+    let m = Model::untyped("bigsum");
     let c: Vec<f64> = (0..N).map(|i| [1.0, 2.0, 3.0, 4.0, 5.0][i % 5]).collect();
     variable!(m, x[i in 0..N] >= 0.0);
     objective!(m, Min, sum!(c[i] * x[i] for i in 0..N));
@@ -228,7 +232,7 @@ fn large_sum_builds_correctly() {
 #[test]
 fn large_filtered_sum_builds_correctly() {
     const N: usize = 1000;
-    let m = Model::new("bigfilter");
+    let m = Model::untyped("bigfilter");
     variable!(m, x[i in 0..N] >= 0.0);
     objective!(m, Max, sum!(x[i] for i in 0..N if i % 2 == 0));
 
@@ -242,7 +246,7 @@ fn large_filtered_sum_builds_correctly() {
 
 #[test]
 fn range_constraint_with_const_bounds_collapses_to_one_row() {
-    let m = Model::new("range");
+    let m = Model::untyped("range");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, band, 1.0 <= x + y <= 3.0);
@@ -257,7 +261,7 @@ fn range_constraint_with_const_bounds_collapses_to_one_row() {
 
 #[test]
 fn range_constraint_ge_form_is_equivalent() {
-    let m = Model::new("rangege");
+    let m = Model::untyped("rangege");
     variable!(m, x >= 0.0);
     constraint!(m, b, 3.0 >= x >= 1.0);
 
@@ -271,7 +275,7 @@ fn range_constraint_ge_form_is_equivalent() {
 
 #[test]
 fn range_constraint_with_expr_bounds_falls_back_to_two_rows() {
-    let m = Model::new("rangeexpr");
+    let m = Model::untyped("rangeexpr");
     variable!(m, x >= 0.0);
     variable!(m, lo >= 0.0);
     variable!(m, hi >= 0.0);
@@ -287,7 +291,7 @@ fn range_constraint_with_expr_bounds_falls_back_to_two_rows() {
 
 #[test]
 fn anonymous_range_makes_one_auto_row() {
-    let m = Model::new("anonr");
+    let m = Model::untyped("anonr");
     variable!(m, x >= 0.0);
     constraint!(m, 0.0 <= x <= 5.0);
     assert_eq!(m.num_constraints(), 1);
@@ -298,7 +302,7 @@ fn anonymous_range_makes_one_auto_row() {
 
 #[test]
 fn family_range_const_bounds_makes_one_row_per_element() {
-    let m = Model::new("famr");
+    let m = Model::untyped("famr");
     let lo = [1.0, 2.0, 3.0];
     let hi = [4.0, 5.0, 6.0];
     variable!(m, x[i in 0..3] >= 0.0);
@@ -314,7 +318,7 @@ fn family_range_const_bounds_makes_one_row_per_element() {
 
 #[test]
 fn inverted_range_stays_a_range_not_an_equality() {
-    let m = Model::new("inv");
+    let m = Model::untyped("inv");
     variable!(m, x);
     constraint!(m, c, 5.0 <= x <= 1.0);
     assert_eq!(m.num_constraints(), 1);
@@ -326,7 +330,7 @@ fn inverted_range_stays_a_range_not_an_equality() {
 
 #[test]
 fn nonlinear_range_falls_back_to_two_rows() {
-    let m = Model::new("nlr");
+    let m = Model::untyped("nlr");
     variable!(m, x);
     constraint!(m, c, 1.0 <= x * x <= 4.0);
     assert_eq!(m.num_constraints(), 2);
@@ -340,7 +344,7 @@ fn nonlinear_range_falls_back_to_two_rows() {
 
 #[test]
 fn computed_name_range_collapses_to_one_row() {
-    let m = Model::new("crange");
+    let m = Model::untyped("crange");
     variable!(m, x >= 0.0);
     let tag = "band";
     constraint!(m, name = tag.to_string(), 1.0 <= x <= 2.0);
@@ -352,7 +356,7 @@ fn computed_name_range_collapses_to_one_row() {
 
 #[test]
 fn semicontinuous_domain_sets_threshold() {
-    let m = Model::new("semi");
+    let m = Model::untyped("semi");
     variable!(m, x <= 10.0, SemiCont(2.0));
     objective!(m, Min, x);
     let vars = m.resolved_variables();
@@ -362,7 +366,7 @@ fn semicontinuous_domain_sets_threshold() {
 
 #[test]
 fn semi_integer_domain_sets_threshold() {
-    let m = Model::new("semii");
+    let m = Model::untyped("semii");
     variable!(m, y <= 5.0, SemiInteger(1.0));
     objective!(m, Min, y);
     let vars = m.resolved_variables();
@@ -372,7 +376,7 @@ fn semi_integer_domain_sets_threshold() {
 
 #[test]
 fn keyword_bounds_match_relational() {
-    let m = Model::new("kw_bounds");
+    let m = Model::untyped("kw_bounds");
     variable!(m, x, lb = 1.5, ub = 4.0);
     objective!(m, Min, x);
     let v = &m.resolved_variables()[0];
@@ -382,7 +386,7 @@ fn keyword_bounds_match_relational() {
 
 #[test]
 fn keyword_domain_and_mixing() {
-    let m = Model::new("kw_domain");
+    let m = Model::untyped("kw_domain");
     variable!(m, va, lb = 0.0, domain = Int);
     variable!(m, vb, lb = 0.0, ub = 10.0, Int);
     variable!(m, vc, domain = SemiCont(2.0), ub = 10.0);
@@ -397,7 +401,7 @@ fn keyword_domain_and_mixing() {
 
 #[test]
 fn keyword_initial_and_fix() {
-    let m = Model::new("kw_init_fix");
+    let m = Model::untyped("kw_init_fix");
     variable!(m, p, lb = 0.0, initial = 3.0);
     variable!(m, q, fix = 5.0);
     variable!(m, r, init = 2.0);
@@ -411,7 +415,7 @@ fn keyword_initial_and_fix() {
 
 #[test]
 fn keyword_indexed_bound_infers_key() {
-    let m = Model::new("kw_indexed");
+    let m = Model::untyped("kw_indexed");
     let items = Set::range(0..3);
     let cap = [2.0, 4.0, 6.0];
     variable!(m, w[i in items], lb = 0.0, ub = cap[i]);
@@ -422,7 +426,7 @@ fn keyword_indexed_bound_infers_key() {
 
 #[test]
 fn domain_aliases_map_correctly() {
-    let m = Model::new("aliases");
+    let m = Model::untyped("aliases");
     variable!(m, va, Bin);
     variable!(m, vb, Binary);
     variable!(m, vc, Int);
@@ -446,22 +450,22 @@ fn domain_aliases_map_correctly() {
 fn objective_sense_aliases_map_correctly() {
     use ObjectiveSense::{Maximize, Minimize};
 
-    let m = Model::new("o_min_long");
+    let m = Model::untyped("o_min_long");
     variable!(m, x >= 0.0);
     objective!(m, Minimize, x);
     assert_eq!(m.objective().as_ref().unwrap().sense, Minimize);
 
-    let m = Model::new("o_min_lower");
+    let m = Model::untyped("o_min_lower");
     variable!(m, x >= 0.0);
     objective!(m, min, x);
     assert_eq!(m.objective().as_ref().unwrap().sense, Minimize);
 
-    let m = Model::new("o_max_long");
+    let m = Model::untyped("o_max_long");
     variable!(m, x >= 0.0);
     objective!(m, Maximize, x);
     assert_eq!(m.objective().as_ref().unwrap().sense, Maximize);
 
-    let m = Model::new("o_max_lower");
+    let m = Model::untyped("o_max_lower");
     variable!(m, x >= 0.0);
     objective!(m, max, x);
     assert_eq!(m.objective().as_ref().unwrap().sense, Maximize);
@@ -473,23 +477,24 @@ fn feasibility_declares_a_problem_without_objective() {
         assert!(m.is_feasibility(), "{spelling}: expected feasibility");
         assert!(m.objective().is_none(), "{spelling}: no objective expr");
         assert!(m.ensure_objective_declared().is_ok(), "{spelling}");
-        assert_eq!(m.kind(), ModelKind::LP, "{spelling}");
+        assert!(m.signature().is_linear(), "{spelling}");
+        assert!(!m.signature().has_discrete_variables(), "{spelling}");
     }
 
     // All three spellings lower to `__feasibility()`.
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c, x >= 0.5);
     objective!(m, Feasibility);
     check(&m, "Feasibility");
 
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c, x >= 0.5);
     objective!(m, feasibility);
     check(&m, "feasibility");
 
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c, x >= 0.5);
     objective!(m, feas);
@@ -498,7 +503,7 @@ fn feasibility_declares_a_problem_without_objective() {
 
 #[test]
 fn unset_objective_is_not_declared() {
-    let m = Model::new("unset");
+    let m = Model::untyped("unset");
     variable!(m, x >= 0.0);
     constraint!(m, c, x <= 1.0);
     assert!(!m.is_feasibility());
@@ -507,7 +512,7 @@ fn unset_objective_is_not_declared() {
 
 #[test]
 fn optimize_after_feasibility_clears_feasibility() {
-    let m = Model::new("switch");
+    let m = Model::untyped("switch");
     variable!(m, x >= 0.0);
     objective!(m, Feasibility);
     assert!(m.is_feasibility());
@@ -519,29 +524,31 @@ fn optimize_after_feasibility_clears_feasibility() {
 
 #[test]
 fn param_handle_keeps_model_linear() {
-    let m = Model::new("param");
+    let m = Model::untyped("param");
     param!(m, rate = 0.05);
     variable!(m, x >= 0.0);
     constraint!(m, c, rate * x <= 1.0);
     objective!(m, Max, rate * x);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     assert!((m.param_value_of(rate).unwrap().unwrap() - 0.05).abs() < f64::EPSILON);
 }
 
 #[test]
 fn infers_string_key_without_annotation() {
-    let m = Model::new("strkey");
+    let m = Model::untyped("strkey");
     let plants = Set::strings(["a", "b", "c"]);
     variable!(m, x[p in plants] >= 0.0);
     constraint!(m, total, sum!(x[p] for p in plants) <= 1.0);
     objective!(m, Max, sum!(x[p] for p in plants));
     assert_eq!(m.num_variables(), 3);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn infers_tuple_key_without_annotation() {
-    let m = Model::new("tuplekey");
+    let m = Model::untyped("tuplekey");
     let plants = Set::strings(["p1", "p2"]);
     let times = Set::range(0..3); // Set<usize>
     let pt = &plants * &times; // Set<(String, usize)>
@@ -553,7 +560,7 @@ fn infers_tuple_key_without_annotation() {
 
 #[test]
 fn range_literal_defaults_usize_for_array_index() {
-    let m = Model::new("arr");
+    let m = Model::untyped("arr");
     let cost = [1.0, 2.0, 3.0];
     variable!(m, x[i in 0..3] >= 0.0);
     // `i` defaults to usize, so it can index `cost` directly.
@@ -563,7 +570,7 @@ fn range_literal_defaults_usize_for_array_index() {
 
 #[test]
 fn named_integer_set_infers_usize() {
-    let m = Model::new("intset");
+    let m = Model::untyped("intset");
     let days = Set::range(0..4); // Set<usize>
     let demand = [5.0, 3.0, 8.0, 2.0];
     variable!(m, y[d in days] >= 0.0);
@@ -573,7 +580,7 @@ fn named_integer_set_infers_usize() {
 
 #[test]
 fn index_dependent_bound_infers_key() {
-    let m = Model::new("bound");
+    let m = Model::untyped("bound");
     let items = Set::range(0..3);
     let cap = [2.0, 4.0, 6.0];
     variable!(m, 0.0 <= w[i in items] <= cap[i]);
@@ -586,7 +593,7 @@ fn index_dependent_bound_infers_key() {
 
 #[test]
 fn multi_index_sugar_builds_the_family() {
-    let m = Model::new("sugar");
+    let m = Model::untyped("sugar");
     let hp = Set::strings(["H1", "H2"]);
     let cp = Set::strings(["C1", "C2"]);
     let st = Set::range(0..2);
@@ -601,7 +608,7 @@ fn multi_index_sugar_builds_the_family() {
 
 #[test]
 fn multi_index_sugar_allows_key_reuse() {
-    let m = Model::new("reuse");
+    let m = Model::untyped("reuse");
     let p = Set::strings(["a", "b"]);
     let n = Set::range(0..2);
     let pn = &p * &n;
@@ -612,7 +619,7 @@ fn multi_index_sugar_allows_key_reuse() {
 
 #[test]
 fn multi_bind_declaration_not_mangled() {
-    let m = Model::new("multibind");
+    let m = Model::untyped("multibind");
     variable!(m, b[i in 0..2, n in 0..3] >= 0.0);
     constraint!(m, lim[i in 0..2, n in 0..3], b[i, n] <= 1.0);
     assert_eq!(m.num_variables(), 6);
@@ -621,7 +628,7 @@ fn multi_bind_declaration_not_mangled() {
 
 #[test]
 fn computed_constraint_name_in_loop() {
-    let m = Model::new("named_loop");
+    let m = Model::untyped("named_loop");
     let labels = ["a", "b", "c"];
     variable!(m, x[i in 0..3] >= 0.0);
     for (i, nm) in labels.iter().enumerate() {
@@ -640,7 +647,7 @@ fn computed_constraint_name_in_loop() {
 
 #[test]
 fn filtered_constraint_family_keeps_matching_keys() {
-    let m = Model::new("ffam");
+    let m = Model::untyped("ffam");
     variable!(m, x[i in 0..5] >= 0.0);
     constraint!(m, evens[i in 0..5 if i % 2 == 0], x[i] <= 1.0);
     assert_eq!(m.num_constraints(), 3);
@@ -653,17 +660,18 @@ fn filtered_constraint_family_keeps_matching_keys() {
 
 #[test]
 fn filtered_variable_family_only_builds_matching_keys() {
-    let m = Model::new("fvar");
+    let m = Model::untyped("fvar");
     variable!(m, x[i in 0..5 if i % 2 == 0] >= 0.0);
     assert_eq!(m.num_variables(), 3);
     assert_eq!(x.len(), 3);
     objective!(m, Min, x[0] + x[2] + x[4]);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn filtered_tuple_family_uses_cross_index_condition() {
-    let m = Model::new("ftuple");
+    let m = Model::untyped("ftuple");
     let rows = Set::range(0..3);
     let cols = Set::range(0..3);
     let rc = &rows * &cols;
@@ -678,7 +686,7 @@ fn filtered_tuple_family_uses_cross_index_condition() {
 
 #[test]
 fn filtered_family_reads_external_data() {
-    let m = Model::new("fdata");
+    let m = Model::untyped("fdata");
     let unit_of = [0_usize, 0, 1, 1, 2];
     variable!(m, w[i in 0..5] >= 0.0);
     constraint!(m, only_unit1[i in 0..5 if unit_of[i] == 1], w[i] <= 1.0);
@@ -690,7 +698,7 @@ fn filtered_family_reads_external_data() {
 
 #[test]
 fn filtered_string_family_drops_keys() {
-    let m = Model::new("fstr");
+    let m = Model::untyped("fstr");
     let plants = Set::strings(["a", "skip", "c"]);
     variable!(m, x[p in plants] >= 0.0);
     constraint!(m, keep[p in plants if p != "skip"], x[p] <= 1.0);
@@ -702,7 +710,7 @@ fn filtered_string_family_drops_keys() {
 
 #[test]
 fn index_sugar_leaves_arrays_untouched() {
-    let m = Model::new("arrays");
+    let m = Model::untyped("arrays");
     let cost = [3.0, 5.0];
     let mat = [[1.0, 0.0], [0.0, 1.0]];
     variable!(m, x[i in 0..2] >= 0.0);
@@ -720,7 +728,7 @@ fn index_sugar_leaves_arrays_untouched() {
 
 #[test]
 fn set_macro_plain_range_normalizes() {
-    let m = Model::new("set_range");
+    let m = Model::untyped("set_range");
     set!(items = 0..5);
     assert_eq!(items.len(), 5);
     variable!(m, x[i in items] >= 0.0);
@@ -752,7 +760,7 @@ fn set_macro_comprehension_filters_product() {
     set!(arcs = (p, q) in &plants * &plants if p != q);
     assert_eq!(arcs.len(), 2);
 
-    let m = Model::new("set_arcs");
+    let m = Model::untyped("set_arcs");
     variable!(m, f[(p, q) in arcs] >= 0.0);
     assert_eq!(f.len(), 2);
     assert_eq!(m.num_variables(), 2);
@@ -766,7 +774,7 @@ fn set_macro_comprehension_multi_bind_builds_product() {
     set!(diag = i in 0..3, j in 0..3 if i == j);
     assert_eq!(diag.len(), 3);
 
-    let m = Model::new("set_diag");
+    let m = Model::untyped("set_diag");
     variable!(m, y[(i, j) in diag] >= 0.0);
     constraint!(m, lim[(i, j) in diag], y[i, j] <= 1.0);
     assert_eq!(m.num_variables(), 3);
@@ -777,7 +785,7 @@ fn set_macro_comprehension_multi_bind_builds_product() {
 
 #[test]
 fn soc_named_scalar() {
-    let m = Model::new("soc_named");
+    let m = Model::untyped("soc_named");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -785,12 +793,13 @@ fn soc_named_scalar() {
     assert_eq!(m.soc_constraint_handle("cone"), Some(id));
     assert_eq!(m.num_soc_constraints(), 1);
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn soc_anonymous_auto_names() {
-    let m = Model::new("soc_anon");
+    let m = Model::untyped("soc_anon");
     variable!(m, x);
     variable!(m, t >= 0.0);
     soc_constraint!(m, [x] <= t);
@@ -802,7 +811,7 @@ fn soc_anonymous_auto_names() {
 
 #[test]
 fn soc_computed_name() {
-    let m = Model::new("soc_computed");
+    let m = Model::untyped("soc_computed");
     variable!(m, x);
     variable!(m, t >= 0.0);
     let k = 7;
@@ -812,7 +821,7 @@ fn soc_computed_name() {
 
 #[test]
 fn soc_affine_terms_and_bound() {
-    let m = Model::new("soc_affine");
+    let m = Model::untyped("soc_affine");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -824,7 +833,7 @@ fn soc_affine_terms_and_bound() {
 
 #[test]
 fn soc_family_over_range() {
-    let m = Model::new("soc_family");
+    let m = Model::untyped("soc_family");
     let assets = Set::range(0..3);
     variable!(m, u[i in assets]);
     variable!(m, v[i in assets]);
@@ -834,12 +843,13 @@ fn soc_family_over_range() {
     assert!(m.soc_constraint_id("risk[0]").is_some());
     assert!(m.soc_constraint_id("risk[2]").is_some());
     objective!(m, Min, cap);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn soc_filtered_family() {
-    let m = Model::new("soc_filtered");
+    let m = Model::untyped("soc_filtered");
     variable!(m, w[i in 0..4]);
     variable!(m, t >= 0.0);
     soc_constraint!(m, even[i in 0..4 if i % 2 == 0], [w[i]] <= t);
@@ -851,7 +861,7 @@ fn soc_filtered_family() {
 
 #[test]
 fn soc_macro_accepts_explicitly_narrowed_dynamic_terms() {
-    let m = Model::new("soc_bad");
+    let m = Model::untyped("soc_bad");
     variable!(m, x);
     variable!(m, t >= 0.0);
     soc_constraint!(m, cone, [x.as_dynamic().as_affine().unwrap()] <= t);
@@ -860,7 +870,7 @@ fn soc_macro_accepts_explicitly_narrowed_dynamic_terms() {
 
 #[test]
 fn extrema_macros_flatten_indices_filters_and_keep_order() {
-    let m = Model::new("extrema");
+    let m = Model::untyped("extrema");
     variable!(m, x[i in 0..6]);
 
     let lo = min!(x[2 * i + j] for i in 0..2, j in 0..2);
@@ -880,7 +890,7 @@ fn extrema_macros_flatten_indices_filters_and_keep_order() {
 
 #[test]
 fn extrema_macros_accept_typed_sets() {
-    let m = Model::new("typed_extrema");
+    let m = Model::untyped("typed_extrema");
     let plants = Set::strings(["a", "b", "c"]);
     variable!(m, x[p in plants]);
     let lo = min!(x[&p] for p: String in plants);
@@ -896,7 +906,7 @@ fn extrema_macros_accept_typed_sets() {
 
 #[test]
 fn extrema_macros_skip_empty_inner_domains() {
-    let m = Model::new("extrema_empty_inner");
+    let m = Model::untyped("extrema_empty_inner");
     variable!(m, x[i in 0..2]);
 
     let before = m.arena().len();
@@ -912,7 +922,7 @@ fn extrema_macros_skip_empty_inner_domains() {
 
 #[test]
 fn extrema_macros_skip_multiple_empty_inner_branches_in_order() {
-    let m = Model::new("extrema_empty_branches");
+    let m = Model::untyped("extrema_empty_branches");
     variable!(m, x[i in 0..6]);
 
     let before = m.arena().len();
@@ -934,7 +944,7 @@ fn extrema_macros_skip_multiple_empty_inner_branches_in_order() {
 
 #[test]
 fn filtered_extrema_macros_skip_empty_inner_domains_in_order() {
-    let m = Model::new("extrema_empty_filtered");
+    let m = Model::untyped("extrema_empty_filtered");
     variable!(m, x[i in 0..12]);
 
     let lo = min!(x[2 * i + j] for i in 0..4, j in 0..i if j % 2 == 0);
@@ -955,7 +965,7 @@ fn filtered_extrema_macros_skip_empty_inner_domains_in_order() {
 #[test]
 #[should_panic(expected = "min! produced no terms")]
 fn min_macro_all_inner_domains_empty_panics() {
-    let m = Model::new("all_empty_min");
+    let m = Model::untyped("all_empty_min");
     variable!(m, x);
     let _ = min!(x for i in 0..4, _j in i..i);
 }
@@ -963,7 +973,7 @@ fn min_macro_all_inner_domains_empty_panics() {
 #[test]
 #[should_panic(expected = "max! produced no terms")]
 fn max_macro_all_inner_domains_empty_panics() {
-    let m = Model::new("all_empty_max");
+    let m = Model::untyped("all_empty_max");
     variable!(m, x);
     let _ = max!(x for i in 0..4, _j in i..i);
 }
@@ -971,7 +981,7 @@ fn max_macro_all_inner_domains_empty_panics() {
 #[test]
 #[should_panic(expected = "min! produced no terms (empty domain or every key filtered out)")]
 fn filtered_min_macro_all_inner_domains_empty_panics() {
-    let m = Model::new("all_empty_filtered_min");
+    let m = Model::untyped("all_empty_filtered_min");
     variable!(m, x);
     let _ = min!(x for i in 0..4, _j in i..i if i < 10);
 }
@@ -979,7 +989,7 @@ fn filtered_min_macro_all_inner_domains_empty_panics() {
 #[test]
 #[should_panic(expected = "max! produced no terms (empty domain or every key filtered out)")]
 fn filtered_max_macro_all_inner_domains_empty_panics() {
-    let m = Model::new("all_empty_filtered_max");
+    let m = Model::untyped("all_empty_filtered_max");
     variable!(m, x);
     let _ = max!(x for i in 0..4, _j in i..i if i < 10);
 }
@@ -987,7 +997,7 @@ fn filtered_max_macro_all_inner_domains_empty_panics() {
 #[test]
 #[allow(clippy::needless_return)] // Exercise an explicit return inside each body.
 fn extrema_body_return_is_local_and_evaluates_each_surviving_term() {
-    let m = Model::new("extrema_body_return");
+    let m = Model::untyped("extrema_body_return");
     variable!(m, x[i in 0..3]);
     let mut evaluated = 0;
     let lo = min!({ evaluated += 1; return x[i]; } for i in 0..3);
@@ -1023,7 +1033,7 @@ fn extrema_domains_and_filters_propagate_errors_without_committing_nodes() {
         Ok(())
     }
 
-    let model = Model::new("extrema_propagation");
+    let model = Model::untyped("extrema_propagation");
     variable!(model, x);
     let before = model.arena().len();
     for is_min in [true, false] {
@@ -1053,7 +1063,7 @@ fn extrema_domain_and_filter_returns_target_the_caller() {
         false
     }
 
-    let model = Model::new("extrema_return");
+    let model = Model::untyped("extrema_return");
     variable!(model, x);
     for is_min in [true, false] {
         assert!(domain_return(x.into(), is_min, true));
@@ -1064,7 +1074,7 @@ fn extrema_domain_and_filter_returns_target_the_caller() {
 
 #[test]
 fn extrema_macros_do_not_capture_caller_accumulator_bindings() {
-    let m = Model::new("extrema_hygiene");
+    let m = Model::untyped("extrema_hygiene");
     variable!(m, x);
     let __terms = x;
     let __emit = x;
@@ -1079,8 +1089,8 @@ fn extrema_macros_do_not_capture_caller_accumulator_bindings() {
 #[test]
 #[should_panic(expected = "expressions belong to different arenas")]
 fn extrema_macro_rejects_foreign_arenas() {
-    let m = Model::new("local_extrema");
-    let other = Model::new("foreign_extrema");
+    let m = Model::untyped("local_extrema");
+    let other = Model::untyped("foreign_extrema");
     variable!(m, x);
     variable!(other, y);
     let _ = min!(if i == 0 { x } else { y } for i in 0..2);
@@ -1089,7 +1099,7 @@ fn extrema_macro_rejects_foreign_arenas() {
 #[test]
 #[should_panic(expected = "min! produced no terms")]
 fn min_macro_empty_domain_has_specific_diagnostic() {
-    let m = Model::new("empty_min");
+    let m = Model::untyped("empty_min");
     variable!(m, x);
     let _ = min!(x for _i in 0..0);
 }
@@ -1097,7 +1107,7 @@ fn min_macro_empty_domain_has_specific_diagnostic() {
 #[test]
 #[should_panic(expected = "max! produced no terms")]
 fn max_macro_empty_filter_has_specific_diagnostic() {
-    let m = Model::new("empty_max_filter");
+    let m = Model::untyped("empty_max_filter");
     variable!(m, x);
     let _ = max!(x for i in 0..3 if i > 10);
 }
@@ -1113,7 +1123,7 @@ fn fresh_objective_inputs_need_no_clone() {
         }
     }
 
-    let model = Model::new("move objective input");
+    let model = Model::untyped("move objective input");
     let x = model.__var("x").build();
     let id = x.id();
     objective!(model, Min, MoveOnly(x.into()));

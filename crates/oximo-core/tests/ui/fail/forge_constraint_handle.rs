@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     let _ = ConstraintHandle::<ScalarFunctionData<Affine>, LessThan> {
         id: SemanticConstraintId::Algebraic(ConstraintId(0)),

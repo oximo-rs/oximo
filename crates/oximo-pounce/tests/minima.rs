@@ -8,7 +8,7 @@ use oximo_pounce::{
 };
 use oximo_solver::{
     DualStatus, PersistentSolver, PrimalStatus, Requirement, Solver, SolverError,
-    TerminationStatus, UniversalOptionsExt, VariableDomain,
+    TerminationStatus, UniversalOptionsExt,
 };
 
 fn search_options(method: PounceMinimaMethod) -> PounceMinimaOptions {
@@ -25,7 +25,7 @@ fn search_options(method: PounceMinimaMethod) -> PounceMinimaOptions {
 
 #[test]
 fn quadratic_search_uses_the_exact_derivative_path() {
-    let model = Model::new("quadratic search");
+    let model = Model::untyped("quadratic search");
 
     variable!(model, -3.0 <= x <= 3.0, initial = -1.0);
     variable!(model, -3.0 <= y <= 3.0, initial = 0.0);
@@ -44,7 +44,7 @@ fn quadratic_search_uses_the_exact_derivative_path() {
 #[test]
 fn search_finds_optima_with_narrow_nonlinear_domains() {
     for constrained in [false, true] {
-        let model = Model::new("narrow search domain");
+        let model = Model::untyped("narrow search domain");
 
         variable!(model, -1e-6 <= x <= 1e-6, initial = 0.0);
         if constrained {
@@ -76,7 +76,7 @@ fn search_finds_optima_with_narrow_nonlinear_domains() {
 
 #[test]
 fn search_preserves_the_optimum_inside_a_narrow_logarithmic_domain() {
-    let model = Model::new("logarithmic search domain");
+    let model = Model::untyped("logarithmic search domain");
 
     variable!(model, 1e-9 <= x <= 1e-7, initial = 1e-8);
     objective!(model, Min, (1e8 * x).ln().powi(2));
@@ -106,7 +106,7 @@ fn search_preserves_the_optimum_inside_a_narrow_logarithmic_domain() {
 #[test]
 fn exact_derivatives_allow_minima_at_active_bounds() {
     for maximize in [false, true] {
-        let model = Model::new("boundary optima");
+        let model = Model::untyped("boundary optima");
 
         variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
         if maximize {
@@ -142,7 +142,7 @@ fn exact_derivatives_allow_minima_at_active_bounds() {
 
 #[test]
 fn algebraic_constraints_allow_minima_with_negative_objective_curvature() {
-    let model = Model::new("constrained curvature");
+    let model = Model::untyped("constrained curvature");
 
     variable!(model, -2.0 <= x <= 2.0, initial = 0.5);
     objective!(model, Min, -x.powi(2));
@@ -168,7 +168,7 @@ fn algebraic_constraints_allow_minima_with_negative_objective_curvature() {
 
 #[test]
 fn every_strategy_finds_both_wells_and_ranks_their_objectives() {
-    let model = Model::new("two wells");
+    let model = Model::untyped("two wells");
 
     variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
     objective!(model, Min, (x.powi(2) - 1.0).powi(2) + 0.2 * x + 7.0);
@@ -199,7 +199,7 @@ fn every_strategy_finds_both_wells_and_ranks_their_objectives() {
 
 #[test]
 fn maximization_returns_local_maxima_best_first() {
-    let model = Model::new("two peaks");
+    let model = Model::untyped("two peaks");
 
     variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
     objective!(model, Max, 10.0 - (x.powi(2) - 1.0).powi(2) - 0.2 * x);
@@ -220,7 +220,7 @@ fn maximization_returns_local_maxima_best_first() {
 #[test]
 fn minima_preserve_parameter_snapshots_constraint_duals_and_reduced_costs() {
     for maximize in [false, true] {
-        let model = Model::new("constrained wells");
+        let model = Model::untyped("constrained wells");
 
         param!(model, p = 2.0);
         variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
@@ -266,7 +266,7 @@ fn minima_preserve_parameter_snapshots_constraint_duals_and_reduced_costs() {
 
 #[test]
 fn zero_search_budget_and_time_limit_return_no_minima() {
-    let model = Model::new("limited search");
+    let model = Model::untyped("limited search");
 
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, (x.powi(2) - 1.0).powi(2));
@@ -298,7 +298,7 @@ fn zero_search_budget_and_time_limit_return_no_minima() {
 
 #[test]
 fn failed_local_solves_are_counted_and_reported() {
-    let model = Model::new("failed search solves");
+    let model = Model::untyped("failed search solves");
 
     variable!(model, -3.0 <= x <= 3.0, initial = -1.0);
     objective!(model, Min, (x - 1.0).powi(2));
@@ -321,7 +321,7 @@ fn failed_local_solves_are_counted_and_reported() {
 
 #[test]
 fn invalid_options_and_unsupported_models_return_errors() {
-    let model = Model::new("invalid search");
+    let model = Model::untyped("invalid search");
 
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, x.powi(2));
@@ -364,7 +364,7 @@ fn invalid_options_and_unsupported_models_return_errors() {
         ));
     }
 
-    let integer = Model::new("integer search");
+    let integer = Model::untyped("integer search");
 
     variable!(integer, 0.0 <= y <= 2.0, Int);
     objective!(integer, Min, y);
@@ -372,13 +372,13 @@ fn invalid_options_and_unsupported_models_return_errors() {
     assert!(matches!(
         Pounce.solve(&integer, &PounceOptions::default().minima(PounceMinimaOptions::default())),
         Err(SolverError::IncompatibleModel(report)) if report.errors.iter().any(|diagnostic|
-            diagnostic.requirement == Requirement::Domain(VariableDomain::Integer))
+            diagnostic.requirement == Requirement::pair::<oximo_core::SingleVariable, oximo_core::Integer>())
     ));
 }
 
 #[test]
 fn verbose_search_collects_local_iteration_logs() {
-    let model = Model::new("logged search");
+    let model = Model::untyped("logged search");
 
     variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
     objective!(model, Min, (x.powi(2) - 1.0).powi(2));
@@ -406,7 +406,7 @@ fn verbose_search_collects_local_iteration_logs() {
 
 #[test]
 fn persistent_handles_switch_between_single_solves_and_minima_searches() {
-    let model = Model::new("persistent minima");
+    let model = Model::untyped("persistent minima");
 
     param!(model, p = 1.0);
     variable!(model, -2.0 <= x <= 2.0, initial = -1.5);
@@ -443,7 +443,7 @@ fn persistent_handles_switch_between_single_solves_and_minima_searches() {
 
 #[test]
 fn minima_route_validation_agrees_for_cold_and_persistent_handles() {
-    let model = Model::new("search routes");
+    let model = Model::untyped("search routes");
 
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, x.powi(2));
@@ -478,7 +478,7 @@ fn minima_route_validation_agrees_for_cold_and_persistent_handles() {
 
 #[test]
 fn search_local_solves_and_dual_recovery_honor_limited_memory() {
-    let model = Model::new("search Hessian options");
+    let model = Model::untyped("search Hessian options");
 
     variable!(model, -3.0 <= x <= 3.0, initial = -1.0);
     objective!(model, Min, (x - 1.0).powi(2));
@@ -516,7 +516,7 @@ fn search_local_solves_and_dual_recovery_honor_limited_memory() {
 
 #[test]
 fn unsupported_search_hessian_modes_fail_validation_and_solve() {
-    let model = Model::new("unsupported search Hessian modes");
+    let model = Model::untyped("unsupported search Hessian modes");
 
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, x.powi(2));
@@ -536,7 +536,7 @@ fn unsupported_search_hessian_modes_fail_validation_and_solve() {
 
 #[test]
 fn minima_fbbt_validation_respects_effective_options() {
-    let model = Model::new("search FBBT compatibility");
+    let model = Model::untyped("search FBBT compatibility");
 
     variable!(model, -2.0 <= x <= 2.0);
     objective!(model, Min, x.powi(2));
@@ -580,7 +580,7 @@ fn minima_fbbt_validation_respects_effective_options() {
 
 #[test]
 fn searches_retain_minima_when_solve_sample_or_patience_limits_stop_them() {
-    let model = Model::new("partial search");
+    let model = Model::untyped("partial search");
 
     param!(model, p = 2.0);
     variable!(model, -3.0 <= x <= 3.0, initial = -1.0);
@@ -642,7 +642,7 @@ fn searches_retain_minima_when_solve_sample_or_patience_limits_stop_them() {
 
 #[test]
 fn mixed_case_route_and_algorithm_overrides_work_for_minima_search() {
-    let model = Model::new("mixed-case search options");
+    let model = Model::untyped("mixed-case search options");
 
     variable!(model, -2.0 <= x <= 2.0, initial = 0.5);
     objective!(model, Min, (x - 1.0).powi(2));

@@ -280,13 +280,13 @@ fn is_sum_path(path: &syn::Path) -> bool {
     if path.is_ident("sum") {
         return true;
     }
-    let root: syn::Path = syn::parse2(oximo_root()).expect("Oximo root is a path");
+    let root = oximo_root().ok().and_then(|root| syn::parse2::<syn::Path>(root).ok());
     path.segments.len() == 2
         && path.segments.last().is_some_and(|part| part.ident == "sum")
         && path.segments.first().is_some_and(|part| {
             part.ident == "oximo"
                 || part.ident == "oximo_core"
-                || part.ident == root.segments[0].ident
+                || root.as_ref().is_some_and(|root| part.ident == root.segments[0].ident)
         })
 }
 
@@ -301,7 +301,7 @@ fn expand_in(
 ) -> syn::Result<TokenStream2> {
     let input = crate::index::rewrite_index_subscripts(input)?;
     let SumInput { model, unfused, body, mut binds, cond } = syn::parse2(input)?;
-    let root = oximo_root();
+    let root = oximo_root()?;
     let mut anchor = TokenStream2::new();
     let context = match model {
         Some(model) => {

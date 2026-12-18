@@ -3,7 +3,8 @@ use crate::{
     plugins::SharedState,
     translate::{Body, Snapshot},
 };
-use oximo_core::{Model, ModelKind, ObjectiveSense, VarId};
+use oximo_core::ModelCore;
+use oximo_core::{ObjectiveSense, VarId};
 use oximo_expr::{WithParameters, evaluate};
 use oximo_solver::{
     DualStatus, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
@@ -42,7 +43,7 @@ pub(crate) fn termination(status: Status) -> TerminationStatus {
     }
 }
 fn objective_at(
-    model: &Model,
+    model: &ModelCore,
     primal: &SolutionValues<VarId>,
     parameters: &oximo_solver::ParameterSnapshot,
 ) -> Result<f64, SolverError> {
@@ -59,7 +60,7 @@ pub(crate) fn collect(
     native: &Native<Solved>,
     mapping: &ScipMapping,
     snapshot: &Snapshot,
-    model: &Model,
+    model: &ModelCore,
     shared: &SharedState,
     parameters: &oximo_solver::ParameterSnapshot,
 ) -> Result<ScipSolveOutput, SolverError> {
@@ -148,7 +149,7 @@ pub(crate) fn collect(
 fn recover_prices(snapshot: &Snapshot, result: &mut SolverResult, shared: &crate::plugins::Shared) {
     // Require a complete valid original LP certificate. A presolved-away row
     // or a node relaxation must not be presented as an original-model dual.
-    if snapshot.kind == ModelKind::LP
+    if crate::translate::is_continuous_linear(snapshot.signature)
         && snapshot.columns.iter().all(|column| column.domain.semi_threshold().is_none())
         && result.termination == TerminationStatus::Optimal
         && shared.generated.is_empty()
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn native_extra_prices_are_skipped_and_missing_values_reject_certificates() {
-        let model = Model::new("native price boundaries");
+        let model = Model::untyped("native price boundaries");
 
         variable!(model, x >= 0.0);
         let row = constraint!(model, row, x >= 0.0);

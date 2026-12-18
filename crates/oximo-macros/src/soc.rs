@@ -38,7 +38,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         ));
     }
 
-    let root = oximo_root();
+    let root = oximo_root()?;
 
     let expanded = match second {
         None => {

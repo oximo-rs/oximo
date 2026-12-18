@@ -53,7 +53,7 @@ impl FunctionInSet<IndicatorSet> for Indicator {}
 
 #[test]
 fn custom_variable_representations_register_update_and_fork_without_losing_identity() {
-    let model = Model::new("custom variable representation");
+    let model = Model::untyped("custom variable representation");
     variable!(model, x);
     variable!(model, y);
     let function = |variable| {
@@ -96,7 +96,7 @@ fn custom_variable_representations_register_update_and_fork_without_losing_ident
 
 #[test]
 fn custom_indicator_representations_share_registration_and_update_validation() {
-    let model = Model::new("custom indicator representation");
+    let model = Model::untyped("custom indicator representation");
     variable!(model, x);
     variable!(model, y);
     variable!(model, trigger, Bin);
@@ -127,7 +127,7 @@ fn custom_indicator_representations_share_registration_and_update_validation() {
     assert!(!rows[handle.index()].active_value);
     assert_eq!(rows[handle.index()].lower, 1.0);
     drop(rows);
-    let foreign = Model::new("foreign consequent");
+    let foreign = Model::untyped("foreign consequent");
     variable!(foreign, z);
     let invalid = Indicator(IndicatorFunctionData {
         model_id: model.id(),
@@ -157,7 +157,7 @@ fn custom_indicator_representations_share_registration_and_update_validation() {
 
 #[test]
 fn objective_views_remain_consistent_after_replacement_and_independent_forks() {
-    let model = Model::new("objective view");
+    let model = Model::untyped("objective view");
     variable!(model, x);
     objective!(model, Min, x.square());
     let fork = model.fork();
@@ -205,7 +205,7 @@ impl<F: SemanticFunction> ObjectiveFunction for Wrapped<F> {}
 
 #[test]
 fn custom_objective_payloads_survive_guarded_forks_and_builtin_replacement() {
-    let model = Model::new("custom objective");
+    let model = Model::untyped("custom objective");
 
     variable!(model, x);
     param!(model, p = 2.0);
@@ -254,7 +254,7 @@ fn custom_objective_payloads_survive_guarded_forks_and_builtin_replacement() {
 
 #[test]
 fn cone_lookup_handles_match_the_exact_semantic_signature() {
-    let model = Model::new("cone handle signatures");
+    let model = Model::untyped("cone handle signatures");
     variable!(model, x);
     variable!(model, t);
     let vector = VectorAffineData { model_id: model.id(), components: vec![t.id(), x.id()].into() };

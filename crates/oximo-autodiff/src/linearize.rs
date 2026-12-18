@@ -1,6 +1,6 @@
 //! Gradient values at a point, using closed forms or reverse-mode automatic differentiation.
 
-use oximo_core::Model;
+use oximo_core::ModelCore;
 use oximo_expr::{Expr, extract_linear, extract_quadratic_shared};
 
 use crate::enzyme::tape_gradient;
@@ -16,7 +16,11 @@ use crate::tape::Tape;
 ///
 /// Returns [`AutodiffError::DimensionMismatch`] if `x.len()` differs from the
 /// model's variable count.
-pub fn gradient_at(model: &Model, expr: Expr<'_>, x: &[f64]) -> Result<Vec<f64>, AutodiffError> {
+pub fn gradient_at(
+    model: &ModelCore,
+    expr: Expr<'_>,
+    x: &[f64],
+) -> Result<Vec<f64>, AutodiffError> {
     let n = model.num_variables();
     if x.len() != n {
         return Err(AutodiffError::DimensionMismatch { expected: n, got: x.len() });
@@ -49,7 +53,7 @@ mod tests {
 
     #[test]
     fn gradient_at_uses_affine_coefficients_and_current_parameters() {
-        let m = Model::new("affine gradients");
+        let m = Model::untyped("affine gradients");
         variable!(m, x);
         variable!(m, y);
         param!(m, p = 2.0);
@@ -65,7 +69,7 @@ mod tests {
 
     #[test]
     fn gradient_at_preserves_tiny_and_large_quadratic_derivatives() {
-        let m = Model::new("quadratic gradient range");
+        let m = Model::untyped("quadratic gradient range");
         variable!(m, x);
         let tiny = f64::from_bits(1);
         for (coefficient, point, expected) in
@@ -80,7 +84,7 @@ mod tests {
 
     #[test]
     fn gradient_at_reextracts_parameterized_quadratics() {
-        let m = Model::new("parameterized quadratic gradients");
+        let m = Model::untyped("parameterized quadratic gradients");
         variable!(m, x);
         variable!(m, y);
         param!(m, p = 2.0);

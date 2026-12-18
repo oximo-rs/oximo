@@ -4,7 +4,7 @@ use oximo_gdp::prelude::*;
 
 #[test]
 fn pending_model_displays_named_sources_and_debug_counts() {
-    let model = Model::new("selection");
+    let model = Model::untyped("selection");
 
     variable!(model, 0.0 <= flow <= 10.0);
     let small = disjunct!(model, small, |d| {
@@ -45,7 +45,7 @@ fn pending_model_displays_named_sources_and_debug_counts() {
     assert_eq!(
         model.to_string(),
         format!(
-            "Model 'selection' (MILP)\n\
+            "Model 'selection'\n\
              GDP: 2 Boolean decisions, 2 conditional rows, 1 disjunctions, 1 logical constraints (pending reformulation)\n\
              maximize flow\n\
              {source}\
@@ -73,7 +73,7 @@ fn pending_model_displays_named_sources_and_debug_counts() {
 
 #[test]
 fn conditional_rows_render_all_sides_and_live_parameters() {
-    let model = Model::new("rows");
+    let model = Model::untyped("rows");
 
     variable!(model, 0.0 <= x <= 10.0);
     param!(model, coefficient = 2.0);
@@ -110,7 +110,7 @@ fn conditional_rows_render_all_sides_and_live_parameters() {
 
 #[test]
 fn nested_sources_show_parent_guards_and_inclusive_selection() {
-    let model = Model::new("nested");
+    let model = Model::untyped("nested");
 
     boolean_variable!(model, present);
     boolean_variable!(model, a);
@@ -133,7 +133,7 @@ fn nested_sources_show_parent_guards_and_inclusive_selection() {
 
 #[test]
 fn logical_display_preserves_operators_order_and_cardinality_multiplicity() {
-    let model = Model::new("logic");
+    let model = Model::untyped("logic");
 
     boolean_variable!(model, a);
     boolean_variable!(model, b);
@@ -162,7 +162,7 @@ fn logical_display_preserves_operators_order_and_cardinality_multiplicity() {
     }
 
     assert_eq!((a | !b).to_string(), "(boolean[0] | !boolean[1])");
-    let foreign = Model::new("foreign");
+    let foreign = Model::untyped("foreign");
     boolean_variable!(foreign, a);
     let expression = LogicalExpr::from(a);
     assert!(
@@ -173,7 +173,7 @@ fn logical_display_preserves_operators_order_and_cardinality_multiplicity() {
 
 #[test]
 fn transformed_model_retains_named_sources_and_prints_generated_rows() {
-    let model = Model::new("transformation");
+    let model = Model::untyped("transformation");
 
     variable!(model, 0.0 <= x <= 10.0);
     boolean_variable!(model, a);
@@ -210,7 +210,7 @@ fn transformed_model_retains_named_sources_and_prints_generated_rows() {
 
 #[test]
 fn empty_and_boolean_only_models_print_without_extra_empty_sections() {
-    let model = Model::new("empty");
+    let model = Model::untyped("empty");
 
     assert_eq!(model.display_gdp().to_string(), "");
     assert!(!model.to_string().contains("GDP:"));
@@ -229,7 +229,7 @@ fn deep_logical_sources_print_on_a_small_stack() {
     std::thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let model = Model::new("deep display");
+            let model = Model::untyped("deep display");
             let boolean = model.add_boolean("active");
             let mut expression = LogicalExpr::from(boolean);
             for _ in 0..20_000 {

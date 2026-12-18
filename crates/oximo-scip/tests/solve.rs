@@ -13,7 +13,7 @@ fn close(a: f64, b: f64) {
 
 #[test]
 fn linear_objective_senses_constants_and_fixed_variables() {
-    let m = Model::new("linear");
+    let m = Model::untyped("linear");
     variable!(m,0.0<=x<=10.0);
     variable!(m, y, initial = 2.0);
     m.fix(y, 2.0).unwrap();
@@ -30,7 +30,7 @@ fn linear_objective_senses_constants_and_fixed_variables() {
 
 #[test]
 fn constant_objective_without_variables() {
-    let m = Model::new("constant");
+    let m = Model::untyped("constant");
     objective!(m, Min, m.__constant(2.0));
     let r = solve(&m);
     assert_eq!(r.termination, TerminationStatus::Optimal);
@@ -40,14 +40,15 @@ fn constant_objective_without_variables() {
 
 #[test]
 fn milp_and_solution_pool() {
-    let m = Model::new("integer");
+    let m = Model::untyped("integer");
     variable!(m,0.0<=x<=5.0,Int);
     variable!(m, y, Bin);
     constraint!(m, cap, x + 2.0 * y <= 4.5);
     objective!(m, Max, x + 3.0 * y);
     let output = Scip::new().solve_detailed(&m, &ScipOptions::default().max_solutions(20)).unwrap();
     close(output.result.objective().unwrap(), 5.0);
-    assert_eq!(m.kind(), ModelKind::MILP);
+    assert!(m.signature().is_linear());
+    assert!(m.signature().has_discrete_variables());
     assert_ne!(output.statistics_json, "");
     assert!(output.result.dual.is_empty());
     let objs = output.result.solutions.iter().map(|s| s.objective.unwrap()).collect::<Vec<_>>();
@@ -56,27 +57,29 @@ fn milp_and_solution_pool() {
 
 #[test]
 fn quadratic_objectives() {
-    let m = Model::new("qp");
+    let m = Model::untyped("qp");
     variable!(m,-5.0<=x<=5.0);
     objective!(m, Min, (x - 2.0).powi(2) + 7.0);
-    assert_eq!(m.kind(), ModelKind::QP);
+    assert!(m.signature().is_quadratic_objective_only());
+    assert!(!m.signature().has_discrete_variables());
     let r = solve(&m);
     close(r.objective().unwrap(), 7.0);
     close(r.value_of(x).unwrap().unwrap(), 2.0);
     assert_eq!(r.primal().unwrap().len(), 1);
     objective!(m, Max, 4.0 * x - x.powi(2));
     close(solve(&m).objective().unwrap(), 4.0);
-    let m = Model::new("miqp");
+    let m = Model::untyped("miqp");
     variable!(m,-5.0<=x<=5.0,Int);
     objective!(m, Min, (x - 1.7).powi(2));
-    assert_eq!(m.kind(), ModelKind::MIQP);
+    assert!(m.signature().is_quadratic_objective_only());
+    assert!(m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 0.09);
 }
 
 #[test]
 fn quadratic_constraints_and_cross_term_scaling() {
     for integer in [false, true] {
-        let m = Model::new("qcp");
+        let m = Model::untyped("qcp");
         let x = m
             .__var("x")
             .lb(0.0)
@@ -94,7 +97,7 @@ fn quadratic_constraints_and_cross_term_scaling() {
 
 #[test]
 fn explicit_cones_and_negative_rhs() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     variable!(m,-2.0<=t<=10.0);
@@ -102,11 +105,13 @@ fn explicit_cones_and_negative_rhs() {
     m.fix(y, 4.0).unwrap();
     m.add_soc_constraint("cone", [x, y], t);
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 5.0);
     variable!(m, z, Bin);
     constraint!(m, integer, z <= t);
-    assert_eq!(m.kind(), ModelKind::MISOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 5.0);
     m.fix(t, -1.0).unwrap();
     assert_eq!(solve(&m).termination, TerminationStatus::Infeasible);
@@ -114,7 +119,7 @@ fn explicit_cones_and_negative_rhs() {
 
 #[test]
 fn rotated_cone_matches_quadratic_form_and_rejects_negative_heads() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, 0.0 <= u <= 20.0);
@@ -123,10 +128,11 @@ fn rotated_cone_matches_quadratic_form_and_rejects_negative_heads() {
     m.fix(y, 4.0).unwrap();
     m.add_rotated_soc_constraint("r", [x, y], u, v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 5.0 * 2.0_f64.sqrt());
 
-    let m = Model::new("rsoc_free");
+    let m = Model::untyped("rsoc_free");
     variable!(m, x);
     variable!(m, -5.0 <= u <= 5.0);
     variable!(m, -5.0 <= v <= 5.0);
@@ -138,30 +144,32 @@ fn rotated_cone_matches_quadratic_form_and_rejects_negative_heads() {
 
 #[test]
 fn nonlinear_objective_and_constraints() {
-    let m = Model::new("nlp");
+    let m = Model::untyped("nlp");
     variable!(m,0.0<=x<=2.0);
     constraint!(m, cap, x.exp() <= 2.0);
     objective!(m, Max, x);
-    assert_eq!(m.kind(), ModelKind::NLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 2.0_f64.ln());
     objective!(m, Min, (x - 1.0).exp());
     close(solve(&m).objective().unwrap(), (-1.0_f64).exp());
-    let m = Model::new("minlp");
+    let m = Model::untyped("minlp");
     variable!(m,0.0<=x<=2.0,Int);
     constraint!(m, cap, x.exp() <= 4.0);
     objective!(m, Max, x);
-    assert_eq!(m.kind(), ModelKind::MINLP);
+    assert!(m.signature().has_nonlinear());
+    assert!(m.signature().has_discrete_variables());
     close(solve(&m).objective().unwrap(), 1.0);
 }
 
 #[test]
 fn supported_functions_at_fixed_values() {
-    let m = Model::new("functions");
+    let m = Model::untyped("functions");
     variable!(m,0.5<=x<=2.0);
     m.fix(x, 1.0).unwrap();
     objective!(m, Min, x.log() + x.sqrt() + x.abs() + x.sin() + x.cos() + 1.0 / x + x.powf(1.5));
     close(solve(&m).objective().unwrap(), 4.0 + 1.0_f64.sin() + 1.0_f64.cos());
-    let m = Model::new("division");
+    let m = Model::untyped("division");
     variable!(m, 0.5 <= x <= 2.0);
     objective!(m, Min, 1.0 / x);
     close(solve(&m).objective().unwrap(), 0.5);
@@ -169,17 +177,17 @@ fn supported_functions_at_fixed_values() {
 
 #[test]
 fn sos1_and_sos2() {
-    let m = Model::new("sos");
+    let m = Model::untyped("sos");
     variable!(m,0.0<=x<=2.0);
     variable!(m,0.0<=y<=3.0);
     m.add_sos_constraint("choice", SosType::Sos1, [(x, 1.0), (y, 2.0)]);
     objective!(m, Max, x + y);
     close(solve(&m).objective().unwrap(), 3.0);
     m.add_sos_constraint("ordered", SosType::Sos2, [(x, 1.0), (y, 2.0)]);
-    assert!(Scip::new().profile(&ScipOptions::default()).supports_sos(SosType::Sos2));
+    assert!(Scip::new().profile(&ScipOptions::default()).is_sos_confirmed(SosType::Sos2));
     assert!(Scip::new().validate_model(&m, &oximo_scip::ScipOptions::default()).is_supported());
     close(solve(&m).objective().unwrap(), 3.0);
-    let d = Model::new("duplicate-native-names");
+    let d = Model::untyped("duplicate-native-names");
     variable!(d, 0.0 <= x <= 1.0);
     constraint!(d, same, x <= 1.0);
     d.add_sos_constraint("same", SosType::Sos1, [(x, 1.0)]);
@@ -189,7 +197,7 @@ fn sos1_and_sos2() {
 
 #[test]
 fn native_indicators_enforce_trigger_values_and_both_sides() {
-    let m = Model::new("indicator_one");
+    let m = Model::untyped("indicator_one");
     variable!(m, b, Bin);
     variable!(m, 0.0 <= x <= 10.0);
     m.fix(b, 1.0).unwrap();
@@ -199,7 +207,7 @@ fn native_indicators_enforce_trigger_values_and_both_sides() {
     assert!(Scip::new().validate_model(&m, &oximo_scip::ScipOptions::default()).is_supported());
     close(solve(&m).objective().unwrap(), 2.0);
 
-    let m = Model::new("indicator_zero");
+    let m = Model::untyped("indicator_zero");
     variable!(m, b, Bin);
     variable!(m, 0.0 <= x <= 10.0);
     m.fix(b, 0.0).unwrap();
@@ -209,7 +217,7 @@ fn native_indicators_enforce_trigger_values_and_both_sides() {
     objective!(m, Min, x);
     close(solve(&m).objective().unwrap(), 1.0);
 
-    let m = Model::new("indicator_equal");
+    let m = Model::untyped("indicator_equal");
     variable!(m, b, Bin);
     variable!(m, 0.0 <= x <= 10.0);
     m.fix(b, 1.0).unwrap();
@@ -217,7 +225,7 @@ fn native_indicators_enforce_trigger_values_and_both_sides() {
     objective!(m, Max, x);
     close(solve(&m).objective().unwrap(), 4.0);
 
-    let m = Model::new("indicator_choice");
+    let m = Model::untyped("indicator_choice");
     variable!(m, b, Bin);
     variable!(m, 0.0 <= x <= 10.0);
     indicator_constraint!(m, conditional_cap, b == 0 => x <= 2.0);
@@ -226,7 +234,7 @@ fn native_indicators_enforce_trigger_values_and_both_sides() {
     close(r.objective().unwrap(), 2.0);
     close(r.value_of(b).unwrap().unwrap(), 0.0);
 
-    let m = Model::new("indicator_constant");
+    let m = Model::untyped("indicator_constant");
     variable!(m, b, Bin);
     m.fix(b, 1.0).unwrap();
     indicator_constraint!(m, impossible, b == 1 => m.__constant(1.0) <= 0.0);
@@ -236,7 +244,7 @@ fn native_indicators_enforce_trigger_values_and_both_sides() {
 
 #[test]
 fn persistent_indicators_append_and_rebuild_after_parameter_edits() {
-    let m = Model::new("indicator_persistent");
+    let m = Model::untyped("indicator_persistent");
     param!(m, cap = 3.0);
     variable!(m, b, Bin);
     variable!(m, 0.0 <= x <= 10.0);
@@ -255,20 +263,20 @@ fn persistent_indicators_append_and_rebuild_after_parameter_edits() {
 
 #[test]
 fn unsupported_operators_and_semi_variables() {
-    let m = Model::new("tan");
+    let m = Model::untyped("tan");
     variable!(m,0.0<=x<=1.0);
     objective!(m, Min, x.tan());
     assert!(!Scip::new().validate_model(&m, &oximo_scip::ScipOptions::default()).is_supported());
     assert!(
         Scip::new().solve(&m, &ScipOptions::default()).unwrap_err().to_string().contains("tan")
     );
-    let m = Model::new("constant-unsupported");
+    let m = Model::untyped("constant-unsupported");
     param!(m, p = 1.0);
     objective!(m, Min, p.tan());
     assert!(
         Scip::new().solve(&m, &ScipOptions::default()).unwrap_err().to_string().contains("tan")
     );
-    let m = Model::new("semi");
+    let m = Model::untyped("semi");
     variable!(m,0.0<=x<=3.0,SemiCont(1.0));
     variable!(m,0.0<=y<=4.0,SemiInt(2.0));
     objective!(m, Min, x + y);
@@ -280,7 +288,7 @@ fn unsupported_operators_and_semi_variables() {
 
 #[test]
 fn feasibility_infeasible_unbounded_and_limits() {
-    let m = Model::new("feasible");
+    let m = Model::untyped("feasible");
     variable!(m,0.0<=x<=1.0);
     objective!(m, Feasibility);
     let r = solve(&m);
@@ -288,14 +296,14 @@ fn feasibility_infeasible_unbounded_and_limits() {
     close(r.objective().unwrap(), 0.0);
     constraint!(m, impossible, x >= 2.0);
     assert_eq!(solve(&m).termination, TerminationStatus::Infeasible);
-    let m = Model::new("unbounded");
+    let m = Model::untyped("unbounded");
     variable!(m, x);
     objective!(m, Max, x);
     assert!(matches!(
         solve(&m).termination,
         TerminationStatus::Unbounded | TerminationStatus::InfeasibleOrUnbounded
     ));
-    let m = Model::new("limit");
+    let m = Model::untyped("limit");
     variable!(m,0.0<=x<=2.0);
     objective!(m, Min, x);
     let r = Scip::new().solve(&m, &ScipOptions::default().time_limit(Duration::ZERO)).unwrap();
@@ -304,7 +312,7 @@ fn feasibility_infeasible_unbounded_and_limits() {
 
 #[test]
 fn persistence_reuses_and_rebuilds_without_stale_parameters() {
-    let m = Model::new("resident");
+    let m = Model::untyped("resident");
     param!(m, p = 2.0);
     param!(m, unused = 7.0);
     variable!(m,0.0<=x<=5.0);
@@ -339,7 +347,7 @@ fn persistence_reuses_and_rebuilds_without_stale_parameters() {
 
 #[test]
 fn nonlinear_persistence_and_new_options() {
-    let m = Model::new("persistent_nlp");
+    let m = Model::untyped("persistent_nlp");
     param!(m, cap = 2.0);
     variable!(m,0.0<=x<=2.0);
     constraint!(m, c, x.exp() <= cap);
@@ -358,7 +366,7 @@ fn nonlinear_persistence_and_new_options() {
 
 #[test]
 fn concurrent_option_solves_without_plugins() {
-    let m = Model::new("concurrent");
+    let m = Model::untyped("concurrent");
     variable!(m, 0.0 <= x <= 3.0);
     objective!(m, Max, x);
     let r = Scip::new().solve(&m, &ScipOptions::default().concurrent(true).threads(2)).unwrap();
@@ -371,7 +379,7 @@ fn concurrent_option_solves_without_plugins() {
 
 #[test]
 fn lp_duals_are_a_valid_original_certificate() {
-    let m = Model::new("duals");
+    let m = Model::untyped("duals");
     variable!(m,0.0<=x<=10.0);
     variable!(m,0.0<=y<=10.0);
     let row = constraint!(m, cap, x + y >= 3.0);
@@ -392,7 +400,7 @@ fn lp_duals_are_a_valid_original_certificate() {
 
 #[test]
 fn rotated_cone_with_constant_head() {
-    let m = Model::new("rsoc_constant_head");
+    let m = Model::untyped("rsoc_constant_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     m.fix(x, 3.0).unwrap();
@@ -400,7 +408,7 @@ fn rotated_cone_with_constant_head() {
     objective!(m, Min, t);
     close(solve(&m).objective().unwrap(), 4.5);
 
-    let m = Model::new("rsoc_negative_head");
+    let m = Model::untyped("rsoc_negative_head");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= t <= 10.0);
     soc_constraint!(m, r, [x] in rotated(t, -1.0));

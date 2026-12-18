@@ -1,3 +1,4 @@
+use oximo_core::ModelCore;
 use oximo_core::PsdConstraintId;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::{LoweringContext, PolynomialTerms};
@@ -10,8 +11,8 @@ use mosek::{
     Streamtype, Task, TaskCB, Variabletype,
 };
 use oximo_core::{
-    ConstraintId, Domain, IndicatorConstraintId, Model, ModelKind, ObjectiveSense, Sense,
-    SocConstraintId, SocKind,
+    ConstraintId, IndicatorConstraintId, ModelSignature, ObjectiveSense, Sense, SocConstraintId,
+    SocKind,
 };
 use oximo_expr::{LinearTerms, QuadraticTerms, VarId};
 use oximo_solver::{
@@ -24,7 +25,7 @@ use crate::MosekOptions;
 #[derive(Debug)]
 pub(crate) struct Meta {
     pub parameters: oximo_solver::ParameterSnapshot,
-    pub(crate) kind: ModelKind,
+    pub(crate) signature: ModelSignature,
     row_by_constraint: Vec<Option<i32>>,
     explicit_accs: Vec<(SocConstraintId, i64, usize, SocKind)>,
     psd_accs: Vec<(PsdConstraintId, i64, usize)>,
@@ -47,34 +48,31 @@ struct TaskScratch {
 ///
 /// Returns an error for unsupported model kinds or variable domains, invalid
 /// expressions, and native MOSEK setup, optimization, or solution-query errors.
-pub fn solve(model: &Model, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
+pub fn solve(model: &ModelCore, opts: &MosekOptions) -> Result<SolverResult, SolverError> {
     let profile = oximo_solver::Solver::profile(&crate::Mosek, opts);
     let prepared = profile.prepare_checked(model)?;
-
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if !crate::psd_compatible(model) {
-        return Err(SolverError::UnsupportedConstraint(
-            "MOSEK PSD requires a continuous affine objective and linear/SOC rows",
-        ));
-    }
     let (mut task, meta) = build_task_prepared(model, opts, &prepared)?;
     solve_task(model, &mut task, &meta)
 }
 
 /// Build a callback-capable MOSEK task from a lowering context.
+///
+/// The model should already pass the profile check (`prepare_checked`).
 pub(crate) fn build_task_prepared(
-    model: &Model,
+    model: &ModelCore,
     opts: &MosekOptions,
     prepared: &LoweringContext<'_>,
 ) -> Result<(TaskCB, Meta), SolverError> {
-    let kind = prepared.kind();
-    if !crate::supported(kind) {
-        return Err(SolverError::UnsupportedKind(kind));
+    prepared.ensure_lowers(oximo_solver::prepare::Lowers {
+        semicontinuous: false,
+        sos: false,
+        ..oximo_solver::prepare::Lowers::ALL
+    })?;
+    if crate::psd_conflict(prepared.signature()) {
+        return Err(SolverError::UnsupportedConstraint(
+            "PSD with discrete variables, quadratic or nonlinear terms, or indicators",
+        ));
     }
-    reject_semi_domains(model)?;
-
     let task =
         Task::new().ok_or_else(|| SolverError::Backend("MOSEK: failed to create task".into()))?;
     let mut task = task.with_callbacks();
@@ -85,14 +83,14 @@ pub(crate) fn build_task_prepared(
         task.put_stream_callback(Streamtype::LOG, |message| print!("{message}"))
             .map_err(backend)?;
     }
-    let meta = build_rows_and_cones(prepared, kind, &mut task)?;
+    let meta = build_rows_and_cones(prepared, prepared.signature(), &mut task)?;
 
     Ok((task, meta))
 }
 
 /// Optimize an already built task and read its result.
 pub(crate) fn solve_task(
-    model: &Model,
+    model: &ModelCore,
     task: &mut TaskCB,
     meta: &Meta,
 ) -> Result<SolverResult, SolverError> {
@@ -100,19 +98,6 @@ pub(crate) fn solve_task(
     let trm = task.optimize().map_err(backend)?;
     let elapsed = started.elapsed();
     extract_result(model, task, meta, trm, elapsed)
-}
-
-fn reject_semi_domains(model: &Model) -> Result<(), SolverError> {
-    for variable in model.variables().iter() {
-        if matches!(variable.domain, Domain::SemiContinuous { .. } | Domain::SemiInteger { .. }) {
-            return Err(SolverError::Backend(format!(
-                "MOSEK: variable '{}' uses a semi-continuous or semi-integer domain; \
-                 this backend does not reformulate semi-variable domains",
-                variable.name
-            )));
-        }
-    }
-    Ok(())
 }
 
 fn build_base(
@@ -174,7 +159,7 @@ fn build_base(
 )]
 fn build_rows_and_cones(
     prepared: &LoweringContext<'_>,
-    kind: ModelKind,
+    signature: ModelSignature,
     task: &mut TaskCB,
 ) -> Result<Meta, SolverError> {
     let model_constraints = prepared.constraints();
@@ -284,7 +269,7 @@ fn build_rows_and_cones(
 
     Ok(Meta {
         parameters: prepared.arena().parameter_snapshot(),
-        kind,
+        signature,
         row_by_constraint,
         explicit_accs,
         psd_accs,
@@ -556,7 +541,7 @@ pub(crate) fn refresh_task(
             }
         }
     }
-    meta.kind = prepared.kind();
+    meta.signature = prepared.signature();
     meta.parameters = prepared.arena().parameter_snapshot();
     Ok(true)
 }
@@ -648,16 +633,13 @@ fn fill_q_triplets(terms: &QuadraticTerms, scratch: &mut TaskScratch) -> Result<
 }
 
 fn extract_result(
-    model: &Model,
+    model: &ModelCore,
     task: &TaskCB,
     meta: &Meta,
     trm: i32,
     elapsed: Duration,
 ) -> Result<SolverResult, SolverError> {
-    let mixed_integer = matches!(
-        meta.kind,
-        ModelKind::MILP | ModelKind::MIQP | ModelKind::MIQCP | ModelKind::MISOCP
-    );
+    let mixed_integer = meta.signature.has_discrete_variables();
     let solution_type = select_solution(task, mixed_integer);
     let solution_status = task.get_sol_sta(solution_type).unwrap_or(Solsta::UNKNOWN);
     let problem_status = task.get_pro_sta(solution_type).unwrap_or(Prosta::UNKNOWN);
@@ -751,7 +733,7 @@ fn extract_result(
                     .into(),
             ),
             raw_log: None,
-            solver_name: Some(crate::NAME.into()),
+            solver_name: Some(crate::Mosek::NAME.into()),
             solver_version,
             parameters: meta.parameters.clone(),
         },
@@ -928,6 +910,7 @@ fn backend(message: String) -> SolverError {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
 
     use super::*;
@@ -938,7 +921,7 @@ pub mod benchmark_support {
     pub const SOC_THRESHOLD: usize = 1_024;
 
     pub fn row_model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("mosek_prepare_bench");
+        let model = Model::untyped("mosek_prepare_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let t = model.__var("t").lb(0.0).build();
@@ -955,7 +938,7 @@ pub mod benchmark_support {
     }
 
     pub fn explicit_soc_model(count: usize) -> Model {
-        let model = Model::new("mosek_explicit_soc_bench");
+        let model = Model::untyped("mosek_explicit_soc_bench");
         let x = model.__var("x").build();
         let y = model.__var("y").build();
         let t = model.__var("t").lb(0.0).build();
@@ -967,8 +950,8 @@ pub mod benchmark_support {
     }
 
     /// Build and destroy a complete native task, without optimization.
-    pub fn translate(model: &Model) -> Result<usize, SolverError> {
-        let prepared = LoweringContext::new(model)?;
+    pub fn translate(model: &ModelCore) -> Result<usize, SolverError> {
+        let prepared = crate::Mosek::static_profile().prepare_checked(model)?;
         let built = build_task_prepared(model, &MosekOptions::default(), &prepared)?;
         std::hint::black_box(&built);
         Ok(model.num_variables())
@@ -983,7 +966,7 @@ mod tests {
     fn wrapped_duplicate_affine_row_uploads_merged_coefficient() {
         use oximo_core::prelude::*;
 
-        let model = Model::new("wrapped duplicate affine row");
+        let model = Model::untyped("wrapped duplicate affine row");
         variable!(model, x);
         let row = constraint!(model, row, x <= 4.0);
         objective!(model, Min, x);
@@ -1097,7 +1080,7 @@ mod tests {
     fn refresh_rebuilds_for_a_missing_active_soc_mapping() {
         use oximo_core::prelude::*;
         use oximo_solver::resident::PreparationChange;
-        let m = Model::new("missing active SOC mapping");
+        let m = Model::untyped("missing active SOC mapping");
 
         param!(m, p = 1.0);
         variable!(m, -2.0 <= x <= 2.0);
@@ -1121,14 +1104,14 @@ mod tests {
     fn soc_refresh_rebuilds_when_the_cone_kind_changes_at_equal_dimension() {
         use oximo_core::prelude::*;
 
-        let standard = Model::new("standard cone");
+        let standard = Model::untyped("standard cone");
         variable!(standard, x);
         variable!(standard, y);
         variable!(standard, t >= 0.0);
         standard.add_soc_constraint("cone", [x, y], t);
         objective!(standard, Min, t);
 
-        let rotated = Model::new("rotated cone");
+        let rotated = Model::untyped("rotated cone");
         variable!(rotated, x);
         variable!(rotated, u >= 0.0);
         variable!(rotated, v >= 0.0);

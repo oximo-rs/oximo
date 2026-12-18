@@ -19,7 +19,7 @@ fn result(point: SolutionPoint) -> SolverResult {
 
 #[test]
 fn boolean_queries_accept_integrality_tolerance_on_both_sides() {
-    let model = Model::new("Boolean values");
+    let model = Model::untyped("Boolean values");
     boolean_variable!(model, selected);
     let tolerance = 1e-5_f64;
     for (value, expected) in [
@@ -39,7 +39,7 @@ fn boolean_queries_accept_integrality_tolerance_on_both_sides() {
 
 #[test]
 fn absent_boolean_values_remain_missing() {
-    let model = Model::new("missing Boolean");
+    let model = Model::untyped("missing Boolean");
     boolean_variable!(model, selected);
     let point = point(selected, None);
     assert_eq!(point.boolean_value_of(selected), Ok(None));
@@ -50,7 +50,7 @@ fn absent_boolean_values_remain_missing() {
 
 #[test]
 fn fractional_and_non_finite_values_are_errors_and_numeric_queries_remain_available() {
-    let model = Model::new("fractional Boolean");
+    let model = Model::untyped("fractional Boolean");
     boolean_variable!(model, selected);
     let tolerance = 1e-5_f64;
     for value in [
@@ -87,9 +87,9 @@ fn fractional_and_non_finite_values_are_errors_and_numeric_queries_remain_availa
 
 #[test]
 fn foreign_boolean_handles_are_rejected_even_without_a_solution() {
-    let model = Model::new("own Boolean");
+    let model = Model::untyped("own Boolean");
     boolean_variable!(model, selected);
-    let other = Model::new("foreign Boolean");
+    let other = Model::untyped("foreign Boolean");
     boolean_variable!(other, foreign);
     let expected =
         BooleanValueError::ModelMismatch(ModelMismatchError::new(model.id(), other.id()));
@@ -104,7 +104,7 @@ fn foreign_boolean_handles_are_rejected_even_without_a_solution() {
 
 #[test]
 fn result_queries_the_best_point_and_individual_points_keep_their_own_values() {
-    let model = Model::new("multiple selections");
+    let model = Model::untyped("multiple selections");
     boolean_variable!(model, selected);
     let mut result = result(point(selected, Some(1.0)));
     result.solutions.push(point(selected, Some(0.0)));

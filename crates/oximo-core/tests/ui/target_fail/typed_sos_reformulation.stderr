@@ -1,0 +1,33 @@
+error[E0277]: `AffineOnly` cannot apply the reformulation `SosBinary`
+ --> tests/ui/target_fail/typed_sos_reformulation.rs:9:7
+  |
+9 |     m.reformulate_sos(SosReformulationOptions::default()).unwrap();
+  |       ^^^^^^^^^^^^^^^ the reformulation emits a pair this target cannot solve
+  |
+help: the trait `oximo_core::Supports<SingleVariable, oximo_core::Binary>` is not implemented for `AffineOnly`
+ --> tests/ui/target_fail/../common/affine_only.rs
+  |
+  | pub enum AffineOnly {}
+  | ^^^^^^^^^^^^^^^^^^^
+help: `AffineOnly` implements trait `oximo_core::Supports<F, S>`
+ --> tests/ui/target_fail/../common/affine_only.rs
+  |
+  | impl Supports<ScalarFunctionData<Affine>, LessThan> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+...
+  | impl Supports<ScalarFunctionData<Affine>, GreaterThan> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::GreaterThan>`
+...
+  | impl Supports<ScalarFunctionData<Affine>, Interval> for AffineOnly {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::Interval>`
+  = note: required for `AffineOnly` to implement `SupportsAll<(Pair<SingleVariable, oximo_core::Binary>, Pair<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>, Pair<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::GreaterThan>)>`
+  = note: required for `AffineOnly` to implement `CanApply<SosBinary>`
+note: required by a bound in `oximo_core::Model::<T>::reformulate_sos`
+ --> src/model/typed.rs
+  |
+  | impl<T: Target> Model<T> {
+...
+  |     pub fn reformulate_sos(
+...
+  |         T: CanApply<SosBinary>,
+  |            ^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::reformulate_sos`

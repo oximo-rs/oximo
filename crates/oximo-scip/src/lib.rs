@@ -19,22 +19,35 @@ pub use plugins::*;
 pub use result::ScipSolveOutput;
 pub use russcip as native;
 
-use oximo_core::Model;
-use oximo_solver::{
-    ExpressionOperator, MODEL_KINDS, PersistentSolver, Solver, SolverError, SolverProfile,
-    SolverResult,
-};
-use std::{borrow::Cow, fmt::Debug, rc::Rc, sync::LazyLock};
+use oximo_core::ModelCore;
+use oximo_solver::{PersistentSolver, Solver, SolverError, SolverProfile, SolverResult};
+use std::{borrow::Cow, fmt::Debug, rc::Rc};
 
 type Factory = dyn Fn(&mut ScipPluginRegistry<'_>) -> Result<(), SolverError>;
 
-/// SCIP backend.
-///
-/// `solve` builds a fresh native problem, while `persistent` keeps
-/// compatible original problems resident. Plugin factories run on every build.
-#[derive(Clone, Default)]
-pub struct Scip {
-    pub(crate) factory: Option<Rc<Factory>>,
+oximo_solver::profile! {
+    /// SCIP backend.
+    ///
+    /// `solve` builds a fresh native problem, while `persistent` keeps
+    /// compatible original problems resident. Plugin factories run on every build.
+    #[derive(Clone, Default)]
+    pub struct Scip {
+        pub(crate) factory: Option<Rc<Factory>>,
+    }
+
+    name = "SCIP";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary, SemiContinuous, SemiInteger] => native;
+    Indicator in [IndicatorSet] => native;
+    VariableVector in [Sos1, Sos2] => native;
+    operators = all except [
+        Unary(Cbrt), Unary(Exp2), Unary(Expm1), Unary(Log2), Unary(Log10), Unary(Log1p),
+        Unary(Tan), Unary(Asin), Unary(Acos), Unary(Atan), Unary(Sinh), Unary(Cosh),
+        Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2, Min, Max, VariablePower,
+    ];
 }
 impl Debug for Scip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -60,7 +73,7 @@ impl Scip {
     /// Returns translation, option, plugin, or native solve errors.
     pub fn solve_detailed(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &ScipOptions,
     ) -> Result<ScipSolveOutput, SolverError> {
         self.persistent().solve_detailed(model, opts)
@@ -73,7 +86,7 @@ impl Scip {
     /// Returns errors from translation, registration, or SCIP's writer.
     pub fn write_model(
         &self,
-        model: &Model,
+        model: &ModelCore,
         opts: &ScipOptions,
         path: &str,
         format: &str,
@@ -91,48 +104,23 @@ impl Scip {
         })
     }
 }
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Nonlinear, Quadratic};
-    use oximo_solver::VariableDomain::{Binary, Integer, Real, SemiContinuous, SemiInteger};
-
-    SolverProfile::new("SCIP")
-        .with_scalar_constraints([Linear, Quadratic, Nonlinear])
-        .with_scalar_objectives([Linear, Quadratic, Nonlinear])
-        .with_soc(true)
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| {
-            !matches!(kind, oximo_core::ModelKind::SDP | oximo_core::ModelKind::MISDP)
-        }))
-        .with_domains([Real, Integer, Binary, SemiContinuous, SemiInteger])
-        .with_operators(
-            ExpressionOperator::ALL.iter().copied().filter(|operator| supports_operator(*operator)),
-        )
-        .with_sos([oximo_core::SosType::Sos1, oximo_core::SosType::Sos2])
-        .with_indicators(true)
-}
-
 impl Solver for Scip {
     type Options = ScipOptions;
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        "SCIP"
+        Self::NAME
     }
 
     fn validate_requirements(
         &self,
-        model: &Model,
-        opts: &Self::Options,
-        requirements: &oximo_solver::ModelRequirements,
+        model: &ModelCore,
+        _opts: &Self::Options,
+        _requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
-        if !self.profile(opts).check(requirements).is_supported() {
-            return Vec::new();
-        }
-
-        translate::Snapshot::prepare(model)
+        translate::Snapshot::prepare_unchecked(model)
             .err()
             .map(|error| {
                 oximo_solver::RequirementDiagnostic::adapter("SCIP translation", error.to_string())
@@ -141,10 +129,19 @@ impl Solver for Scip {
             .collect()
     }
 
-    fn solve(&mut self, model: &Model, opts: &ScipOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &ScipOptions,
+    ) -> Result<SolverResult, SolverError> {
         Ok(self.solve_detailed(model, opts)?.result)
     }
 }
+/// A model typed for [`Scip`] may be solved by its persistent handle.
+impl oximo_core::target::SolverHandle for ScipPersistent {
+    type Base = Scip;
+}
+
 impl PersistentSolver for Scip {
     type Handle = ScipPersistent;
     fn persistent(&self) -> Self::Handle {
@@ -177,20 +174,15 @@ pub(crate) fn boundary<T>(f: impl FnOnce() -> Result<T, SolverError>) -> Result<
     }
 }
 
+/// Translation and preflight share the profile's operator declaration.
 pub(crate) fn supports_operator(operator: oximo_solver::ExpressionOperator) -> bool {
-    use oximo_expr::UnaryOp::{Abs, Cos, Exp, Log, Neg, Sin, Sqrt};
-    use oximo_solver::ExpressionOperator::{Atan2, Max, Min, Unary, VariablePower};
-    match operator {
-        Unary(op) => matches!(op, Neg | Abs | Sqrt | Exp | Log | Sin | Cos),
-        Atan2 | Min | Max | VariablePower => false,
-        _ => true,
-    }
+    Scip::static_profile().supports_operator(operator)
 }
 
 /// Called only for local translation failures, before any native state changes.
 pub(crate) fn translation_rejection(error: SolverError) -> SolverError {
     SolverError::IncompatibleModel(Box::new(oximo_solver::CompatibilityReport {
-        solver: "SCIP".into(),
+        solver: Scip::NAME.into(),
         errors: vec![oximo_solver::RequirementDiagnostic::adapter(
             "SCIP translation",
             error.to_string(),

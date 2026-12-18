@@ -9,6 +9,9 @@ root and by [`prelude`]:
 - Create indexed families with [`Set`], [`IndexedVar`], and [`IndexedParam`].
 - Compose algebraic expressions with [`Expr`], [`sum!`], [`min!`], and [`max!`].
 - Select a backend from [`solvers`] and solve through the [`Solver`] trait.
+- Check which function-in-set pairs each backend solves in [`support`], and
+  type a model for a backend with `Model::<Highs>::new` to get compile errors
+  for unsupported pairs.
 - Inspect termination, primal, and dual information in [`SolverResult`].
 - Read or write optimization formats through the `io` module when that feature is enabled.
 
@@ -23,33 +26,16 @@ Lower-level modeling, expression, and solver APIs remain available through
 extern crate self as oximo;
 
 pub use oximo_core as core;
-pub use oximo_core::prelude::*;
+pub use prelude::*;
 
 // Runtime glue the modeling macros expand into.
 #[doc(hidden)]
 pub use oximo_core::__macro_support;
 pub use oximo_expr as expr;
 pub use oximo_solver as solver;
-pub use oximo_solver::{
-    CompatibilityReport, ConstraintEvaluation, ConstraintSignature, DualStatus, ExpressionOperator,
-    HasUniversal, Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelReport,
-    ModelRequirements, ParameterSnapshot, PersistentSolver, PrimalStatus, Requirement,
-    RequirementAlternative, RequirementDiagnostic, RequirementEntity, RequirementEntry,
-    RequirementOrigin, RequirementSupport, SocDualRef, SocDuals, SocEvaluation, SolutionIndexError,
-    SolutionIter, SolutionKeys, SolutionPoint, SolutionValueId, SolutionValues, SolutionValuesIter,
-    Solver, SolverError, SolverProfile, SolverResult, TerminationStatus, UniversalOptions,
-    UniversalOptionsExt, VarBoundKind, VariableDomain,
-};
 
 #[cfg(feature = "gdp")]
 pub use oximo_gdp as gdp;
-#[cfg(feature = "gdp")]
-pub use oximo_gdp::{
-    BigM, BigMValues, BooleanValueError, GdpError, GdpHullDomainContext, GdpHullScope, GdpMethod,
-    GdpModelExt, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
-    GdpResultExt, GdpSizeLimits, GdpSolveError, GdpSolver, GdpSolverExt, Hull, HullConeForm,
-    HullInclusivePolicy, HullQuadratic,
-};
 
 #[cfg(any(feature = "scip", feature = "scip-system"))]
 pub use oximo_scip::{ScipOptions, ScipPersistent, ScipSetting};
@@ -63,44 +49,6 @@ pub mod scip {
 #[cfg(feature = "io")]
 #[cfg_attr(docsrs, doc(cfg(feature = "io")))]
 pub use oximo_io as io;
-
-#[cfg(feature = "highs")]
-#[cfg_attr(docsrs, doc(cfg(feature = "highs")))]
-pub use oximo_highs::{HighsMethod, HighsOptions, HighsPresolve};
-
-#[cfg(feature = "gurobi")]
-#[cfg_attr(docsrs, doc(cfg(feature = "gurobi")))]
-pub use oximo_gurobi::{
-    Callback, CallbackLocation, CallbackMask, CbResult, GRB_METHOD_PDHG, GurobiOptions,
-    GurobiPersistent, GurobiPresolve, Opcode, Status, Where,
-};
-
-#[cfg(feature = "mosek")]
-#[cfg_attr(docsrs, doc(cfg(feature = "mosek")))]
-pub use oximo_mosek::{MosekOptions, MosekPersistent};
-
-#[cfg(feature = "gams")]
-#[cfg_attr(docsrs, doc(cfg(feature = "gams")))]
-pub use oximo_gams::{GamsOptions, GamsSolver};
-
-#[cfg(feature = "baron")]
-#[cfg_attr(docsrs, doc(cfg(feature = "baron")))]
-pub use oximo_baron::BaronOptions;
-
-#[cfg(feature = "clarabel")]
-#[cfg_attr(docsrs, doc(cfg(feature = "clarabel")))]
-pub use oximo_clarabel::{ClarabelDirectSolve, ClarabelOptions};
-
-#[cfg(feature = "clarabel-sdp")]
-#[cfg_attr(docsrs, doc(cfg(feature = "clarabel-sdp")))]
-pub use oximo_clarabel::ClarabelChordalMerge;
-
-#[cfg(feature = "pounce")]
-#[cfg_attr(docsrs, doc(cfg(feature = "pounce")))]
-pub use oximo_pounce::{
-    MuStrategy, PounceAlgorithm, PounceMinimaMethod, PounceMinimaOptions, PounceOptionValue,
-    PounceOptions, PounceSolverSelection,
-};
 
 /// GAMS backend types: sub-solver selection and per-solver option structs.
 #[cfg(feature = "gams")]
@@ -120,6 +68,8 @@ pub mod pounce {
     };
 }
 
+pub mod support;
+
 pub mod prelude {
     //! Glob-import target. Brings the modeling and solver surface into scope.
     pub use oximo_core::prelude::*;
@@ -127,19 +77,18 @@ pub mod prelude {
     pub use oximo_gdp::{
         BigM, BigMValues, BooleanValueError, GdpError, GdpHullDomainContext, GdpHullScope,
         GdpMethod, GdpModelExt, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary,
-        GdpReformulationOptions, GdpResultExt, GdpSizeLimits, GdpSolveError, GdpSolver,
-        GdpSolverExt, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic,
+        GdpReformulateExt, GdpReformulationOptions, GdpResultExt, GdpSizeLimits, GdpSolveError,
+        GdpSolver, GdpSolverExt, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic,
     };
     pub use oximo_solver::{
-        CompatibilityReport, ConstraintEvaluation, ConstraintSignature, DualStatus,
-        ExpressionOperator, HasUniversal, Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures,
-        ModelReport, ModelRequirements, ParameterSnapshot, PersistentSolver, PrimalStatus,
-        Requirement, RequirementAlternative, RequirementDiagnostic, RequirementEntity,
-        RequirementEntry, RequirementOrigin, RequirementSupport, SocDualRef, SocDuals,
-        SocEvaluation, SolutionIndexError, SolutionIter, SolutionKeys, SolutionPoint,
-        SolutionValueId, SolutionValues, SolutionValuesIter, Solver, SolverError, SolverProfile,
-        SolverResult, TerminationStatus, UniversalOptions, UniversalOptionsExt, VarBoundKind,
-        VariableDomain,
+        CompatibilityReport, ConstraintEvaluation, DualStatus, ExpressionOperator, HasUniversal,
+        Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelReport, ModelRequirements,
+        PairSignature, ParameterSnapshot, PersistentSolver, PrimalStatus, Requirement,
+        RequirementAlternative, RequirementDiagnostic, RequirementEntity, RequirementEntry,
+        RequirementOrigin, RequirementSupport, RetargetError, SocDualRef, SocDuals, SocEvaluation,
+        SolutionIndexError, SolutionIter, SolutionKeys, SolutionPoint, SolutionValueId,
+        SolutionValues, SolutionValuesIter, Solver, SolverError, SolverProfile, SolverResult,
+        TerminationStatus, UniversalOptions, UniversalOptionsExt, VarBoundKind,
     };
 
     #[cfg(feature = "highs")]
@@ -176,8 +125,8 @@ pub mod prelude {
     #[cfg(feature = "pounce")]
     #[cfg_attr(docsrs, doc(cfg(feature = "pounce")))]
     pub use oximo_pounce::{
-        Pounce, PounceAlgorithm, PounceMinimaMethod, PounceMinimaOptions, PounceOptions,
-        PouncePersistent, PounceSolverSelection,
+        MuStrategy, Pounce, PounceAlgorithm, PounceMinimaMethod, PounceMinimaOptions,
+        PounceOptionValue, PounceOptions, PouncePersistent, PounceSolverSelection,
     };
 }
 

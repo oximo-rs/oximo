@@ -136,7 +136,7 @@ mod sealed {
 }
 
 /// A scalar constraint view accepted by scalar dual queries.
-/// Erased handles must first be checked with [`crate::Model::scalar_dual_handle`].
+/// Erased handles must first be checked with [`crate::Model::scalar_dual_handle`](crate::ModelCore::scalar_dual_handle).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not provide an algebraic scalar dual view",
     label = "a checked scalar constraint handle is required",
@@ -383,16 +383,45 @@ impl AlgebraicConstraint {
     }
 }
 
+/// Marks a right-hand side that is always numeric (see [`IntoRhs::Kind`]).
+#[derive(Debug)]
+pub enum ConstantRhs {}
+
+/// Marks a symbolic right-hand side (see [`IntoRhs::Kind`]).
+#[derive(Debug)]
+pub enum ExpressionRhs {}
+
+mod rhs_sealed {
+    pub trait Sealed {}
+    impl Sealed for f64 {}
+    impl Sealed for i32 {}
+    impl<R: oximo_expr::Degree> Sealed for oximo_expr::Expr<'_, R> {}
+    impl<R: oximo_expr::Degree> Sealed for &oximo_expr::Expr<'_, R> {}
+}
+
 /// Numeric or symbolic right-hand side of a relation.
-pub trait IntoRhs<'a, D: crate::function_set::FunctionDegree = oximo_expr::Dynamic> {
+pub trait IntoRhs<'a, D: crate::function_set::FunctionDegree = oximo_expr::Dynamic>:
+    rhs_sealed::Sealed
+{
     type Degree: crate::function_set::FunctionDegree;
+    /// [`ConstantRhs`] if [`Self::const_bound`] always returns a value, otherwise
+    /// [`ExpressionRhs`]. Determines which rows a range constraint registers.
+    type Kind: 'static;
     fn fold_rhs(self, lhs: Expr<'a, D>) -> (Expr<'a, Self::Degree>, f64);
     fn const_bound(&self) -> Option<f64> {
         None
     }
 }
+
+/// A numeric or statically affine right-hand side, preserving an affine
+/// left-hand side as required by indicator consequents.
+pub trait AffineRhs<'a>: IntoRhs<'a, oximo_expr::Affine, Degree = oximo_expr::Affine> {}
+
+impl<'a, R: IntoRhs<'a, oximo_expr::Affine, Degree = oximo_expr::Affine>> AffineRhs<'a> for R {}
+
 impl<'a, D: crate::function_set::FunctionDegree> IntoRhs<'a, D> for f64 {
     type Degree = D;
+    type Kind = ConstantRhs;
     #[inline]
     fn fold_rhs(self, lhs: Expr<'a, D>) -> (Expr<'a, D>, f64) {
         (lhs, self)
@@ -403,6 +432,7 @@ impl<'a, D: crate::function_set::FunctionDegree> IntoRhs<'a, D> for f64 {
 }
 impl<'a, D: crate::function_set::FunctionDegree> IntoRhs<'a, D> for i32 {
     type Degree = D;
+    type Kind = ConstantRhs;
     #[inline]
     fn fold_rhs(self, lhs: Expr<'a, D>) -> (Expr<'a, D>, f64) {
         (lhs, f64::from(self))
@@ -418,6 +448,7 @@ where
     <D as oximo_expr::degree::AddDegree<R>>::Output: crate::function_set::FunctionDegree,
 {
     type Degree = <D as oximo_expr::degree::AddDegree<R>>::Output;
+    type Kind = ExpressionRhs;
     #[inline]
     fn fold_rhs(self, lhs: Expr<'a, D>) -> (Expr<'a, Self::Degree>, f64) {
         (lhs - self, 0.0)
@@ -493,6 +524,7 @@ where
     <D as oximo_expr::degree::AddDegree<R>>::Output: FunctionDegree,
 {
     type Degree = <D as oximo_expr::degree::AddDegree<R>>::Output;
+    type Kind = ExpressionRhs;
     fn fold_rhs(self, lhs: Expr<'a, D>) -> (Expr<'a, Self::Degree>, f64) {
         (lhs - self, 0.0)
     }

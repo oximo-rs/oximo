@@ -12,6 +12,7 @@ readme = "README.md"
 [dependencies]
 oximo-expr.workspace = true
 oximo-core.workspace = true
+oximo-macros.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true

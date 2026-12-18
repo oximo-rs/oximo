@@ -7,7 +7,7 @@ fn mps_record(text: &str, fields: &[&str]) -> bool {
 
 #[test]
 fn lp_canonical() {
-    let m = Model::new("transport");
+    let m = Model::<Highs>::new("transport");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -26,7 +26,7 @@ fn lp_canonical() {
 fn highs_multi_optima_returns_single_best() {
     // A MILP with several optimal solutions.
     // HiGHS has no solution pool, so the multi-solution API surfaces exactly one optimum.
-    let m = Model::new("multi");
+    let m = Model::<Highs>::new("multi");
     let items = Set::range(0..4usize);
     variable!(m, x[i in items], Bin);
     constraint!(m, cap, sum!(x[i] for i in items) <= 2.0);
@@ -42,7 +42,7 @@ fn highs_multi_optima_returns_single_best() {
 
 #[test]
 fn indexed_constraint_handles_query_known_duals() {
-    let m = Model::new("indexed_duals");
+    let m = Model::<Highs>::new("indexed_duals");
     variable!(m, x[i in 0..5] >= 0.0);
     constraint!(m, prior, x[1] <= 10.0);
     let costs = [2.0, 1.0, 3.0, 1.0, 5.0];
@@ -62,7 +62,7 @@ fn indexed_constraint_handles_query_known_duals() {
 
 #[test]
 fn range_family_handles_query_interval_and_split_duals() {
-    let m = Model::new("range_family_duals");
+    let m = Model::<Highs>::new("range_family_duals");
     variable!(m, x[i in 0..2]);
     variable!(m, y[i in 0..2]);
     param!(m, lo = 1.0);
@@ -105,7 +105,7 @@ fn range_family_handles_query_interval_and_split_duals() {
 #[test]
 fn range_constraint_solves_as_single_row() {
     // max x  s.t.  1 <= x <= 4.
-    let m = Model::new("range");
+    let m = Model::<Highs>::new("range");
     variable!(m, x);
     constraint!(m, band, 1.0 <= x <= 4.0);
     objective!(m, Max, x);
@@ -125,7 +125,7 @@ fn indexed_param_rebind_changes_solution() {
     // maximize sum_i price[i] * x[i] s.t. sum_i x[i] <= 1, 0 <= x <= 1.
     // With price = [1, 3, 2] the optimum loads x[1] (price 3) -> obj 3.
     // Re-binding price[2] to 5 shifts the optimum to x[2] -> obj 5.
-    let m = Model::new("ip_solve");
+    let m = Model::<Highs>::new("ip_solve");
     let items = Set::range(0..3usize);
     let price = [1.0, 3.0, 2.0];
     param!(m, p[i in items] = price[i]);
@@ -147,7 +147,7 @@ fn indexed_param_rebind_changes_solution() {
 
 #[test]
 fn highs_solves_semi_domains() {
-    let m = Model::new("semi");
+    let m = Model::<Highs>::new("semi");
     variable!(m, s <= 10.0, SemiCont(2.0));
     variable!(m, t <= 5.0, SemiInt(1.0));
     constraint!(m, c, s >= 3.0);
@@ -162,11 +162,12 @@ fn highs_solves_semi_domains() {
 
 #[test]
 fn param_coefficient_lp_rebinds_without_rebuild() {
-    let m = Model::new("param_lp");
+    let m = Model::<Highs>::new("param_lp");
     param!(m, price = 3.0);
     variable!(m, 0.0 <= x <= 10.0);
     objective!(m, Max, price * x);
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Highs.solve(&m, &HighsOptions::default()).unwrap();
     assert_eq!(r.termination, TerminationStatus::Optimal);
@@ -179,11 +180,12 @@ fn param_coefficient_lp_rebinds_without_rebuild() {
 
 #[test]
 fn param_coefficient_qp_rebinds() {
-    let m = Model::new("param_qp");
+    let m = Model::<Highs>::new("param_qp");
     param!(m, t = 2.0);
     variable!(m, -10.0 <= x <= 10.0);
     objective!(m, Min, (x - t).powi(2));
-    assert_eq!(m.kind(), ModelKind::QP);
+    assert!(m.signature().is_quadratic_objective_only());
+    assert!(!m.signature().has_discrete_variables());
 
     let r = Highs.solve(&m, &HighsOptions::default()).unwrap();
     assert_eq!(r.termination, TerminationStatus::Optimal);
@@ -199,7 +201,7 @@ fn param_coefficient_qp_rebinds() {
 fn io_linear_writers_fold_param_coefficient() {
     use oximo::io::{to_lp_string, to_mps_string};
 
-    let m = Model::new("io_param");
+    let m = Model::<Highs>::new("io_param");
     param!(m, cost = 3.0);
     variable!(m, x >= 0.0);
     constraint!(m, c, x >= 2.0);
@@ -219,7 +221,7 @@ fn io_linear_writers_fold_param_coefficient() {
 fn nl_writer_emits_param_in_nonlinear_term() {
     use oximo::io::to_nl_string;
 
-    let m = Model::new("nl_param");
+    let m = Model::<Highs>::new("nl_param");
     param!(m, k = 2.0);
     variable!(m, x >= 0.0);
     constraint!(m, c, k * x.powi(2) <= 10.0);
@@ -234,7 +236,7 @@ fn knapsack_milp() {
     let values = [10.0, 12.0, 5.0, 14.0, 3.0, 18.0, 22.0, 6.0];
     let n = weights.len();
 
-    let m = Model::new("knapsack");
+    let m = Model::<Highs>::new("knapsack");
     variable!(m, x[i in 0..n], Bin);
     constraint!(m, cap, sum!(weights[i] * x[i] for i in 0..n) <= 15.0);
     objective!(m, Max, sum!(values[i] * x[i] for i in 0..n));
@@ -246,7 +248,7 @@ fn knapsack_milp() {
 
 #[test]
 fn lp_initial_values_do_not_affect_optimum() {
-    let m = Model::new("lp_warm");
+    let m = Model::<Highs>::new("lp_warm");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     m.set_initial(x, 6.0).unwrap();
@@ -272,7 +274,7 @@ fn milp_warm_start_finds_optimum() {
     let warm_start = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0];
     let n = weights.len();
 
-    let m = Model::new("knapsack_warm");
+    let m = Model::<Highs>::new("knapsack_warm");
     variable!(m, x[i in 0..n], Bin);
     for i in 0..n {
         m.set_initial(x[i], warm_start[i]).unwrap();
@@ -287,7 +289,7 @@ fn milp_warm_start_finds_optimum() {
 
 #[test]
 fn infeasible_returns_status() {
-    let m = Model::new("infeas");
+    let m = Model::<Highs>::new("infeas");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c1, x >= 5.0);
     objective!(m, Min, x);
@@ -297,7 +299,7 @@ fn infeasible_returns_status() {
 
 #[test]
 fn feasibility_problem_finds_a_point() {
-    let m = Model::new("feas");
+    let m = Model::<Highs>::new("feas");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, 0.0 <= y <= 10.0);
     constraint!(m, c, x + y == 5.0);
@@ -310,7 +312,7 @@ fn feasibility_problem_finds_a_point() {
 
 #[test]
 fn no_objective_declared_is_an_error() {
-    let m = Model::new("undeclared");
+    let m = Model::<Highs>::new("undeclared");
     variable!(m, 0.0 <= x <= 1.0);
     constraint!(m, c, x >= 0.5);
     let err = Highs.solve(&m, &HighsOptions::default()).unwrap_err();
@@ -324,7 +326,7 @@ fn no_objective_declared_is_an_error() {
 
 #[test]
 fn presolve_off_gives_correct_result() {
-    let m = Model::new("canon");
+    let m = Model::<Highs>::new("canon");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -340,7 +342,7 @@ fn presolve_off_gives_correct_result() {
 
 #[test]
 fn ipm_method_gives_correct_result() {
-    let m = Model::new("canon");
+    let m = Model::<Highs>::new("canon");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -356,7 +358,7 @@ fn ipm_method_gives_correct_result() {
 
 #[test]
 fn threads_one_gives_correct_result() {
-    let m = Model::new("canon");
+    let m = Model::<Highs>::new("canon");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -376,7 +378,7 @@ fn mip_gap_accepted_and_solves() {
     let weights = [3.0, 4.0, 2.0, 5.0, 1.0];
     let values = [10.0, 12.0, 5.0, 14.0, 3.0];
     let n = weights.len();
-    let m = Model::new("ks");
+    let m = Model::<Highs>::new("ks");
     variable!(m, x[i in 0..n], Bin);
     constraint!(m, cap, sum!(weights[i] * x[i] for i in 0..n) <= 8.0);
     objective!(m, Max, sum!(values[i] * x[i] for i in 0..n));
@@ -393,7 +395,7 @@ fn mip_gap_accepted_and_solves() {
 
 #[test]
 fn indexed_var_retrieval() {
-    let m = Model::new("indexed");
+    let m = Model::<Highs>::new("indexed");
     let routes = Set::strings(["a", "b"]);
     variable!(m, flow[r in routes] >= 0.0);
 
@@ -420,7 +422,7 @@ fn indexed_var_retrieval() {
 fn mps_coefficients_and_rhs() {
     // Verify that COLUMNS carries the right coefficients and RHS is correct.
     // Model: min 3x + 4y, s.t. x + 2y <= 14 (y bounded 0..4)
-    let m = Model::new("transport");
+    let m = Model::<Highs>::new("transport");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -459,7 +461,7 @@ fn mps_coefficients_and_rhs() {
 #[cfg(feature = "io")]
 #[test]
 fn mps_fixed_variable_emits_fx_bound() {
-    let m = Model::new("fixed");
+    let m = Model::<Highs>::new("fixed");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, y);
     m.fix(y, 3.5).unwrap();
@@ -479,7 +481,7 @@ fn mps_fixed_variable_emits_fx_bound() {
 #[cfg(feature = "io")]
 #[test]
 fn mps_free_and_integer_bounds() {
-    let m = Model::new("mixed");
+    let m = Model::<Highs>::new("mixed");
     variable!(m, x, Bin);
     variable!(m, 0.0 <= y <= 10.0, Int);
     variable!(m, z >= f64::NEG_INFINITY);
@@ -503,7 +505,7 @@ fn mps_free_and_integer_bounds() {
 #[test]
 fn lp_coefficients_and_bounds() {
     // Verify coefficients, sense, constraint operators, and bound declarations.
-    let m = Model::new("transport");
+    let m = Model::<Highs>::new("transport");
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
@@ -543,7 +545,7 @@ fn lp_coefficients_and_bounds() {
 #[cfg(feature = "io")]
 #[test]
 fn lp_free_variable_emits_free_keyword() {
-    let m = Model::new("free_test");
+    let m = Model::<Highs>::new("free_test");
     variable!(m, x >= f64::NEG_INFINITY);
     objective!(m, Min, x);
 
@@ -554,7 +556,7 @@ fn lp_free_variable_emits_free_keyword() {
 #[cfg(feature = "io")]
 #[test]
 fn lp_export_lists_binaries_and_integers() {
-    let m = Model::new("mixed");
+    let m = Model::<Highs>::new("mixed");
     variable!(m, x, Bin);
     variable!(m, 0.0 <= y <= 10.0, Int);
     variable!(m, z >= 0.0);
@@ -580,7 +582,7 @@ fn lp_export_lists_binaries_and_integers() {
 fn mps_columns_nonzero_count() {
     // 5 variables, 5 constraints, each constraint involves all 5 variables.
     // COLUMNS section must have exactly 5*5 + 5 = 30 data lines
-    let m = Model::new("dense");
+    let m = Model::<Highs>::new("dense");
     variable!(m, x[i in 0..5] >= 0.0);
     for _ in 0..5usize {
         constraint!(m, sum!(x[j] for j in 0..5) <= 10.0);

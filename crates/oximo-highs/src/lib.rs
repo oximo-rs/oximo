@@ -13,59 +13,57 @@ pub use options::{HighsMethod, HighsOptions, HighsPresolve};
 pub use persistent::HighsPersistent;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
-use oximo_solver::{
-    ExpressionOperator, MODEL_KINDS, PersistentSolver, Solver, SolverError, SolverProfile,
-    SolverResult,
-};
-use std::{borrow::Cow, sync::LazyLock};
+use oximo_core::ModelCore;
+use oximo_solver::{PersistentSolver, Solver, SolverError, SolverProfile, SolverResult};
+use std::borrow::Cow;
 
-/// HiGHS solver handle.
-///
-/// [`Solver::solve`] builds a fresh HiGHS instance for each call, so models can be
-/// re-used or shared freely. For repeated solves of one model (parameter sweeps,
-/// sensitivity studies, rolling horizons), build a resident handle with
-/// [`Highs::persistent`](PersistentSolver::persistent).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Highs;
+oximo_solver::profile! {
+    /// HiGHS solver handle.
+    ///
+    /// [`Solver::solve`] builds a fresh HiGHS instance for each call, so models can be
+    /// re-used or shared freely. For repeated solves of one model (parameter sweeps,
+    /// sensitivity studies, rolling horizons), build a resident handle with
+    /// [`Highs::persistent`](PersistentSolver::persistent).
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Highs;
 
-/// Display name for this backend; the single source for both [`Solver::name`]
-/// and the `solver_name` stamped on every [`SolverResult`].
-pub(crate) const NAME: &str = "HiGHS";
-
-/// The model kinds HiGHS can solve: linear models and quadratic-objective QP.
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(kind, ModelKind::LP | ModelKind::MILP | ModelKind::QP)
-}
-
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Quadratic};
-    use oximo_solver::VariableDomain::{Binary, Integer, Real, SemiContinuous, SemiInteger};
-
-    SolverProfile::new(NAME)
-        .with_scalar_constraints([Linear])
-        .with_scalar_objectives([Linear, Quadratic])
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| supported(*kind)))
-        .with_domains([Real, Integer, Binary, SemiContinuous, SemiInteger])
-        .with_operators(ExpressionOperator::ALL.iter().copied())
+    name = "HiGHS";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary, SemiContinuous, SemiInteger] => native;
+    Indicator in [IndicatorSet] => after(IndicatorBigM);
+    VariableVector in [Sos1, Sos2] => after(SosBinary);
+    operators = all;
+    reject(
+        |f| f.signature.objective_class() == oximo_solver::ExprClass::Quadratic
+            && f.signature.has_discrete_variables(),
+        "HiGHS does not solve quadratic objectives with discrete variables"
+    );
 }
 
 impl Solver for Highs {
     type Options = HighsOptions;
 
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &HighsOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &HighsOptions,
+    ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts)
     }
+}
+
+/// A model typed for [`Highs`] may be solved by its persistent handle.
+impl oximo_core::target::SolverHandle for HighsPersistent {
+    type Base = Highs;
 }
 
 impl PersistentSolver for Highs {

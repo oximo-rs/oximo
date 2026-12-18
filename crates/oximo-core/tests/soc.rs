@@ -22,7 +22,7 @@ fn detect_first(m: &Model) -> Option<SocForm> {
 
 #[test]
 fn accepts_scaled_sum_of_squares() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -43,7 +43,7 @@ fn accepts_scaled_sum_of_squares() {
 
 #[test]
 fn rejects_cross_terms() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -53,7 +53,7 @@ fn rejects_cross_terms() {
 
 #[test]
 fn rejects_linear_part() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     constraint!(m, c, x * x + x <= t * t);
@@ -62,7 +62,7 @@ fn rejects_linear_part() {
 
 #[test]
 fn rejects_nonzero_constant() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     constraint!(m, c, x * x + 1.0 <= t * t);
@@ -71,7 +71,7 @@ fn rejects_nonzero_constant() {
 
 #[test]
 fn detects_ge_standard_cone_like_its_le_mirror() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -87,22 +87,25 @@ fn detects_ge_standard_cone_like_its_le_mirror() {
     assert!((coef_of("y") - (3.0f64 / 5.0).sqrt()).abs() < 1e-12);
     let bound = form.standard_bound().expect("standard head");
     assert_eq!(bound.coeffs, vec![(m.variable_id("t").unwrap(), 1.0)]);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn ge_sense_head_is_the_negated_side() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     constraint!(m, c, x * x >= t * t);
     assert!(detect_first(&m).is_none());
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn ge_sense_detects_reversed_head_when_it_is_nonnegative() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x >= 0.0);
     variable!(m, t);
     constraint!(m, c, x * x >= t * t);
@@ -114,7 +117,7 @@ fn ge_sense_detects_reversed_head_when_it_is_nonnegative() {
 
 #[test]
 fn ge_rejects_concave_side_of_a_cone() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -124,7 +127,7 @@ fn ge_rejects_concave_side_of_a_cone() {
 
 #[test]
 fn rejects_equality_cone_shape() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     constraint!(m, c, t * t == x * x);
@@ -133,7 +136,7 @@ fn rejects_equality_cone_shape() {
 
 #[test]
 fn ge_rejects_nonzero_constant() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     constraint!(m, c, t * t >= x * x + 1.0);
@@ -142,7 +145,7 @@ fn ge_rejects_nonzero_constant() {
 
 #[test]
 fn rejects_ranged_cone_shape() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     m.add_constraint(
@@ -151,12 +154,14 @@ fn rejects_ranged_cone_shape() {
     );
     assert!(m.constraints().algebraic()[0].as_single().is_none());
     assert!(detect_first(&m).is_none());
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn macro_split_quadratic_range_detects_only_its_cone_half() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     let RangeConstraintHandles::Split { lower, upper } =
@@ -176,7 +181,9 @@ fn macro_split_quadratic_range_detects_only_its_cone_half() {
     assert_eq!(cone.standard_bound().unwrap().coeffs, vec![(m.variable_id("t").unwrap(), 1.0)]);
     assert!(detected(upper.row_id()).is_none());
     drop((rows, vars, arena));
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 /// `(variable name, coefficient)` pairs of every component.
@@ -247,21 +254,21 @@ fn le_row_and_ge_mirror_materialize_the_same_form() {
     ];
 
     for (name, build) in cases {
-        let le = Model::new("le");
+        let le = Model::untyped("le");
         build(&le, false);
-        let ge = Model::new("ge");
+        let ge = Model::untyped("ge");
         build(&ge, true);
         let (le_form, ge_form) = (detect_first(&le), detect_first(&ge));
         let (le_form, ge_form) = (le_form.expect(name), ge_form.expect(name));
         assert_eq!(le_form.kind(), ge_form.kind(), "{name}");
         assert_eq!(form_signature(&le, &le_form), form_signature(&ge, &ge_form), "{name}");
-        assert_eq!(le.kind(), ge.kind(), "{name}");
+        assert_eq!(le.signature(), ge.signature(), "{name}");
     }
 }
 
 #[test]
 fn rejects_two_negative_squares() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t >= 0.0);
     variable!(m, u >= 0.0);
@@ -271,7 +278,7 @@ fn rejects_two_negative_squares() {
 
 #[test]
 fn rejects_all_positive_squares() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, y);
     constraint!(m, c, x * x + y * y <= 4.0);
@@ -280,7 +287,7 @@ fn rejects_all_positive_squares() {
 
 #[test]
 fn rejects_unsigned_bound_variable() {
-    let m = Model::new("soc");
+    let m = Model::untyped("soc");
     variable!(m, x);
     variable!(m, t);
     constraint!(m, c, x * x <= t * t);
@@ -300,7 +307,7 @@ fn rotated_parts(
 
 #[test]
 fn detects_rotated_cone_from_cross_term() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -313,12 +320,13 @@ fn detects_rotated_cone_from_cross_term() {
     assert_eq!(hu.coeffs, vec![(ui, 3.0)]);
     assert_eq!(hv.coeffs, vec![(vi, 1.0)]);
     assert_eq!(form.terms.len(), 2);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn detects_ge_rotated_cone_like_its_le_mirror() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -334,23 +342,26 @@ fn detects_ge_rotated_cone_like_its_le_mirror() {
     terms.sort_by_key(|&(var, _)| var.0);
     let (xi, yi) = (m.variable_id("x").unwrap(), m.variable_id("y").unwrap());
     assert_eq!(terms, vec![(xi, 1.0), (yi, 2.0)]);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn ge_rotated_detection_requires_nonnegative_heads() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u);
     variable!(m, v >= 0.0);
     constraint!(m, c, u * v >= x * x);
     assert!(detect_first(&m).is_none());
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn ge_rotated_rejects_reverse_orientation() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -360,7 +371,7 @@ fn ge_rotated_rejects_reverse_orientation() {
 
 #[test]
 fn ge_rotated_rejects_squared_head() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -370,19 +381,21 @@ fn ge_rotated_rejects_squared_head() {
 
 #[test]
 fn rotated_detection_requires_nonnegative_heads() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u);
     variable!(m, v >= 0.0);
     constraint!(m, c, x * x <= u * v);
     assert!(detect_first(&m).is_none());
-    assert_eq!(m.kind(), ModelKind::QCP);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
 fn rotated_detection_rejects_extra_structure() {
     let build = |f: &dyn Fn(&Model)| {
-        let m = Model::new("rsoc");
+        let m = Model::untyped("rsoc");
         f(&m);
         detect_first(&m)
     };
@@ -453,7 +466,7 @@ fn rotated_detection_rejects_extra_structure() {
 
 #[test]
 fn rotated_to_standard_preserves_membership_and_duals() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -496,13 +509,14 @@ fn rotated_to_standard_preserves_membership_and_duals() {
 
 #[test]
 fn explicit_rotated_cone_round_trips_through_views() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
     let handle = m.add_rotated_soc_constraint("r", [x, y], u, v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let rows = m.soc_constraints();
     let row = &rows[handle.soc_id().index()];
@@ -519,7 +533,7 @@ fn explicit_rotated_cone_round_trips_through_views() {
 
 #[test]
 fn typed_rotated_cone_registers_and_checks_dimension() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -530,7 +544,7 @@ fn typed_rotated_cone_registers_and_checks_dimension() {
 
 #[test]
 fn macro_rotated_forms_register_rotated_cones() {
-    let m = Model::new("rsoc");
+    let m = Model::untyped("rsoc");
     variable!(m, x[i in 0..3]);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -569,7 +583,7 @@ fn macro_rotated_forms_register_rotated_cones() {
 
 #[test]
 fn rotated_detection_orders_heads_by_variable_id() {
-    let m = Model::new("rsoc order");
+    let m = Model::untyped("rsoc order");
     variable!(m, v >= 0.0);
     variable!(m, x);
     variable!(m, u >= 0.0);

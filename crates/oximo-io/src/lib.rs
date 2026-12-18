@@ -8,7 +8,7 @@ pub mod nl;
 mod objective;
 
 /// Reserve ordinary text models without sizing nonlinear expressions in advance.
-fn text_buffer(model: &oximo_core::Model) -> Vec<u8> {
+fn text_buffer(model: &oximo_core::ModelCore) -> Vec<u8> {
     let estimate = model.num_constraints().saturating_add(model.num_variables()).saturating_mul(32);
     if estimate < 4096 {
         Vec::new()

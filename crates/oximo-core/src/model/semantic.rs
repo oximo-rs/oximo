@@ -7,7 +7,7 @@ mod views;
 pub(crate) use storage::{Representation, ScalarSignature, SemanticRegistry};
 pub use views::SemanticConstraints;
 
-use super::Model;
+use super::ModelCore;
 use crate::function_set::validate_bounds;
 use crate::semantic::{
     ConstraintOrigin, FunctionRepresentationRef, NativeConstraintRef, SemanticConstraint,
@@ -127,7 +127,7 @@ impl SemanticWriter<'_> {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Borrow semantic metadata for mutation, initializing any implicit scalar prefix.
     #[cold]
     #[inline(never)]
@@ -277,7 +277,7 @@ impl Model {
                 let scalar = crate::function_set::PreparedScalarConstraint::declared(
                     crate::semantic::ScalarConstraintSource::from_pair(pair),
                 );
-                return self.__add_constraint(name, scalar).id();
+                return self.__core_add_constraint(name, scalar).id();
             }
             NativeConstraintRef::Soc { components, dimension, kind } => {
                 crate::soc::assert_soc_dimension(kind, dimension);
@@ -381,7 +381,7 @@ impl Model {
         };
 
         self.record_semantic(id, name, pair);
-        self.invalidate_kind();
+        self.invalidate_signature();
 
         id
     }
@@ -640,7 +640,7 @@ impl Model {
             self.semantics.borrow_mut().extensions[index as usize].active = active;
         }
 
-        self.invalidate_kind();
+        self.invalidate_signature();
 
         Ok(())
     }
@@ -653,7 +653,10 @@ impl Model {
     ///
     /// # Panics
     /// Panics for an unknown handle or an incompatible representation.
-    pub fn set_constraint_set<F: crate::SemanticFunction, S: crate::function_set::Set>(
+    pub(crate) fn untyped_set_constraint_set<
+        F: crate::SemanticFunction,
+        S: crate::function_set::Set,
+    >(
         &self,
         handle: ConstraintHandle<F, S>,
         set: S,
@@ -740,7 +743,7 @@ impl Model {
         record.pair.set = value;
 
         self.replace_semantic_record(record);
-        self.invalidate_kind();
+        self.invalidate_signature();
 
         Ok(())
     }
@@ -749,7 +752,7 @@ impl Model {
     ///
     /// # Panics
     /// Panics if the semantic ID is not registered.
-    pub fn set_constraint_origin(&self, id: SemanticConstraintId, origin: ConstraintOrigin) {
+    pub(crate) fn set_constraint_origin(&self, id: SemanticConstraintId, origin: ConstraintOrigin) {
         let position = self.semantic_position(id);
 
         if !self.implicit_scalars.get() || !matches!(origin, ConstraintOrigin::Declared) {
@@ -761,18 +764,19 @@ impl Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Independent structural copy preserving source identities and symbolic parameter references.
     pub fn fork(&self) -> Self {
         self.clone_preserving_ids_with_capacity(0, 0, 0)
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Register an erased pair with a recognized native representation.
     /// Ownership, registered names and built-in dimensions/bounds are still checked.
     #[doc(hidden)]
-    pub fn __register_semantic_pair(
+    #[cfg(feature = "benchmark-support")]
+    pub(crate) fn untyped_register_semantic_pair(
         &self,
         name: impl Into<SmolStr>,
         pair: SemanticPair,
@@ -786,7 +790,7 @@ impl Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Replace a function's value/structure while retaining its exact semantic signature.
     ///
     /// # Errors
@@ -795,7 +799,10 @@ impl Model {
     ///
     /// # Panics
     /// Panics for an unknown handle or an incompatible representation.
-    pub fn set_constraint_function<F: crate::SemanticFunction, S: crate::function_set::Set>(
+    pub(crate) fn untyped_set_constraint_function<
+        F: crate::SemanticFunction,
+        S: crate::function_set::Set,
+    >(
         &self,
         handle: ConstraintHandle<F, S>,
         function: impl crate::Function<Owned = F>,
@@ -876,7 +883,7 @@ impl Model {
         }
 
         self.replace_semantic_record(record);
-        self.invalidate_kind();
+        self.invalidate_signature();
 
         Ok(())
     }
@@ -900,7 +907,7 @@ impl Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Check a binary trigger and return its affine consequent's scalar root.
     fn checked_indicator_function(
         &self,
@@ -943,7 +950,7 @@ impl Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Reject edits to reformulated sources or alternative lowerings without an update mapping.
     fn ensure_constraint_updatable(
         &self,
@@ -963,6 +970,13 @@ impl Model {
         Ok(())
     }
 
+    /// Whether [`Self::set_constraint_active`] may enable this constraint.
+    /// False for SOS and indicator sources replaced by reformulations, and for
+    /// rows required by a GDP reformulation.
+    pub fn can_reactivate(&self, id: SemanticConstraintId) -> bool {
+        self.ensure_constraint_not_reformulated(id).is_ok()
+    }
+
     /// Reject edits to constraints used by GDP, SOS, or indicator reformulations.
     fn ensure_constraint_not_reformulated(
         &self,
@@ -975,23 +989,11 @@ impl Model {
             return Err(crate::ConstraintUpdateError::GdpDependency(id));
         }
 
-        let reformulated = match id {
-            SemanticConstraintId::SpecialOrderedSet(id) => self
-                .sos_reformulations
-                .borrow()
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .any(|a| a.source == id),
-            SemanticConstraintId::Indicator(id) => self
-                .indicator_reformulations
-                .borrow()
-                .as_deref()
-                .into_iter()
-                .flatten()
-                .any(|a| a.source == id),
-            _ => false,
-        };
+        let reformulated =
+            matches!(
+                id,
+                SemanticConstraintId::SpecialOrderedSet(_) | SemanticConstraintId::Indicator(_)
+            ) && self.reformulated_sources.borrow().as_deref().is_some_and(|set| set.contains(&id));
 
         if reformulated {
             Err(crate::ConstraintUpdateError::ReformulatedSource(id))
@@ -1018,7 +1020,7 @@ fn check_dimension(expected: usize, actual: usize) -> Result<(), crate::Constrai
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Check that every expression root referenced by the function exists in this arena.
     fn assert_function_roots(&self, function: &impl crate::SemanticFunction) {
         let arena = self.arena.borrow();

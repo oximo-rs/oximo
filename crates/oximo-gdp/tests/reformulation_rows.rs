@@ -19,7 +19,7 @@ fn big_m_paths_agree_on_estimates_precedence_and_parameter_snapshots() {
     for case in 0..5 {
         let mut comparisons = Vec::new();
         for mixed in [false, true] {
-            let model = Model::new("shared Big-M precedence");
+            let model = Model::untyped("shared Big-M precedence");
 
             let bounded = case < 2;
             let x = model
@@ -93,7 +93,7 @@ fn big_m_paths_share_domain_missing_m_and_precision_diagnostics() {
     for case in 0..3 {
         let mut errors = Vec::new();
         for mixed in [false, true] {
-            let model = Model::new("shared Big-M errors");
+            let model = Model::untyped("shared Big-M errors");
 
             let x = model
                 .__var("x")
@@ -145,7 +145,7 @@ fn hull_numeric_boxes_preserve_semicontinuous_domains_and_tightened_bounds() {
         [Domain::SemiContinuous { threshold: 2.0 }, Domain::SemiInteger { threshold: 2.0 }]
     {
         for tighten in [false, true] {
-            let model = Model::new("semi-domain Hull boxes");
+            let model = Model::untyped("semi-domain Hull boxes");
 
             let x = model.__var("x").bounds(2.0, 4.0).domain(domain).build();
             boolean_variable!(model, active);

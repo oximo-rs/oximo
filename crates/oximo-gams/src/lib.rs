@@ -16,19 +16,44 @@ pub use options::{GamsOptions, GamsSolver};
 pub use solver_options::*;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
-use oximo_solver::{Solver, SolverError, SolverResult};
+use oximo_core::ModelCore;
+use oximo_solver::{RouteKind, Solver, SolverError, SolverProfile, SolverResult};
+use std::borrow::Cow;
 
-/// GAMS solver backend.
-///
-/// Writes the model to a temporary `.gms` file, invokes the GAMS executable,
-/// and returns the parsed [`SolverResult`].
-#[derive(Debug, Default, Clone)]
-pub struct Gams {
-    /// Optional override for the GAMS executable path. When `None`, `"gams"` is
-    /// looked up from the system `PATH`. Overridden per-call by
-    /// [`GamsOptions::gams_path`].
-    pub exec: Option<String>,
+use crate::translate::GamsModelType;
+
+oximo_solver::profile! {
+    /// GAMS solver backend.
+    ///
+    /// Writes the model to a temporary `.gms` file, invokes the GAMS executable,
+    /// and returns the parsed [`SolverResult`].
+    ///
+    /// The table lists what the translation can emit. Quadratic rows and
+    /// objectives route through the `QCP`/`MIQCP` solve types, and explicit
+    /// second-order cones are written as quadratic `sqr(..)` rows. The selected
+    /// sub-solver narrows support at solve time: [`Solver::profile`] rejects
+    /// GAMS model types (`LP`, `MIP`, `QCP`, `MIQCP`, `NLP`, `DNLP`, `MINLP`) that
+    /// the sub-solver does not accept, and native indicators need a selected
+    /// COPT, CPLEX, Gurobi, SCIP or Xpress sub-solver.
+    #[derive(Debug, Default, Clone)]
+    pub struct Gams {
+        /// Optional override for the GAMS executable path. When `None`, `"gams"` is
+        /// looked up from the system `PATH`. Overridden per-call by
+        /// [`GamsOptions::gams_path`].
+        pub exec: Option<String>,
+    }
+
+    name = "GAMS";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary, SemiContinuous, SemiInteger] => native;
+    Indicator in [IndicatorSet] => native_if_else(SelectedConfiguration, IndicatorBigM);
+    VariableVector in [Sos1, Sos2] => native;
+    operators = all except [
+        Unary(Cbrt), Unary(Expm1), Unary(Log1p), Unary(Asinh), Unary(Acosh), Unary(Atanh),
+    ];
 }
 
 impl Gams {
@@ -43,98 +68,74 @@ impl Gams {
     }
 }
 
-/// Display name for this backend; the single source for both [`Solver::name`]
-/// and the `solver_name` stamped on every [`SolverResult`].
-pub(crate) const NAME: &str = "GAMS";
-
-/// GAMS handles every kind oximo classifies: quadratic constraints route
-/// through the QCP/MIQCP solve types and explicit SOC constraints are emitted
-/// as quadratic `sqr(..)` rows. Whether the selected sub-solver copes is
-/// checked separately (see `validate_solver`).
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(
-        kind,
-        ModelKind::LP
-            | ModelKind::MILP
-            | ModelKind::QP
-            | ModelKind::MIQP
-            | ModelKind::QCP
-            | ModelKind::MIQCP
-            | ModelKind::SOCP
-            | ModelKind::MISOCP
-            | ModelKind::NLP
-            | ModelKind::MINLP
-    )
-}
-
 impl Solver for Gams {
     type Options = GamsOptions;
 
-    fn profile(&self, opts: &Self::Options) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-        std::borrow::Cow::Owned({
-            use oximo_expr::ExprClass::{Linear, Nonlinear, Quadratic};
-            use oximo_solver::VariableDomain::{
-                Binary, Integer, Real, SemiContinuous, SemiInteger,
-            };
-
-            let profile = oximo_solver::SolverProfile::new(self.name())
-                .with_scalar_constraints([Linear, Quadratic, Nonlinear])
-                .with_scalar_objectives([Linear, Quadratic, Nonlinear])
-                .with_soc(true)
-                .with_kinds(oximo_solver::MODEL_KINDS.into_iter().filter(|kind| {
-                    supported(*kind)
-                        && opts.solver.as_ref().is_none_or(|config| config.supports(*kind))
-                }))
-                .with_domains([Real, Integer, Binary, SemiContinuous, SemiInteger])
-                .with_operators(
-                    oximo_solver::ExpressionOperator::ALL
-                        .iter()
-                        .copied()
-                        .filter(|operator| supports_operator(*operator)),
-                )
-                .with_sos([oximo_core::SosType::Sos1, oximo_core::SosType::Sos2])
-                .with_indicators(translate::indicator_supported(opts));
-
-            let profile = if opts.solver.as_ref().is_some_and(|config| {
-                !crate::solver_options::solver_supports_type(config.gams_name(), "DNLP")
-            }) {
-                profile.reject_combination(
-                    |f| f.kind == oximo_core::ModelKind::NLP && f.has_variable_nonsmooth,
-                    "the selected GAMS solver does not support DNLP models",
-                )
-            } else {
-                profile
-            };
-
-            let profile = if let Some(config) = &opts.solver {
-                profile.named(format!("GAMS ({})", config.gams_name()))
-            } else {
-                profile
-            };
-
+    /// The static profile narrowed by the selected sub-solver: native or
+    /// Big-M indicators, the accepted GAMS model types, and external
+    /// uncertainty for sub-solvers without a local capability table. Built once
+    /// per sub-solver with a capability table, and per call for other names.
+    fn profile(&self, opts: &Self::Options) -> Cow<'_, SolverProfile> {
+        // Keyed by the sub-solver name, `""` when none is selected, one cache
+        // per indicator route.
+        static CACHE: [oximo_solver::ProfileCache<String>; 2] =
+            [oximo_solver::ProfileCache::new(), oximo_solver::ProfileCache::new()];
+        let indicators = translate::indicator_supported(opts);
+        let build = || {
+            use oximo_core::target::{Reformulation, reformulations::IndicatorBigM};
+            let indicator_route =
+                if indicators { RouteKind::Native } else { RouteKind::After(IndicatorBigM::INFO) };
+            let mut profile = Self::static_profile()
+                .clone()
+                .with_pair::<oximo_core::IndicatorFunctionData, oximo_core::IndicatorSet>(
+                    indicator_route,
+                );
+            if let Some(config) = &opts.solver {
+                // Explicit cones are written as quadratic rows, which need a
+                // QCP or MIQCP solve type.
+                if !config.supports_model_type(GamsModelType::Qcp)
+                    && !config.supports_model_type(GamsModelType::Miqcp)
+                {
+                    use oximo_core::{RotatedSecondOrderCone, SecondOrderCone, VectorAffineData};
+                    profile = profile
+                        .without_pair::<VectorAffineData, SecondOrderCone>()
+                        .without_pair::<VectorAffineData, RotatedSecondOrderCone>();
+                }
+                for model_type in GamsModelType::ALL {
+                    if !config.supports_model_type(model_type) {
+                        let rule = model_type.rule();
+                        profile = profile.reject_combination(rule.rejects, rule.reason);
+                    }
+                }
+                profile = profile.named(format!("GAMS ({})", config.gams_name()));
+            }
             if opts.solver.as_ref().is_none_or(|config| {
                 crate::solver_options::supported_solve_types(config.gams_name()).is_none()
             }) {
-                profile.with_external_uncertainty(
+                profile = profile.with_external_uncertainty(
                     "the externally selected GAMS solver has no locally confirmed capability table",
-                )
-            } else {
-                profile
+                );
             }
-        })
+            profile
+        };
+        // Cache only solvers with a local capability table, a finite set; a
+        // free-form custom name, `""` included, builds its profile per call.
+        let name = opts.solver.as_ref().map(GamsSolverConfig::gams_name);
+        if name.is_some_and(|name| crate::solver_options::supported_solve_types(name).is_none()) {
+            return Cow::Owned(build());
+        }
+        Cow::Borrowed(CACHE[usize::from(indicators)].get(name.unwrap_or(""), build))
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &GamsOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &GamsOptions,
+    ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts, self.exec.as_deref())
     }
-}
-
-pub(crate) fn supports_operator(operator: oximo_solver::ExpressionOperator) -> bool {
-    use oximo_expr::UnaryOp::{Acosh, Asinh, Atanh, Cbrt, Expm1, Log1p};
-    use oximo_solver::ExpressionOperator::Unary;
-    !matches!(operator, Unary(Cbrt | Expm1 | Log1p | Asinh | Acosh | Atanh))
 }

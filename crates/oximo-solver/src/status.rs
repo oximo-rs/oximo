@@ -116,21 +116,8 @@ impl PrimalStatus {
 pub enum SolverError {
     #[error("{0}")]
     IncompatibleModel(Box<crate::CompatibilityReport>),
-    #[error("solver does not support model kind {0:?}")]
-    UnsupportedKind(oximo_core::ModelKind),
     #[error("solver does not support native {0} constraints")]
     UnsupportedConstraint(&'static str),
-    #[error(
-        "solver does not support native SOS1/SOS2 constraints. Explicitly reformulate them with \
-         Model::reformulate_sos or Model::to_reformulated_sos_model"
-    )]
-    UnsupportedSos,
-    #[error(
-        "solver does not support native indicator constraints. Explicitly reformulate them with Model::reformulate_indicators or Model::to_reformulated_indicator_model"
-    )]
-    UnsupportedIndicator,
-    #[error("model is missing an objective")]
-    NoObjective,
     #[error("{location} contains a nonlinear term unsupported by this backend: {term}")]
     Nonlinear { location: String, term: String },
     #[error("{backend} does not support nonlinear operator {operator}")]
@@ -169,13 +156,6 @@ mod tests {
         let error = SolverError::from(conversion);
         assert_eq!(error.to_string(), conversion.to_string());
         assert!(matches!(error, SolverError::Hessian(value) if value == conversion));
-    }
-
-    #[test]
-    fn unsupported_sos_error_points_to_explicit_reformulation_methods() {
-        let message = SolverError::UnsupportedSos.to_string();
-        assert!(message.contains("Model::reformulate_sos"));
-        assert!(message.contains("Model::to_reformulated_sos_model"));
     }
 
     /// The contract for a single termination: whether it admits a primal point

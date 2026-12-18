@@ -10,7 +10,7 @@ use oximo_solver::prepare::PreparedExpressions;
 use std::hint::black_box;
 
 fn selection(width: usize, nested: bool) -> Model {
-    let model = Model::new("selection");
+    let model = Model::untyped("selection");
     let parent = nested.then(|| model.add_boolean("parent"));
     let branches: Vec<_> = (0..width).map(|i| model.add_boolean(format!("b{i}"))).collect();
     if let Some(parent) = parent {
@@ -22,7 +22,7 @@ fn selection(width: usize, nested: bool) -> Model {
 }
 
 fn predicate(width: usize, kind: &str) -> Model {
-    let model = Model::new("assertion");
+    let model = Model::untyped("assertion");
     let branches: Vec<_> = (0..width).map(|i| model.add_boolean(format!("b{i}"))).collect();
     let formula = match kind {
         "exactly" => exactly(width / 2, branches),
@@ -34,7 +34,7 @@ fn predicate(width: usize, kind: &str) -> Model {
 }
 
 fn shared(rows: usize, depth: usize) -> Model {
-    let model = Model::new("shared expression");
+    let model = Model::untyped("shared expression");
     variable!(model, 0.0 <= x <= 1.0);
     let indicator = model.add_boolean("active");
     let mut arena = model.__sum_context().borrow_mut();
@@ -51,7 +51,7 @@ fn shared(rows: usize, depth: usize) -> Model {
 }
 
 fn shared_shifted(rows: usize, depth: usize) -> Model {
-    let model = Model::new("shared expression with distinct roots");
+    let model = Model::untyped("shared expression with distinct roots");
 
     variable!(model, 0.0 <= x <= 1.0);
     let indicator = model.add_boolean("active");
@@ -75,7 +75,7 @@ fn shared_shifted(rows: usize, depth: usize) -> Model {
 }
 
 fn history(count: usize) -> Model {
-    let model = Model::new("history");
+    let model = Model::untyped("history");
 
     for i in 0..count {
         let boolean = model.add_boolean(format!("b{i}"));
@@ -87,7 +87,7 @@ fn history(count: usize) -> Model {
 }
 
 fn sparse_arena(unrelated: usize) -> Model {
-    let model = Model::new("sparse GDP arena");
+    let model = Model::untyped("sparse GDP arena");
 
     variable!(model, 0.0 <= x <= 10.0);
     let active = model.add_boolean("active");
@@ -104,7 +104,7 @@ fn sparse_arena(unrelated: usize) -> Model {
 }
 
 fn compound_logic(count: usize, kind: &str) -> Model {
-    let model = Model::new("compound logic");
+    let model = Model::untyped("compound logic");
 
     let booleans: Vec<_> = (0..=count).map(|i| model.add_boolean(format!("b{i}"))).collect();
     for pair in booleans.windows(2) {
@@ -160,7 +160,7 @@ fn measure_preparation(group: &mut BenchmarkGroup<'_, WallTime>, rows: usize, ex
                         black_box(expressions.linear(row.lhs).unwrap());
                     }
                 } else {
-                    black_box(model.kind());
+                    black_box(model.signature());
                 }
             },
             BatchSize::PerIteration,
@@ -175,7 +175,7 @@ fn measure_incremental(group: &mut BenchmarkGroup<'_, WallTime>, history: usize)
     group.bench_function(BenchmarkId::new(case, history), |bencher| {
         bencher.iter_batched_ref(
             || {
-                let model = Model::new(case);
+                let model = Model::untyped(case);
                 let b = model.add_boolean("b");
 
                 for _ in 0..history {

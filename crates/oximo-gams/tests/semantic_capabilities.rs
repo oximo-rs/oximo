@@ -5,19 +5,21 @@ use oximo_solver::{Solver, SolverError};
 #[test]
 fn mixed_integer_solver_profiles_accept_affine_interfaces_without_lp_support() {
     for selected in [GamsSolver::Scip, GamsSolver::OdhCplex] {
-        let model = Model::new("affine pieces of a MILP");
+        let model = Model::untyped("affine pieces of a MILP");
         variable!(model, 0.0 <= x <= 2.0, Integer);
         constraint!(model, cap, x <= 1.0);
         objective!(model, Min, x);
 
         let options = GamsOptions::default().solver(selected);
         let mut solver = Gams::with_exec("definitely-not-a-gams-executable");
-        assert!(!solver.profile(&options).supports_kind(ModelKind::LP));
+        assert!(
+            solver.profile(&options).rules().iter().any(|rule| rule.reason.ends_with(" LP models"))
+        );
         assert!(solver.validate_model(&model, &options).is_confirmed());
         assert!(matches!(solver.solve(&model, &options), Err(SolverError::Backend(_))));
     }
     for selected in [GamsSolver::Dicopt, GamsSolver::AlphaEcp] {
-        let model = Model::new("affine pieces of a MINLP");
+        let model = Model::untyped("affine pieces of a MINLP");
 
         variable!(model, 1.0 <= x <= 2.0, Integer);
         constraint!(model, affine, x <= 2.0);
@@ -26,7 +28,9 @@ fn mixed_integer_solver_profiles_accept_affine_interfaces_without_lp_support() {
 
         let options = GamsOptions::default().solver(selected);
         let mut solver = Gams::with_exec("definitely-not-a-gams-executable");
-        assert!(!solver.profile(&options).supports_kind(ModelKind::LP));
+        assert!(
+            solver.profile(&options).rules().iter().any(|rule| rule.reason.ends_with(" LP models"))
+        );
         assert!(solver.validate_model(&model, &options).is_confirmed());
         assert!(matches!(solver.solve(&model, &options), Err(SolverError::Backend(_))));
     }
@@ -34,7 +38,7 @@ fn mixed_integer_solver_profiles_accept_affine_interfaces_without_lp_support() {
 
 #[test]
 fn affine_interface_support_does_not_enable_an_unsupported_gams_solve_type() {
-    let model = Model::new("SCIP cannot be selected for an LP solve");
+    let model = Model::untyped("SCIP cannot be selected for an LP solve");
 
     variable!(model, x);
     constraint!(model, cap, x <= 1.0);
@@ -45,14 +49,14 @@ fn affine_interface_support_does_not_enable_an_unsupported_gams_solve_type() {
     let report = solver.validate_model(&model, &options);
     assert_eq!(report.errors.len(), 1);
     assert!(matches!(report.errors[0].requirement,
-        oximo_solver::Requirement::Combination(features) if features.kind == ModelKind::LP));
+        oximo_solver::Requirement::Combination(features) if features.signature.is_linear() && !features.signature.has_discrete_variables()));
 }
 
 #[test]
 fn validation_rejects_unsupported_operators_in_objectives_and_constraints() {
     for operator in ["cbrt", "expm1", "log1p", "asinh", "acosh", "atanh"] {
         for in_objective in [false, true] {
-            let model = Model::new(operator);
+            let model = Model::untyped(operator);
             variable!(model, x);
             let expression = match operator {
                 "cbrt" => x.cbrt(),
@@ -86,7 +90,7 @@ fn validation_rejects_unsupported_operators_in_objectives_and_constraints() {
 
 #[test]
 fn validation_checks_only_active_expressions_and_observes_reactivation() {
-    let model = Model::new("active expressions");
+    let model = Model::untyped("active expressions");
     variable!(model, x);
     let _unused = x.asinh();
     let row = constraint!(model, unsupported, x.cbrt() <= 2.0);
@@ -102,7 +106,7 @@ fn validation_checks_only_active_expressions_and_observes_reactivation() {
 
 #[test]
 fn validation_uses_the_nonsmooth_solve_type_for_subsolver_diagnostics() {
-    let model = Model::new("nonsmooth routing");
+    let model = Model::untyped("nonsmooth routing");
     variable!(model, x);
     objective!(model, Min, x.abs());
 
@@ -118,7 +122,7 @@ fn validation_uses_the_nonsmooth_solve_type_for_subsolver_diagnostics() {
 
 #[test]
 fn all_unmet_operator_requirements_are_reported_before_external_execution() {
-    let model = Model::new("multiple unsupported operators");
+    let model = Model::untyped("multiple unsupported operators");
 
     variable!(model, x);
     constraint!(model, row, x.cbrt() + x.asinh() <= 2.0);
@@ -150,7 +154,7 @@ fn all_unmet_operator_requirements_are_reported_before_external_execution() {
 
 #[test]
 fn unknown_external_solver_is_conditional_and_can_still_be_invoked() {
-    let model = Model::new("custom external solver");
+    let model = Model::untyped("custom external solver");
 
     variable!(model, x);
     objective!(model, Min, x);
@@ -166,7 +170,7 @@ fn unknown_external_solver_is_conditional_and_can_still_be_invoked() {
 
 #[test]
 fn custom_solver_alias_cannot_advertise_uninstalled_indicator_mappings() {
-    let model = Model::new("custom indicator interface");
+    let model = Model::untyped("custom indicator interface");
 
     variable!(model, x);
     variable!(model, enabled, Bin);
@@ -177,7 +181,7 @@ fn custom_solver_alias_cannot_advertise_uninstalled_indicator_mappings() {
     let custom = GamsOptions::default().solver(GamsSolver::Custom("CPLEX".into()));
     let report = solver.profile(&custom).check(&oximo_solver::ModelRequirements::infer(&model));
     assert!(!report.is_supported());
-    assert!(report.errors.iter().any(|diagnostic| matches!(diagnostic.requirement, oximo_solver::Requirement::Constraint(signature) if signature.set.is::<oximo_core::IndicatorSet>())));
+    assert!(report.errors.iter().any(|diagnostic| matches!(diagnostic.requirement, oximo_solver::Requirement::Pair(signature) if signature.set.is::<oximo_core::IndicatorSet>())));
 
     let named = GamsOptions::default().solver(GamsSolver::Cplex);
     assert!(solver.validate_model(&model, &named).is_confirmed());

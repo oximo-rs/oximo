@@ -1,7 +1,7 @@
 error[E0597]: `model` does not live long enough
   --> tests/ui/fail/escape_expression.rs:9:9
    |
- 8 |         let model = Model::new("temporary");
+ 8 |         let model = Model::untyped("temporary");
    |             ----- binding `model` declared here
  9 |         variable!(model, x);
    |         ^^^^^^^^^^^^^^^^^^^ borrowed value does not live long enough

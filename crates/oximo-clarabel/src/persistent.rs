@@ -1,13 +1,13 @@
+use oximo_core::ModelCore;
 use std::time::Instant;
 
 use clarabel::solver::{DefaultSolver, IPSolver};
-use oximo_core::Model;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::resident::PersistentPreparation;
 use oximo_solver::{Solver, SolverError, SolverResult};
 
 use crate::translate::{Problem, build_problem_prepared, build_settings, read_result};
-use crate::{ClarabelOptions, NAME};
+use crate::{Clarabel, ClarabelOptions};
 
 /// The resident Clarabel solver plus the [`Problem`] it was built from. The
 /// stored problem carries the sparsity pattern / cone layout used to decide
@@ -78,16 +78,10 @@ impl ClarabelPersistent {
     /// structure is unchanged (else rebuild), then solve.
     fn solve_resident(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         prepared: &LoweringContext<'_>,
         opts: &ClarabelOptions,
     ) -> Result<SolverResult, SolverError> {
-        if model.has_active_sos_constraints() {
-            return Err(SolverError::UnsupportedSos);
-        }
-        if model.has_active_indicator_constraints() {
-            return Err(SolverError::UnsupportedIndicator);
-        }
         let settings = build_settings(opts);
 
         if let Some(state) = self.state.as_mut()
@@ -150,22 +144,23 @@ impl Solver for ClarabelPersistent {
     }
     fn validate_requirements(
         &self,
-        model: &oximo_core::Model,
+        model: &oximo_core::ModelCore,
         opts: &Self::Options,
         requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
         oximo_solver::Solver::validate_requirements(&crate::Clarabel, model, opts, requirements)
     }
     fn name(&self) -> &str {
-        NAME
+        Clarabel::NAME
     }
 
-    fn solve(
+    fn solve_core(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &ClarabelOptions,
     ) -> Result<SolverResult, SolverError> {
-        let prepared = self.preparation.prepare_checked(model, &crate::PROFILE, || Ok(()))?;
+        let prepared =
+            self.preparation.prepare_checked(model, crate::Clarabel::static_profile())?;
 
         match self.solve_resident(model, &prepared, opts) {
             Ok(result) => {
@@ -183,6 +178,7 @@ impl Solver for ClarabelPersistent {
 
 #[cfg(test)]
 mod tests {
+
     use oximo_core::prelude::*;
     use oximo_solver::{PersistentSolver, Solver, SolverError, TerminationStatus};
 
@@ -190,7 +186,7 @@ mod tests {
 
     #[test]
     fn persistent_parameter_snapshots_refresh_on_native_reuse() {
-        let model = Model::new("resident parameter snapshots");
+        let model = Model::untyped("resident parameter snapshots");
         param!(model, p = 2.0);
         param!(model, unused = 7.0);
         variable!(model, 0.0 <= x <= 3.0);
@@ -236,7 +232,7 @@ mod tests {
 
     #[test]
     fn symbolic_bound_sweep_updates_and_rebuilds_match_cold_solves() {
-        let model = Model::new("resident symbolic bounds");
+        let model = Model::untyped("resident symbolic bounds");
         param!(model, cap = 5.0);
         variable!(model, 0.0 <= x <= cap);
         objective!(model, Max, x);
@@ -261,7 +257,7 @@ mod tests {
     /// cold solve across the sweep.
     #[test]
     fn persistent_matches_cold_on_objective_sweep() {
-        let m = Model::new("pricing");
+        let m = Model::untyped("pricing");
         param!(m, p1 = 0.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -288,7 +284,7 @@ mod tests {
     /// the in-place update; results must still match the cold solve.
     #[test]
     fn persistent_matches_cold_on_rhs_sweep() {
-        let m = Model::new("capacity");
+        let m = Model::untyped("capacity");
         param!(m, cap = 100.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -310,7 +306,7 @@ mod tests {
     /// sparsity pattern: still the in-place path.
     #[test]
     fn persistent_matches_cold_on_matrix_coeff_sweep() {
-        let m = Model::new("coeff");
+        let m = Model::untyped("coeff");
         param!(m, a = 2.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -332,7 +328,7 @@ mod tests {
     /// the cold solve.
     #[test]
     fn persistent_rebuilds_on_structural_change() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
         variable!(m, 0.0 <= x <= 10.0);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, c, x + y == 5.0);
@@ -354,7 +350,7 @@ mod tests {
     /// a second-order cone in the layout.
     #[test]
     fn persistent_socp_objective_sweep() {
-        let m = Model::new("socp");
+        let m = Model::untyped("socp");
         param!(m, wt = 1.0);
         variable!(m, x);
         variable!(m, y);
@@ -378,7 +374,7 @@ mod tests {
     fn persistent_sparse_psd_rebuilds_after_chordal_update_rejection() {
         use clarabel::solver::DataUpdateError;
 
-        let m = Model::new("sparse PSD");
+        let m = Model::untyped("sparse PSD");
         variable!(m, t);
         param!(m, p = 1.0);
         let identity = SymmetricMatrix::from_upper_fn(8, |i, j| f64::from(u8::from(i == j)));
@@ -422,7 +418,7 @@ mod tests {
     fn persistent_sparse_psd_chordal_settings_preserve_duals_and_updates() {
         use crate::ClarabelChordalMerge::{CliqueGraph, None, ParentChild};
 
-        let m = Model::new("chordal settings");
+        let m = Model::untyped("chordal settings");
         variable!(m, t);
         param!(m, p = 1.0);
         let matrix = SymmetricMatrix::from_upper_fn(8, |i, j| -> Expr<'_, Affine> {
@@ -466,7 +462,7 @@ mod tests {
     #[cfg(feature = "sdp")]
     #[test]
     fn persistent_psd_coefficients_keep_native_updates_available_at_zero() {
-        let m = Model::new("PSD coefficient");
+        let m = Model::untyped("PSD coefficient");
         variable!(m, t);
         variable!(m, x);
         m.fix(x, 1.0).unwrap();
@@ -491,7 +487,7 @@ mod tests {
 
     #[test]
     fn persistent_reset_then_solve_ok() {
-        let m = Model::new("pricing");
+        let m = Model::untyped("pricing");
         param!(m, p1 = 0.0);
         variable!(m, x1 >= 0.0);
         variable!(m, x2 >= 0.0);
@@ -510,19 +506,19 @@ mod tests {
     }
 
     #[test]
-    fn persistent_unsupported_kind_returns_a_compatibility_report() {
-        let m = Model::new("milp");
+    fn persistent_unsupported_pair_returns_a_compatibility_report() {
+        let m = Model::untyped("milp");
         variable!(m, 0.0 <= x <= 5.0, Int);
         objective!(m, Min, x);
         let mut solver = Clarabel.persistent();
         let err = solver.solve(&m, &ClarabelOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::MILP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.requirement == oximo_solver::Requirement::pair::<oximo_core::SingleVariable, oximo_core::Integer>()))
         );
     }
     #[test]
     fn preflight_rejection_preserves_the_resident_model_and_update_path() {
-        let model = Model::new("retained resident");
+        let model = Model::untyped("retained resident");
         variable!(model, 1.0 <= x <= 3.0);
         objective!(model, Min, x);
 
@@ -531,7 +527,7 @@ mod tests {
         solver.solve(&model, &options).unwrap();
         assert!(solver.state.is_some());
 
-        let rejected = Model::new("unsupported resident replacement");
+        let rejected = Model::untyped("unsupported resident replacement");
         variable!(rejected, z, Integer);
         objective!(rejected, Min, z.square());
 

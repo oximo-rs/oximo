@@ -7,10 +7,10 @@
 //! surface instead, where POUNCE's finite differences cover what the oracle
 //! cannot fill exactly, and the Hessian is limited-memory L-BFGS.
 
+use oximo_core::ModelCore;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use oximo_core::Model;
 use oximo_solver::{DualStatus, SolverError};
 use pounce_rs::IpoptApplication;
 use pounce_rs::builder::{Nlp, NlpError, Problem};
@@ -49,7 +49,7 @@ impl BuilderOptions {
 
     pub(crate) fn run(
         &self,
-        model: &Model,
+        model: &ModelCore,
         oracle: &Oracle,
         prep: &Prepared,
         warm: Option<&WarmStart>,
@@ -62,12 +62,12 @@ const GENERATED_FBBT_TAPE_REJECTED: &str = "oximo-pounce: generated FBBT tape re
 
 // `Result` for signature parity with the exact path, which can fail to build.
 #[expect(clippy::unnecessary_wraps)]
-pub(crate) fn build(model: &Model) -> Result<Oracle, SolverError> {
+pub(crate) fn build(model: &ModelCore) -> Result<Oracle, SolverError> {
     Ok(Rc::new(RefCell::new(HybridOracle::new(model))))
 }
 
 pub(crate) fn build_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &oximo_solver::prepare::LoweringContext<'_>,
 ) -> Oracle {
     Rc::new(RefCell::new(HybridOracle::new_prepared(model, prepared)))
@@ -98,7 +98,7 @@ pub(crate) fn supports_resident(oracle: &Oracle) -> bool {
 /// Solve on the exact `TNLP` path when the whole model is closed-form,
 /// otherwise through POUNCE's builder.
 pub(crate) fn run(
-    model: &Model,
+    model: &ModelCore,
     oracle: &Oracle,
     prep: &Prepared,
     opts: &PounceOptions,
@@ -154,7 +154,7 @@ impl Problem for OximoProblem {
 }
 
 fn run_builder(
-    model: &Model,
+    model: &ModelCore,
     oracle: &Oracle,
     prep: &Prepared,
     opts: &PounceOptions,
@@ -305,7 +305,7 @@ mod snapshot_tests {
 
     #[test]
     fn unchanged_reuse_refreshes_shared_oracle_parameters_without_reclassification() {
-        let m = Model::new("oracle snapshot");
+        let m = Model::untyped("oracle snapshot");
 
         param!(m, unused = 1.0);
         variable!(m, x);

@@ -7,12 +7,12 @@ use oximo_core::prelude::*;
 use oximo_solver::{PersistentSolver, Solver, TerminationStatus};
 
 fn model(n: usize, dense: bool) -> Model {
-    let model = Model::new("eigenvalue benchmark");
+    let model = Model::untyped("eigenvalue benchmark");
     variable!(model, t);
     param!(model, p = 1.0);
-    let matrix = SymmetricMatrix::from_upper_fn(n, |i, j| {
+    let matrix = SymmetricMatrix::from_upper_fn(n, |i, j| -> Expr<'_, Affine> {
         if i == j {
-            t
+            t.into()
         } else {
             let coefficient = if dense {
                 1.0 / f64::from(u32::try_from(j - i + 1).unwrap())

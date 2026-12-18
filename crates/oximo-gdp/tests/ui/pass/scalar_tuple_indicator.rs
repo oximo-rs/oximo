@@ -1,7 +1,7 @@
 use oximo_gdp::prelude::*;
 
 fn main() {
-    let model = Model::new("scalar tuple indicators");
+    let model = Model::untyped("scalar tuple indicators");
     variable!(model, 0.0 <= x[i in 0..2, j in 0..2] <= 10.0);
     boolean_variable!(model, selected[i in 0..2, j in 0..2]);
     param!(model, lower = 0.5);

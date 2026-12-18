@@ -11,12 +11,13 @@
 use oximo::prelude::*;
 
 fn check<S: Solver>(solver: &mut S, options: &S::Options) {
-    let m = Model::new("unsupported PSD");
+    let m = Model::untyped("unsupported PSD");
     variable!(m, x);
     let cone = psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [x]));
     objective!(m, Min, x.exp());
-    assert_eq!(m.kind(), ModelKind::NLP);
-    let expected = Requirement::Constraint(oximo::ConstraintSignature::of::<
+    assert!(m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
+    let expected = Requirement::Pair(oximo::PairSignature::of::<
         oximo::core::SymmetricAffineData,
         PositiveSemidefiniteCone,
     >());

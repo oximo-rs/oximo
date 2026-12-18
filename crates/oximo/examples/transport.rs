@@ -14,7 +14,7 @@ use oximo::prelude::*;
 use oximo::solvers::Highs;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let m = Model::new("transport");
+    let m = Model::<Highs>::new("transport");
 
     variable!(m, x >= 0.0);
     variable!(m, 0.0 <= y <= 4.0);

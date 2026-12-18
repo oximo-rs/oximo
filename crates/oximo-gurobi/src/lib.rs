@@ -17,75 +17,51 @@ pub use options::{GurobiOptions, GurobiPresolve};
 pub use persistent::GurobiPersistent;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
+use oximo_core::ModelCore;
 use oximo_solver::{
-    ExpressionOperator, Iis, InfeasibilityDiagnosis, MODEL_KINDS, PersistentSolver, Solver,
-    SolverError, SolverProfile, SolverResult,
+    Iis, InfeasibilityDiagnosis, PersistentSolver, Solver, SolverError, SolverProfile, SolverResult,
 };
-use std::{borrow::Cow, sync::LazyLock};
+use std::borrow::Cow;
 
-/// Gurobi solver handle.
-///
-/// [`Solver::solve`] builds a fresh Gurobi model for each call. For repeated solves
-/// of one model (parameter sweeps, sensitivity studies, rolling horizons), build a
-/// resident handle with [`Gurobi::persistent`](PersistentSolver::persistent).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Gurobi;
+oximo_solver::profile! {
+    /// Gurobi solver handle.
+    ///
+    /// [`Solver::solve`] builds a fresh Gurobi model for each call. For repeated solves
+    /// of one model (parameter sweeps, sensitivity studies, rolling horizons), build a
+    /// resident handle with [`Gurobi::persistent`](PersistentSolver::persistent).
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct Gurobi;
 
-/// Display name for this backend; the single source for both [`Solver::name`]
-/// and the `solver_name` stamped on every [`SolverResult`].
-pub(crate) const NAME: &str = "Gurobi";
-
-/// Gurobi handles every kind oximo classifies: linear, quadratic objectives
-/// and constraints, second-order cones (lowered to quadratic rows), and
-/// general nonlinear expressions.
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(
-        kind,
-        ModelKind::LP
-            | ModelKind::MILP
-            | ModelKind::QP
-            | ModelKind::MIQP
-            | ModelKind::QCP
-            | ModelKind::MIQCP
-            | ModelKind::SOCP
-            | ModelKind::MISOCP
-            | ModelKind::NLP
-            | ModelKind::MINLP
-    )
-}
-
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Nonlinear, Quadratic};
-    use oximo_solver::VariableDomain::{Binary, Integer, Real, SemiContinuous, SemiInteger};
-
-    SolverProfile::new(NAME)
-        .with_scalar_constraints([Linear, Quadratic, Nonlinear])
-        .with_scalar_objectives([Linear, Quadratic, Nonlinear])
-        .with_soc(true)
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| supported(*kind)))
-        .with_domains([Real, Integer, Binary, SemiContinuous, SemiInteger])
-        .with_operators(
-            ExpressionOperator::ALL.iter().copied().filter(|operator| supports_operator(*operator)),
-        )
-        .with_sos([oximo_core::SosType::Sos1, oximo_core::SosType::Sos2])
-        .with_indicators(true)
+    name = "Gurobi";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary, SemiContinuous, SemiInteger] => native;
+    Indicator in [IndicatorSet] => native;
+    VariableVector in [Sos1, Sos2] => native;
+    operators = all except [
+        Unary(Cbrt), Unary(Expm1), Unary(Log1p), Unary(Asin), Unary(Acos), Unary(Atan),
+        Unary(Sinh), Unary(Cosh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2,
+    ];
 }
 
 impl Solver for Gurobi {
     type Options = GurobiOptions;
 
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
-    fn solve(&mut self, model: &Model, opts: &GurobiOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &GurobiOptions,
+    ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts)
     }
 }
@@ -98,7 +74,7 @@ impl Gurobi {
     /// optimization failures.
     pub fn solve_with_callback<F>(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
         callback: &mut F,
     ) -> Result<SolverResult, SolverError>
@@ -115,7 +91,7 @@ impl Gurobi {
     /// optimization failures.
     pub fn solve_with_callback_filtered<F>(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         opts: &GurobiOptions,
         callback: &mut F,
         locations: impl Into<CallbackMask>,
@@ -127,6 +103,11 @@ impl Gurobi {
     }
 }
 
+/// A model typed for [`Gurobi`] may be solved by its persistent handle.
+impl oximo_core::target::SolverHandle for GurobiPersistent {
+    type Base = Gurobi;
+}
+
 impl PersistentSolver for Gurobi {
     type Handle = GurobiPersistent;
 
@@ -136,21 +117,12 @@ impl PersistentSolver for Gurobi {
 }
 
 impl InfeasibilityDiagnosis for Gurobi {
-    fn compute_iis(&mut self, model: &Model, opts: &GurobiOptions) -> Result<Iis, SolverError> {
+    fn compute_iis(&mut self, model: &ModelCore, opts: &GurobiOptions) -> Result<Iis, SolverError> {
         translate::compute_iis(model, opts)
     }
 }
 
-/// Translation and preflight share this vocabulary declaration.
+/// Translation and preflight share the profile's operator declaration.
 pub(crate) fn supports_operator(operator: oximo_solver::ExpressionOperator) -> bool {
-    use oximo_expr::UnaryOp::{Abs, Cos, Exp, Exp2, Log, Log2, Log10, Neg, Sin, Sqrt, Tan, Tanh};
-    use oximo_solver::ExpressionOperator::{Atan2, Unary};
-    match operator {
-        Unary(op) => matches!(
-            op,
-            Neg | Abs | Sqrt | Exp | Exp2 | Log | Log2 | Log10 | Sin | Cos | Tan | Tanh
-        ),
-        Atan2 => false,
-        _ => true,
-    }
+    Gurobi::static_profile().supports_operator(operator)
 }

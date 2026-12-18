@@ -53,7 +53,7 @@
 //! ```
 //! use oximo_core::prelude::*;
 //!
-//! let model = Model::new("matrix shift");
+//! let model = Model::untyped("matrix shift");
 //! let x = model.add_symmetric_variable("X", 2);
 //! variable!(model, t);
 //! let identity = SymmetricMatrix::<f64>::identity(2);

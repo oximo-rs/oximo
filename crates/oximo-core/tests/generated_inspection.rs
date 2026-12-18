@@ -2,7 +2,7 @@ use oximo_core::prelude::*;
 
 #[test]
 fn sos_inspection_excludes_source_entries_and_preserves_report_order() {
-    let model = Model::new("SOS inspection");
+    let model = Model::untyped("SOS inspection");
 
     variable!(model, 0.0 <= x <= 2.0);
     variable!(model, 0.0 <= y <= 3.0);
@@ -29,7 +29,7 @@ fn sos_inspection_excludes_source_entries_and_preserves_report_order() {
 
 #[test]
 fn trivial_sos_inspection_is_empty() {
-    let model = Model::new("trivial SOS inspection");
+    let model = Model::untyped("trivial SOS inspection");
 
     variable!(model, 0.0 <= x <= 2.0);
     constraint!(model, x <= 1.0);
@@ -41,7 +41,7 @@ fn trivial_sos_inspection_is_empty() {
 
 #[test]
 fn sos_inspection_accepts_an_id_preserving_copy() {
-    let model = Model::new("copied SOS inspection");
+    let model = Model::untyped("copied SOS inspection");
 
     variable!(model, 0.0 <= x <= 2.0);
     variable!(model, 0.0 <= y <= 3.0);
@@ -58,7 +58,7 @@ fn sos_inspection_accepts_an_id_preserving_copy() {
 #[test]
 #[should_panic(expected = "unknown generated variable ID")]
 fn sos_inspection_rejects_an_unregistered_variable() {
-    let model = Model::new("missing generated variable");
+    let model = Model::untyped("missing generated variable");
 
     let report = SosReformulationArtifacts {
         source: SosConstraintId(0),

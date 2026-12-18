@@ -1,10 +1,11 @@
+use oximo_core::ModelCore;
 use oximo_core::{PsdConstraintHandle, PsdConstraintId, SymmetricMatrix};
 use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::SolutionValues;
 use oximo_core::{
-    ConstraintHandle, ConstraintId, IndexKeyRef, IndexedVar, LookupKey, Model, ModelId,
+    ConstraintHandle, ConstraintId, IndexKeyRef, IndexedVar, LookupKey, ModelId,
     ModelMismatchError, SocConstraintId, VarId,
 };
 
@@ -46,7 +47,7 @@ impl Default for SolutionPoint {
 
 impl SolutionPoint {
     /// Capture model identity and parameters for a supplied primal point.
-    pub fn new(model: &Model, primal: SolutionValues<VarId>, objective: Option<f64>) -> Self {
+    pub fn new(model: &ModelCore, primal: SolutionValues<VarId>, objective: Option<f64>) -> Self {
         Self {
             model_id: model.id(),
             primal,
@@ -309,7 +310,7 @@ fn evaluate_at(
 
 fn evaluate_constraint_at(
     point: &SolutionPoint,
-    model: &Model,
+    model: &ModelCore,
     handle: ConstraintHandle,
     current_parameters: bool,
 ) -> Option<ConstraintEvaluation> {
@@ -329,7 +330,7 @@ fn evaluate_constraint_at(
 
 fn evaluate_soc_at(
     point: &SolutionPoint,
-    model: &Model,
+    model: &ModelCore,
     id: SocConstraintId,
     current_parameters: bool,
 ) -> Option<SocEvaluation> {
@@ -441,7 +442,7 @@ impl SolverResult {
     /// Capture this before solving or use the same arena snapshot as translation.
     /// Use `result.dual.insert(id, value)` or `extend` for growing result assembly.
     #[inline]
-    pub fn for_model(model: &Model) -> Self {
+    pub fn for_model(model: &ModelCore) -> Self {
         Self::empty(model.id(), model.arena().parameter_snapshot())
             .with_semantic_dual_defaults(model)
     }
@@ -452,13 +453,13 @@ impl SolverResult {
     /// # Panics
     /// Panics if `model` does not own this result.
     #[inline]
-    pub fn with_semantic_dual_defaults(self, model: &Model) -> Self {
+    pub fn with_semantic_dual_defaults(self, model: &ModelCore) -> Self {
         self.with_semantic_dual_defaults_filtered(model, |_| true)
     }
 
     pub(crate) fn with_semantic_dual_defaults_filtered(
         mut self,
-        model: &Model,
+        model: &ModelCore,
         mut include: impl FnMut(oximo_core::SemanticConstraintId) -> bool,
     ) -> Self {
         assert_eq!(self.model_id, model.id(), "dual provenance belongs to a different model");
@@ -587,7 +588,7 @@ impl SolverResult {
     /// does not belong to this result's model.
     pub fn constraint_evaluation<F, S>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: ConstraintHandle<F, S>,
     ) -> Result<Option<ConstraintEvaluation>, ModelMismatchError> {
         self.constraint_evaluation_at(model, constraint, 0)
@@ -601,7 +602,7 @@ impl SolverResult {
     /// does not belong to this result's model.
     pub fn constraint_evaluation_at<F, S>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: ConstraintHandle<F, S>,
         solution_index: usize,
     ) -> Result<Option<ConstraintEvaluation>, ModelMismatchError> {
@@ -614,7 +615,7 @@ impl SolverResult {
     /// Returns [`ModelMismatchError`] for a foreign model, constraint, or point.
     pub fn constraint_evaluation_with_current_parameters<F, S>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: ConstraintHandle<F, S>,
     ) -> Result<Option<ConstraintEvaluation>, ModelMismatchError> {
         self.constraint_evaluation_at_with_current_parameters(model, constraint, 0)
@@ -626,7 +627,7 @@ impl SolverResult {
     /// Returns [`ModelMismatchError`] for a foreign model, constraint, or point.
     pub fn constraint_evaluation_at_with_current_parameters<F, S>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: ConstraintHandle<F, S>,
         solution_index: usize,
     ) -> Result<Option<ConstraintEvaluation>, ModelMismatchError> {
@@ -635,7 +636,7 @@ impl SolverResult {
 
     fn constraint_evaluation_using_parameters<F, S>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: ConstraintHandle<F, S>,
         solution_index: usize,
         current_parameters: bool,
@@ -661,7 +662,7 @@ impl SolverResult {
     /// does not belong to this result's model.
     pub fn soc_evaluation<S: oximo_core::SocSet>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: SocHandleOf<S>,
     ) -> Result<Option<SocEvaluation>, ModelMismatchError> {
         self.soc_evaluation_at(model, constraint, 0)
@@ -676,7 +677,7 @@ impl SolverResult {
     /// does not belong to this result's model.
     pub fn soc_evaluation_at<S: oximo_core::SocSet>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: SocHandleOf<S>,
         solution_index: usize,
     ) -> Result<Option<SocEvaluation>, ModelMismatchError> {
@@ -689,7 +690,7 @@ impl SolverResult {
     /// Returns [`ModelMismatchError`] for a foreign model, constraint, or point.
     pub fn soc_evaluation_with_current_parameters<S: oximo_core::SocSet>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: SocHandleOf<S>,
     ) -> Result<Option<SocEvaluation>, ModelMismatchError> {
         self.soc_evaluation_at_with_current_parameters(model, constraint, 0)
@@ -701,7 +702,7 @@ impl SolverResult {
     /// Returns [`ModelMismatchError`] for a foreign model, constraint, or point.
     pub fn soc_evaluation_at_with_current_parameters<S: oximo_core::SocSet>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: SocHandleOf<S>,
         solution_index: usize,
     ) -> Result<Option<SocEvaluation>, ModelMismatchError> {
@@ -710,7 +711,7 @@ impl SolverResult {
 
     fn soc_evaluation_using_parameters<S: oximo_core::SocSet>(
         &self,
-        model: &Model,
+        model: &ModelCore,
         constraint: SocHandleOf<S>,
         solution_index: usize,
         current_parameters: bool,
@@ -873,7 +874,10 @@ impl SolverResult {
     ///
     /// Returns [`ModelMismatchError`] if `model` or the best solution point
     /// does not belong to this result's model.
-    pub fn report<'a>(&'a self, model: &'a Model) -> Result<ModelReport<'a>, ModelMismatchError> {
+    pub fn report<'a>(
+        &'a self,
+        model: &'a ModelCore,
+    ) -> Result<ModelReport<'a>, ModelMismatchError> {
         ensure_model_id(self.model_id, model.id())?;
         if let Some(point) = self.best() {
             ensure_model_id(self.model_id, point.model_id)?;
@@ -887,7 +891,7 @@ impl SolverResult {
 #[derive(Debug)]
 pub struct ModelReport<'a> {
     result: &'a SolverResult,
-    model: &'a Model,
+    model: &'a ModelCore,
 }
 
 /// Format a value with up to six decimals, trimming trailing zeros so whole
@@ -913,10 +917,11 @@ impl std::fmt::Display for ModelReport<'_> {
         let objective = m.semantic_objective();
 
         if let Some(objective) = objective.as_ref() {
-            writeln!(f, "  model      : {}  ({}, {})", m.name, m.kind(), objective.sense)?;
+            writeln!(f, "  model      : {}  ({})", m.name, objective.sense)?;
         } else {
-            writeln!(f, "  model      : {}  ({}, no objective)", m.name, m.kind())?;
+            writeln!(f, "  model      : {}  (no objective)", m.name)?;
         }
+        writeln!(f, "  structure  : {}", m.signature())?;
         writeln!(f, "  termination: {:?}", r.termination)?;
         writeln!(f, "  primal     : {:?}", r.primal_status)?;
         writeln!(f, "  dual       : {:?}", r.dual_status)?;
@@ -1005,7 +1010,7 @@ impl std::fmt::Display for ModelReport<'_> {
 
 fn write_constraint_duals(
     f: &mut std::fmt::Formatter<'_>,
-    m: &Model,
+    m: &ModelCore,
     r: &SolverResult,
 ) -> std::fmt::Result {
     if !r.dual.is_empty() || !r.semantic_dual.is_empty() {
@@ -1033,6 +1038,7 @@ fn write_constraint_duals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oximo_core::Model;
 
     #[test]
     fn empty_result_has_no_solution() {
@@ -1053,7 +1059,7 @@ mod tests {
     fn value_of_evaluates_linear_quadratic_nonlinear_and_parameterized_expressions() {
         use oximo_core::{param, variable};
 
-        let m = Model::new("expressions");
+        let m = Model::untyped("expressions");
         param!(m, p = 2.0);
         variable!(m, x);
         variable!(m, y);
@@ -1079,7 +1085,7 @@ mod tests {
     fn indexed_queries_accept_owned_and_borrowed_keys() {
         use oximo_core::{IndexKey, Set, variable};
 
-        let m = Model::new("indexed");
+        let m = Model::untyped("indexed");
         let cities = Set::strings(["nyc", "a_city_name_longer_than_twenty_three"]);
         variable!(m, flow[c in cities]);
 
@@ -1113,9 +1119,9 @@ mod tests {
     fn expression_queries_reject_foreign_models_with_colliding_variable_ids() {
         use oximo_core::variable;
 
-        let source = Model::new("source");
+        let source = Model::untyped("source");
         variable!(source, x);
-        let foreign = Model::new("foreign");
+        let foreign = Model::untyped("foreign");
         variable!(foreign, y);
         assert_eq!(x.var_id(), y.var_id());
 
@@ -1143,13 +1149,13 @@ mod tests {
     fn constraint_queries_reject_foreign_handles_with_colliding_ids() {
         use oximo_core::{constraint, soc_constraint, variable};
 
-        let source = Model::new("source");
+        let source = Model::untyped("source");
         variable!(source, x);
         variable!(source, t);
         let source_row = constraint!(source, row, x <= 1.0);
         let source_cone = soc_constraint!(source, cone, [x] <= t);
 
-        let foreign = Model::new("foreign");
+        let foreign = Model::untyped("foreign");
         variable!(foreign, y);
         variable!(foreign, u);
         let foreign_row = constraint!(foreign, row, y <= 2.0);
@@ -1180,7 +1186,7 @@ mod tests {
     fn algebraic_constraint_evaluations_cover_all_bound_shapes_and_solution_indices() {
         use oximo_core::{constraint, variable};
 
-        let m = Model::new("constraint evaluation");
+        let m = Model::untyped("constraint evaluation");
         variable!(m, x);
         let equality = constraint!(m, equality, x == 2.0);
         let lower = constraint!(m, lower, x >= 1.0);
@@ -1240,7 +1246,7 @@ mod tests {
     fn soc_evaluation_reports_norm_slack_and_violation() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("soc evaluation");
+        let m = Model::untyped("soc evaluation");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t);
@@ -1287,7 +1293,7 @@ mod tests {
     fn soc_evaluation_avoids_avoidable_overflow_and_underflow() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("soc scaling");
+        let m = Model::untyped("soc scaling");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t);
@@ -1353,7 +1359,7 @@ mod tests {
     fn rotated_soc_evaluation_reports_head_and_standard_rewrite() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("rotated soc evaluation");
+        let m = Model::untyped("rotated soc evaluation");
         variable!(m, x);
         variable!(m, u);
         variable!(m, v);
@@ -1398,7 +1404,7 @@ mod tests {
     fn rotated_soc_slack_stays_finite_for_large_heads() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("rotated soc scaling");
+        let m = Model::untyped("rotated soc scaling");
         variable!(m, x);
         variable!(m, u);
         variable!(m, v);
@@ -1433,7 +1439,7 @@ mod tests {
     fn soc_norm_propagates_nan_components() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("soc undefined component");
+        let m = Model::untyped("soc undefined component");
         variable!(m, x);
         variable!(m, t);
         let cone = soc_constraint!(m, cone, [x] <= t);
@@ -1461,7 +1467,7 @@ mod tests {
     fn soc_norm_preserves_infinities_without_hiding_nan() {
         use oximo_core::{soc_constraint, variable};
 
-        let m = Model::new("soc undefined components");
+        let m = Model::untyped("soc undefined components");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t);
@@ -1521,7 +1527,7 @@ mod tests {
     fn report_renders_sections() {
         use oximo_core::{constraint, objective, variable};
 
-        let m = Model::new("toy");
+        let m = Model::untyped("toy");
         variable!(m, x >= 0.0);
         let c = constraint!(m, c, x <= 5.0);
         objective!(m, Max, x);
@@ -1556,7 +1562,8 @@ mod tests {
         assert!(out.contains("raw status : native optimal"), "{out}");
         assert!(out.contains("nodes      : 7"), "{out}");
         assert!(out.contains("objective  : 5"), "{out}");
-        assert!(out.contains("(LP, maximize)"), "{out}");
+        assert!(out.contains("model      : toy  (maximize)"), "{out}");
+        assert!(out.contains("structure  : affine objective"), "{out}");
         assert!(out.contains("x = 5"), "{out}");
         assert!(out.contains("dual = 1"), "{out}");
     }
@@ -1565,7 +1572,7 @@ mod tests {
     fn report_keeps_algebraic_duals_paired_when_skipping_soc_rows() {
         use oximo_core::{constraint, objective, variable};
 
-        let m = Model::new("mixed");
+        let m = Model::untyped("mixed");
         variable!(m, x >= 0.0);
         variable!(m, t >= 0.0);
         let first = constraint!(m, first, x <= 1.0);

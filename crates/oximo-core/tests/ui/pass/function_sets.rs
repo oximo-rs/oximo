@@ -1,6 +1,6 @@
 use oximo_core::prelude::*;
 fn main() {
-    let m = Model::new("valid");
+    let m = Model::untyped("valid");
     variable!(m, x);
     let a: ScalarAffineFunction = (x + 2.0).into_function();
     let q: ScalarQuadraticFunction = (x * x).into_function();

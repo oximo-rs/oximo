@@ -6,7 +6,7 @@ use oximo_expr::{ModelId, render_expr};
 use smol_str::SmolStr;
 
 use super::fmt_num;
-use crate::Model;
+use crate::ModelCore;
 use crate::gdp::{
     BooleanId, Cardinality, DisjunctConstraintId, DisjunctSocConstraintId, DisjunctState,
     DisjunctionId, DisjunctionKind, GdpHullQuadraticFallback, LogicalConstraintId, LogicalExpr,
@@ -17,26 +17,26 @@ use crate::var::var_name;
 /// Displays a Boolean decision, its binary counterpart, parent, and state.
 #[derive(Debug)]
 pub struct BooleanDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: BooleanId,
 }
 
 /// Displays a named conditional algebraic row with its indicator and state.
 #[derive(Debug)]
 pub struct DisjunctConstraintDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: DisjunctConstraintId,
 }
 
 /// Displays a quadratic Hull fallback using its source row's name.
 #[derive(Debug)]
 pub struct GdpHullQuadraticFallbackDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     fallback: &'a GdpHullQuadraticFallback,
 }
 
 impl<'a> GdpHullQuadraticFallbackDisplay<'a> {
-    pub(crate) const fn new(model: &'a Model, fallback: &'a GdpHullQuadraticFallback) -> Self {
+    pub(crate) const fn new(model: &'a ModelCore, fallback: &'a GdpHullQuadraticFallback) -> Self {
         Self { model, fallback }
     }
 }
@@ -44,21 +44,21 @@ impl<'a> GdpHullQuadraticFallbackDisplay<'a> {
 /// Displays a named conditional cone with its indicator and state.
 #[derive(Debug)]
 pub struct DisjunctSocConstraintDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: DisjunctSocConstraintId,
 }
 
 /// Displays a disjunction's selection rule, branches, parent, and state.
 #[derive(Debug)]
 pub struct DisjunctionDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: DisjunctionId,
 }
 
 /// Displays a named logical assertion with its parent guard and state.
 #[derive(Debug)]
 pub struct LogicalConstraintDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: LogicalConstraintId,
 }
 
@@ -66,17 +66,17 @@ pub struct LogicalConstraintDisplay<'a> {
 /// Formatting rejects leaves belonging to another model.
 #[derive(Debug)]
 pub struct LogicalExprDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     expression: &'a LogicalExpr,
 }
 
 /// Displays the model's GDP source representation, including consumed sources.
 #[derive(Debug)]
 pub struct GdpDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
 }
 
-impl Model {
+impl ModelCore {
     /// Display a Boolean decision, resolving its binary counterpart and parent.
     #[must_use]
     pub fn display_boolean(&self, id: impl Into<BooleanId>) -> BooleanDisplay<'_> {
@@ -259,7 +259,7 @@ impl fmt::Display for LogicalExprDisplay<'_> {
 
 impl fmt::Display for LogicalExpr {
     /// Format without a model, identifying Boolean leaves as `boolean[index]`.
-    /// Use [`Model::display_logical_expr`] to resolve Boolean names.
+    /// Use [`Model::display_logical_expr`](crate::ModelCore::display_logical_expr) to resolve Boolean names.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_logical_expr(f, self, |id, _| format!("boolean[{}]", id.index()).into())
     }

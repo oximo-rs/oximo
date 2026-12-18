@@ -17,6 +17,7 @@
 //! - IBM, "Quadratic terms in LP file format." <https://www.ibm.com/docs/en/icos/22.1.2?topic=representation-quadratic-terms-in-lp-file-format>
 //! - IBM, "Constraints in LP file format." <https://www.ibm.com/docs/en/icos/22.1.0?topic=representation-constraints-in-lp-file-format>
 
+use oximo_core::ModelCore;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -385,7 +386,11 @@ fn degree(a: &Ast) -> u32 {
     }
 }
 
-fn lower<'a>(m: &'a Model, vars: &HashMap<String, Expr<'a>>, a: Ast) -> Result<Expr<'a>, IoError> {
+fn lower<'a>(
+    m: &'a ModelCore,
+    vars: &HashMap<String, Expr<'a>>,
+    a: Ast,
+) -> Result<Expr<'a>, IoError> {
     match a {
         Ast::Const(x) => Ok(m.__constant(x).as_dynamic()),
         Ast::Var(v) => {
@@ -776,7 +781,7 @@ fn build_model(
     for name in &p.vars {
         validate_lp_variable_name(name)?;
     }
-    let m = Model::new(model_name);
+    let m = Model::untyped(model_name);
     let mut vars = HashMap::new();
     for var_name in &p.vars {
         let declared = p.bounds.get(var_name);
@@ -1162,7 +1167,7 @@ fn parse_bound(line: &str, line_no: usize, p: &mut ParsedLp) -> Result<(), IoErr
 /// Returns [`IoError`] on I/O failure, nonlinear/conic constructs, or
 /// [`IoError::NoObjective`] when the model declares no objective at all
 #[expect(clippy::too_many_lines)]
-pub fn write_lp<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
+pub fn write_lp<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError> {
     model.ensure_gdp_reformulated().map_err(|_| IoError::UnreformulatedGdp)?;
 
     if model.has_active_psd_constraints() {
@@ -1398,7 +1403,7 @@ pub fn write_lp<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
 /// # Panics
 ///
 /// Panics if the writer's internal buffer is not valid UTF-8
-pub fn to_lp_string(model: &Model) -> Result<String, IoError> {
+pub fn to_lp_string(model: &ModelCore) -> Result<String, IoError> {
     let mut buf = Vec::new();
     write_lp(model, &mut buf)?;
     Ok(String::from_utf8(buf).expect("LP writer emits ASCII"))

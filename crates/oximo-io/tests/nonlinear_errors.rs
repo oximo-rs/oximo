@@ -5,7 +5,7 @@ use oximo_core::prelude::*;
 use oximo_io::{IoError, to_lp_string, to_mps_string};
 
 fn bilinear_model() -> Model {
-    let m = Model::new("bilinear");
+    let m = Model::untyped("bilinear");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, x + y);
@@ -14,7 +14,7 @@ fn bilinear_model() -> Model {
 }
 
 fn nonlinear_objective_model() -> Model {
-    let m = Model::new("nlobj");
+    let m = Model::untyped("nlobj");
     variable!(m, theta);
     objective!(m, Min, theta.sin());
     constraint!(m, c0, theta >= 0.0);
@@ -22,7 +22,7 @@ fn nonlinear_objective_model() -> Model {
 }
 
 fn nonlinear_constraint_model() -> Model {
-    let m = Model::new("nlcon");
+    let m = Model::untyped("nlcon");
     variable!(m, theta);
     objective!(m, Min, theta);
     constraint!(m, capacity, theta.sin() <= 1.0);
@@ -72,7 +72,7 @@ fn mps_writes_quadratic_constraint() {
 
 #[test]
 fn lp_writes_quadratic_objective_in_cplex_brackets() {
-    let m = Model::new("qp");
+    let m = Model::untyped("qp");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, x.powi(2) + 2.0 * x * y + 3.0 * y);
@@ -82,7 +82,7 @@ fn lp_writes_quadratic_objective_in_cplex_brackets() {
 
 #[test]
 fn lp_writes_quadratic_constraint_without_objective_scaling() {
-    let m = Model::new("qcp");
+    let m = Model::untyped("qcp");
     variable!(m, x);
     variable!(m, y);
     constraint!(m, q, x.powi(2) + 2.0 * x * y <= 5.0);
@@ -93,7 +93,7 @@ fn lp_writes_quadratic_constraint_without_objective_scaling() {
 
 #[test]
 fn lp_writes_negative_objective_constant_with_a_sign() {
-    let m = Model::new("constant");
+    let m = Model::untyped("constant");
     variable!(m, x);
     objective!(m, Min, x - 4.0);
     let lp = to_lp_string(&m).expect("objective constant should export");

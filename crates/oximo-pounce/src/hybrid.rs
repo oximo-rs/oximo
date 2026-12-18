@@ -17,7 +17,9 @@ use oximo_autodiff::slot::{
 };
 use oximo_autodiff::sparsity::hessian_lagrangian_structure;
 use oximo_autodiff::{FunctionSlot, SlotKind};
-use oximo_core::{Model, ModelKind};
+use oximo_core::ModelCore;
+
+use crate::options::Structure;
 use oximo_expr::ExprId;
 use rayon::prelude::*;
 
@@ -29,10 +31,10 @@ use crate::tnlp::DerivativeOracle;
 const PAR_CLASSIFY_THRESHOLD: usize = 32;
 const PAR_QCP_CLASSIFY_THRESHOLD: usize = 128;
 
-fn should_parallelize_classification(kind: ModelKind, len: usize) -> bool {
-    let large_enough = match kind {
-        ModelKind::NLP => len >= PAR_CLASSIFY_THRESHOLD,
-        ModelKind::QCP => len >= PAR_QCP_CLASSIFY_THRESHOLD,
+fn should_parallelize_classification(structure: Option<Structure>, len: usize) -> bool {
+    let large_enough = match structure {
+        Some(Structure::Nlp) => len >= PAR_CLASSIFY_THRESHOLD,
+        Some(Structure::Qcp) => len >= PAR_QCP_CLASSIFY_THRESHOLD,
         _ => false,
     };
     large_enough && rayon::current_num_threads() > 1
@@ -132,32 +134,34 @@ pub(crate) struct HybridOracle {
 }
 
 impl HybridOracle {
-    pub(crate) fn new(model: &Model) -> Self {
-        let parallel =
-            should_parallelize_classification(model.kind(), model.constraints().algebraic().len());
+    pub(crate) fn new(model: &ModelCore) -> Self {
+        let parallel = should_parallelize_classification(
+            Structure::of(model.signature()),
+            model.constraints().algebraic().len(),
+        );
         Self::new_with(model, parallel)
     }
 
-    fn new_with(model: &Model, parallel: bool) -> Self {
+    fn new_with(model: &ModelCore, parallel: bool) -> Self {
         let arena = model.arena();
         Self::new_at(model, &arena, parallel)
     }
 
     pub(crate) fn new_prepared(
-        model: &Model,
+        model: &ModelCore,
         prepared: &oximo_solver::prepare::LoweringContext<'_>,
     ) -> Self {
         Self::new_at(
             model,
             prepared.arena(),
             should_parallelize_classification(
-                prepared.kind(),
+                Structure::of(prepared.signature()),
                 prepared.constraints().algebraic().len(),
             ),
         )
     }
 
-    fn new_at(model: &Model, arena: &oximo_expr::ExprArena, parallel: bool) -> Self {
+    fn new_at(model: &ModelCore, arena: &oximo_expr::ExprArena, parallel: bool) -> Self {
         let obj_expr = model.objective().as_ref().map(|o| o.expr);
         let obj = obj_expr.map_or_else(FunctionSlot::zero, |e| FunctionSlot::classify(arena, e));
         let con_exprs: Vec<ExprId> =
@@ -188,7 +192,7 @@ impl HybridOracle {
     /// Whether `model` has the same variables and the same objective/constraint
     /// expressions this oracle was built from, so a [`Self::refresh`] suffices.
     #[cfg(test)]
-    pub(crate) fn matches(&self, model: &Model) -> bool {
+    pub(crate) fn matches(&self, model: &ModelCore) -> bool {
         let model_constraints = model.constraints();
         let constraints = model_constraints.algebraic();
         self.n_vars == model.num_variables()
@@ -203,7 +207,7 @@ impl HybridOracle {
     /// linear/quadratic coefficients, so a params-only refresh
     /// would serve stale derivatives after `set_param`.
     #[cfg(test)]
-    pub(crate) fn refresh(&mut self, model: &Model) {
+    pub(crate) fn refresh(&mut self, model: &ModelCore) {
         let arena = model.arena();
         if let Some(e) = self.obj_expr {
             self.obj = self.obj.reclassify(&arena, e);
@@ -610,6 +614,7 @@ impl DerivativeOracle for HybridOracle {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
 
     use super::*;
@@ -627,7 +632,7 @@ pub mod benchmark_support {
 
     /// Exercise the production NLP routing and bound-snapshot path without
     /// constructing the derivative oracle or entering the optimizer.
-    pub fn prepare_nlp(model: &Model) -> usize {
+    pub fn prepare_nlp(model: &ModelCore) -> usize {
         let opts = crate::PounceOptions::default();
         let prepared = oximo_solver::prepare::LoweringContext::new(model).unwrap();
         assert_eq!(crate::convex::route(&prepared, &opts).unwrap(), crate::convex::Route::Nlp);
@@ -636,7 +641,7 @@ pub mod benchmark_support {
     }
 
     pub fn model(rows: usize, nonlinear: bool) -> Model {
-        let model = Model::new("pounce_bench");
+        let model = Model::untyped("pounce_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let z = model.__var("z").lb(-5.0).ub(5.0).build();
@@ -656,7 +661,7 @@ pub mod benchmark_support {
 
     pub fn jacobian_model(rows: usize, n_vars: usize) -> Model {
         assert!(n_vars >= 3);
-        let model = Model::new("pounce_jacobian_bench");
+        let model = Model::untyped("pounce_jacobian_bench");
         let vars: Vec<_> =
             (0..n_vars).map(|i| model.__var(format!("x{i}")).lb(-5.0).ub(5.0).build()).collect();
         model.__minimize(vars[0].powi(2));
@@ -670,7 +675,7 @@ pub mod benchmark_support {
         model
     }
 
-    pub fn classify(model: &Model, parallel: bool) -> usize {
+    pub fn classify(model: &ModelCore, parallel: bool) -> usize {
         let arena = model.arena();
         let exprs: Vec<ExprId> = model.constraints().algebraic().iter().map(|c| c.lhs).collect();
         let arena_ref = &*arena;
@@ -681,7 +686,7 @@ pub mod benchmark_support {
         }
     }
 
-    pub fn initialize(model: &Model, parallel: bool) -> (usize, usize, bool) {
+    pub fn initialize(model: &ModelCore, parallel: bool) -> (usize, usize, bool) {
         let oracle = HybridOracle::new_with(model, parallel);
         (oracle.jac_structure.len(), oracle.hess_structure.len(), oracle.exact_hessian)
     }
@@ -701,7 +706,7 @@ pub mod benchmark_support {
     }
 
     impl Oracle {
-        pub fn new(model: &Model) -> Self {
+        pub fn new(model: &ModelCore) -> Self {
             let inner = HybridOracle::new(model);
             let values = vec![0.0; inner.cons.len()];
             let sparse = vec![0.0; inner.jac_structure.len()];
@@ -815,7 +820,7 @@ mod tests {
 
     /// Mixed model: linear + quadratic + nonlinear slots in one oracle.
     fn mixed_model() -> Model {
-        let m = Model::new("mixed");
+        let m = Model::untyped("mixed");
         variable!(m, 0.5 <= x <= 5.0);
         variable!(m, 0.5 <= y <= 5.0);
         variable!(m, 0.5 <= z <= 5.0);
@@ -863,7 +868,7 @@ mod tests {
 
     #[test]
     fn search_derivatives_combine_sparse_differences_with_exact_rows() {
-        let model = Model::new("search derivatives");
+        let model = Model::untyped("search derivatives");
 
         param!(model, p = 2.0);
         variable!(model, x);
@@ -899,7 +904,7 @@ mod tests {
     #[test]
     fn search_derivatives_adapt_to_narrow_function_domains() {
         for scale in [1e6, 1e12] {
-            let model = Model::new("narrow derivative domains");
+            let model = Model::untyped("narrow derivative domains");
 
             variable!(model, x);
             objective!(model, Min, (scale * x).asin());
@@ -918,7 +923,7 @@ mod tests {
     #[test]
     fn search_derivatives_refine_probes_near_one_sided_domain_boundaries() {
         for scale in [1e6, 1e8, 1e12] {
-            let model = Model::new("logarithmic derivative domain");
+            let model = Model::untyped("logarithmic derivative domain");
 
             variable!(model, x);
             objective!(model, Min, (scale * x).ln().powi(2));
@@ -944,7 +949,7 @@ mod tests {
 
     #[test]
     fn search_derivatives_refine_one_sided_estimates_at_domain_boundaries() {
-        let model = Model::new("curved one-sided derivatives");
+        let model = Model::untyped("curved one-sided derivatives");
 
         variable!(model, x);
         objective!(model, Min, x.sqrt().sin().powi(2));
@@ -961,7 +966,7 @@ mod tests {
 
     #[test]
     fn search_derivatives_use_the_valid_side_at_domain_boundaries() {
-        let model = Model::new("one-sided derivatives");
+        let model = Model::untyped("one-sided derivatives");
 
         variable!(model, x);
         objective!(model, Min, x.sqrt().powi(2));
@@ -978,7 +983,7 @@ mod tests {
 
     #[test]
     fn search_derivatives_preserve_invalid_base_points() {
-        let model = Model::new("invalid derivative point");
+        let model = Model::untyped("invalid derivative point");
 
         variable!(model, x);
         objective!(model, Min, x.ln());
@@ -990,7 +995,7 @@ mod tests {
 
     #[test]
     fn search_derivatives_stop_without_a_representable_valid_probe() {
-        let model = Model::new("isolated valid point");
+        let model = Model::untyped("isolated valid point");
 
         variable!(model, x);
         objective!(model, Min, (-(x - 1.0).powi(2)).sqrt());
@@ -1002,7 +1007,7 @@ mod tests {
 
     #[test]
     fn closed_form_model_serves_exact_gradient_and_jacobian() {
-        let m = Model::new("closed_form");
+        let m = Model::untyped("closed_form");
 
         variable!(m, -5.0 <= x <= 5.0);
         variable!(m, -5.0 <= y <= 5.0);
@@ -1029,7 +1034,7 @@ mod tests {
 
     #[test]
     fn builder_hooks_fill_exact_closed_form_parts() {
-        let m = Model::new("nl_obj");
+        let m = Model::untyped("nl_obj");
 
         variable!(m, 0.5 <= x <= 5.0);
         variable!(m, 0.5 <= y <= 5.0);
@@ -1058,7 +1063,7 @@ mod tests {
 
     #[test]
     fn quadratic_model_serves_exact_constant_hessian() {
-        let m = Model::new("qp");
+        let m = Model::untyped("qp");
 
         variable!(m, -5.0 <= x <= 5.0);
         variable!(m, -5.0 <= y <= 5.0);
@@ -1082,7 +1087,7 @@ mod tests {
 
     #[test]
     fn subnormal_quadratics_preserve_diagonal_gradients_and_weighted_hessians() {
-        let model = Model::new("subnormal derivatives");
+        let model = Model::untyped("subnormal derivatives");
         variable!(model, x);
         let tiny = f64::from_bits(1);
         objective!(model, Min, tiny * x * x);
@@ -1102,7 +1107,7 @@ mod tests {
 
     #[test]
     fn large_polynomial_coefficients_have_finite_zero_gradients_and_scaled_hessians() {
-        let model = Model::new("large coefficient");
+        let model = Model::untyped("large coefficient");
         variable!(model, x);
         objective!(model, Min, 1e308 * x * x);
         constraint!(model, row, 1e308 * x * x <= 1.0);
@@ -1125,7 +1130,7 @@ mod tests {
 
     #[test]
     fn feasibility_objective_is_the_zero_slot() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
 
         variable!(m, 0.0 <= x <= 1.0);
         constraint!(m, half, x >= 0.5);
@@ -1141,7 +1146,7 @@ mod tests {
 
     #[test]
     fn refresh_reextracts_folded_parameters() {
-        let m = Model::new("fold");
+        let m = Model::untyped("fold");
 
         param!(m, w = 1.0);
         variable!(m, -5.0 <= x <= 5.0);
@@ -1170,7 +1175,7 @@ mod tests {
 
     #[test]
     fn refresh_rebuilds_jacobian_scatter_when_support_changes() {
-        let m = Model::new("scatter_refresh");
+        let m = Model::untyped("scatter_refresh");
 
         param!(m, w = 1.0);
         variable!(m, -5.0 <= x <= 5.0);
@@ -1202,7 +1207,7 @@ mod tests {
     }
 
     fn repeated_model(rows: usize, nonlinear: bool) -> Model {
-        let m = Model::new("repeated");
+        let m = Model::untyped("repeated");
 
         variable!(m, -5.0 <= x <= 5.0);
         variable!(m, -5.0 <= y <= 5.0);
@@ -1242,25 +1247,43 @@ mod tests {
     fn automatic_classification_respects_kind_pool_and_threshold() {
         let one = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         one.install(|| {
-            assert!(!should_parallelize_classification(ModelKind::NLP, PAR_CLASSIFY_THRESHOLD));
-            assert!(!should_parallelize_classification(ModelKind::QCP, PAR_QCP_CLASSIFY_THRESHOLD));
+            assert!(!should_parallelize_classification(
+                Some(Structure::Nlp),
+                PAR_CLASSIFY_THRESHOLD
+            ));
+            assert!(!should_parallelize_classification(
+                Some(Structure::Qcp),
+                PAR_QCP_CLASSIFY_THRESHOLD
+            ));
         });
         let many = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         many.install(|| {
-            assert!(!should_parallelize_classification(ModelKind::NLP, PAR_CLASSIFY_THRESHOLD - 1));
-            assert!(should_parallelize_classification(ModelKind::NLP, PAR_CLASSIFY_THRESHOLD));
             assert!(!should_parallelize_classification(
-                ModelKind::QCP,
+                Some(Structure::Nlp),
+                PAR_CLASSIFY_THRESHOLD - 1
+            ));
+            assert!(should_parallelize_classification(
+                Some(Structure::Nlp),
+                PAR_CLASSIFY_THRESHOLD
+            ));
+            assert!(!should_parallelize_classification(
+                Some(Structure::Qcp),
                 PAR_QCP_CLASSIFY_THRESHOLD - 1
             ));
-            assert!(should_parallelize_classification(ModelKind::QCP, PAR_QCP_CLASSIFY_THRESHOLD));
-            assert!(!should_parallelize_classification(ModelKind::QP, PAR_QCP_CLASSIFY_THRESHOLD));
+            assert!(should_parallelize_classification(
+                Some(Structure::Qcp),
+                PAR_QCP_CLASSIFY_THRESHOLD
+            ));
+            assert!(!should_parallelize_classification(
+                Some(Structure::Qp),
+                PAR_QCP_CLASSIFY_THRESHOLD
+            ));
         });
     }
     #[test]
     fn unsupported_selected_targets_require_rebuild() {
         use oximo_core::prelude::*;
-        let m = Model::new("unsupported derivative target");
+        let m = Model::untyped("unsupported derivative target");
 
         variable!(m, x);
         objective!(m, Min, x * x);

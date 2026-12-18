@@ -12,19 +12,47 @@ oximo-solver = "0.7.0"
 oximo-core   = "0.7.0"
 ```
 
-## `Solver` trait
+## Solving a model
+
+Every backend implements `Solver`. Build a model, pick a backend, and call
+`solve` with that backend's options:
 
 ```rust,ignore
-pub trait Solver {
-    type Options;
+use oximo::prelude::*;
+use oximo::solvers::Highs;
 
-    fn name(&self) -> &str;
-    fn profile(&self, opts: &Self::Options) -> std::borrow::Cow<'_, SolverProfile>;
-    fn solve(&mut self, model: &Model, opts: &Self::Options) -> Result<SolverResult, SolverError>;
-}
+let m = Model::<Highs>::new("production");
+variable!(m, x >= 0.0);
+constraint!(m, x >= 2.0);
+objective!(m, Min, x);
+
+let result = Highs.solve(&m, &HighsOptions::default())?;
+println!("objective = {:?}", result.objective());
 ```
 
-Each backend defines its own `Options` type. Users get compile-time validation and LSP autocomplete on the options that actually apply to that backend.
+Each backend has its own options type, so your editor only offers the
+settings that backend understands. The common ones (time limit, threads,
+verbosity) are shared; see [Universal options](#universal-options).
+
+### Typed and untyped models
+
+The type parameter on `Model` says which solvers you intend to use. It decides
+when you hear about something the solver cannot handle:
+
+| You build                | You can solve it with | Unsupported function-in-set pairs are reported |
+| ------------------------ | --------------------- | ---------------------------------------------- |
+| `Model<Highs>`           | HiGHS                 | as compile errors                              |
+| `Model<(Highs, Gurobi)>` | HiGHS or Gurobi       | as compile errors                              |
+| `Model::untyped(..)`     | any solver            | by `solve`, as `IncompatibleModel`             |
+
+Solving a `Model<Highs>` with Clarabel does not compile. Use an untyped model
+when the solver is chosen at runtime, and call `model.retarget::<Highs>()` to
+check an untyped model (for example one read from a file) and get a
+`Model<Highs>` back.
+
+A typed model can still fail at solve time: operators, whole-model rules and
+pairs that need an explicit reformulation are checked by `solve`. See
+[Model compatibility](#model-compatibility) to run the same checks up front.
 
 ## Model compatibility
 
@@ -39,9 +67,10 @@ cone recognition provide alternative supported interfaces.
 adapter's declarations. `profile.check_model(&model)` checks current structural
 requirements directly, reusing revision-valid summaries and materializing source
 names only for diagnostics that need them. Profile queries such as
-`constraint_support(ConstraintSignature::of::<F, S>())`, `objective_support`, and
-`domain_support` describe individual interfaces. Whole-model matching also checks
-combinations.
+`constraint_support(PairSignature::of::<F, S>())`, `objective_support`,
+`declares::<F, S>()` (a typed model accepts the pair) and
+`is_confirmed::<F, S>()` (solving accepts it without conditions) describe
+individual pairs. Whole-model matching also checks combinations.
 
 `solver.validate_model(&model, &options)` additionally runs local data and route
 checks without starting a native solver. Both paths return `CompatibilityReport`:
@@ -59,21 +88,30 @@ alongside the original function signature, including in formatted reports.
 
 ```rust
 use oximo_core::prelude::*;
-use oximo_solver::{ExprClass, ExpressionOperator, ModelRequirements, SolverProfile, VariableDomain};
+use oximo_solver::{ExprClass, ModelRequirements, profile};
 
-let model = Model::new("inspect");
+profile! {
+    /// An LP/MILP/QP adapter.
+    pub struct Adapter;
+    name = "LP/MILP/QP adapter";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [ObjectiveSet] => native;
+    SingleVariable in [Integer] => native;
+    operators = all;
+    reject(
+        |f| f.signature.has_discrete_variables()
+            && f.signature.objective_class() == ExprClass::Quadratic,
+        "no quadratic objectives with discrete variables"
+    );
+}
+
+let model = Model::untyped("inspect");
 variable!(model, x, Integer);
 objective!(model, Min, x.square());
 
-let profile = SolverProfile::new("LP/MILP/QP adapter")
-    .with_scalar_constraints([ExprClass::Linear])
-    .with_scalar_objectives([ExprClass::Linear, ExprClass::Quadratic])
-    .with_kinds([ModelKind::LP, ModelKind::MILP, ModelKind::QP])
-    .with_domains([VariableDomain::Real, VariableDomain::Integer])
-    .with_operators(ExpressionOperator::ALL.iter().copied());
-
-let report = profile.check(&ModelRequirements::infer(&model));
-assert!(!report.is_supported()); // MIQP is an unsupported combination.
+let report = Adapter::static_profile().check(&ModelRequirements::infer(&model));
+// Every pair is supported, but the combination rule rejects the model.
+assert!(!report.is_supported());
 ```
 
 ## Shared preparation and reconstruction
@@ -172,13 +210,13 @@ Why the solve stopped (complementary to whether a point was returned).
 
 ## `SolverError`
 
-| Variant                      | Cause                                                     |
-| ---------------------------- | --------------------------------------------------------- |
-| `UnsupportedKind(ModelKind)` | Backend does not support this model kind                  |
-| `NoObjective`                | Model has no objective set                                |
-| `Nonlinear`                  | Backend cannot handle nonlinear expressions               |
-| `Backend(String)`            | Backend-reported error (e.g. license failure, bad option) |
-| `Core(Error)`                | Error from `oximo-core`                                   |
+| Variant                     | Cause                                                           |
+| --------------------------- | --------------------------------------------------------------- |
+| `IncompatibleModel(report)` | A function-in-set pair, operator or combination is unsupported  |
+| `NoObjective`               | Model has no objective set                                      |
+| `Nonlinear`                 | Backend cannot handle nonlinear expressions                     |
+| `Backend(String)`           | Backend-reported error (e.g. license failure, bad option)       |
+| `Core(Error)`               | Error from `oximo-core`                                         |
 
 ## Universal options
 
@@ -243,15 +281,48 @@ For an in-place reformulation (`reformulate_sos`, `reformulate_indicators`),
 capture a `SourceProjectionPlan` before transforming, then omit `from_transformed`
 because the result already belongs to the source identity.
 
+## Declaring a profile
+
+Backends declare their function-in-set support once with `profile!`. One
+declaration produces the backend type, its compile-time
+`oximo_core::Supports<F, S>` impls, a generated support table in the type's
+rustdoc, and the `&'static` runtime profile returned by `static_profile()`:
+
+```rust
+oximo_solver::profile! {
+    /// An LP/MILP backend.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct MyLp;
+
+    name = "MyLp";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+
+    // Admitted, but the user must call `Model::reformulate_indicators` first.
+    Indicator in [IndicatorSet] => after(IndicatorBigM);
+    operators = all;
+}
+
+let profile = MyLp::static_profile();
+assert_eq!(profile.name, "MyLp");
+assert!(profile.entries().len() > 5);
+```
+
+Routes are `native`, `native_if(Condition)` (checked when solving),
+`after(Reformulation)` (an explicit reformulation the user applies) and
+`native_if_else(Condition, Reformulation)`.
+
 ## Writing a new backend
 
 Mirror the layout of an existing backend crate (`oximo-highs`, `oximo-gurobi`, `oximo-gams`):
 
-1. `lib.rs`: public struct + `impl Solver`. `profile()` declares interfaces and supported whole-model combinations. `solve()` delegates to `translate::solve`.
+1. `lib.rs`: the backend type declared with `profile!` + `impl Solver`. `profile()` returns `Cow::Borrowed(Self::static_profile())`, or a narrowed copy for option-dependent backends. `solve_core()` delegates to `translate::solve`.
 2. `options.rs`: converts `MyOptions` into the backend's native option calls.
-3. `translate.rs`: `Model` -> backend conversion and result extraction.
+3. `translate.rs`: `ModelCore` -> backend conversion and result extraction.
 
-Add an optional dep + feature in `oximo/Cargo.toml` and re-export the type under `oximo::solvers`.
+`solve` calls `solve_core` without checking the model, so `solve_core` must call `self.validate_model(model, opts).into_result()?` before any native setup. Backends whose profile depends on options cache one profile per configuration with `ProfileCache`.
+
+For a persistent handle, add `impl Covers<MyPersistent, index::Handle> for My {}` so models typed for `My` can be solved by the handle. Add an optional dep + feature in `oximo/Cargo.toml` and re-export the type under `oximo::solvers`.
 
 ## License
 

@@ -1,10 +1,10 @@
 error[E0277]: the trait bound `oximo_core::Bound: IntoBound<'_>` is not satisfied
- --> tests/ui/fail/raw_parameter_bound.rs:2:65
+ --> tests/ui/fail/raw_parameter_bound.rs:2:69
   |
-2 | fn main(){let model=Model::new("raw bound");model.__var("x").ub(Bound::Parameter(ParamId(0))).build();}
-  |                                                              -- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `IntoBound<'_>` is not implemented for `oximo_core::Bound`
-  |                                                              |
-  |                                                              required by a bound introduced by this call
+2 | fn main(){let model=Model::untyped("raw bound");model.__var("x").ub(Bound::Parameter(ParamId(0))).build();}
+  |                                                                  -- ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `IntoBound<'_>` is not implemented for `oximo_core::Bound`
+  |                                                                  |
+  |                                                                  required by a bound introduced by this call
   |
   = help: the following other types implement trait `IntoBound<'a>`:
             `&T` implements `IntoBound<'a>`
@@ -16,10 +16,10 @@ error[E0277]: the trait bound `oximo_core::Bound: IntoBound<'_>` is not satisfie
             `i64` implements `IntoBound<'_>`
             `i8` implements `IntoBound<'_>`
           and $N others
-note: required by a bound in `VarBuilder::<'a>::ub`
+note: required by a bound in `VarBuilder::<'a, T>::ub`
  --> src/var.rs
   |
-  | impl<'a> VarBuilder<'a> {
+  | impl<'a, T: crate::Target> VarBuilder<'a, T> {
 ...
   |     pub fn ub(mut self, v: impl IntoBound<'a>) -> Self {
-  |                                 ^^^^^^^^^^^^^ required by this bound in `VarBuilder::<'a>::ub`
+  |                                 ^^^^^^^^^^^^^ required by this bound in `VarBuilder::<'a, T>::ub`

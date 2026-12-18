@@ -1,0 +1,30 @@
+error[E0277]: `MilpOnly` cannot solve `VectorAffineData`-in-`oximo_core::SecondOrderCone`
+  --> tests/ui/target_fail/typed_disjunct_context.rs:23:17
+   |
+23 |     a.context().add_soc_constraint("cone", [x], t);
+   |                 ^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+   |
+help: the trait `Supports<VectorAffineData, oximo_core::SecondOrderCone>` is not implemented for `MilpOnly`
+  --> tests/ui/target_fail/typed_disjunct_context.rs:5:1
+   |
+ 5 | enum MilpOnly {}
+   | ^^^^^^^^^^^^^
+   = note: see the generated support table in the documentation of `MilpOnly`
+   = note: or build the model with `Model::untyped` to defer the check to solve time
+help: `MilpOnly` implements trait `Supports<F, S>`
+  --> tests/ui/target_fail/typed_disjunct_context.rs:7:1
+   |
+ 7 | impl Supports<SingleVariable, Binary> for MilpOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Supports<SingleVariable, oximo_core::Binary>`
+...
+10 | impl Supports<ScalarFunctionData<Affine>, LessThan> for MilpOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+note: required by a bound in `DisjunctContext::<'a, T>::add_soc_constraint`
+  --> $WORKSPACE/crates/oximo-core/src/gdp.rs
+   |
+   | impl<'a, T: Target> DisjunctContext<'a, T> {
+...
+   |     pub fn add_soc_constraint<A: IntoAffineFunction<'a>, B: SocMember<'a>>(
+...
+   |         T: Supports<VectorAffineData, SecondOrderCone>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `DisjunctContext::<'a, T>::add_soc_constraint`

@@ -13,7 +13,7 @@
 use oximo::prelude::*;
 
 fn check_scenarios<S: Solver>(mut solver: S, opts: &S::Options) {
-    let model = Model::new("solution parameters");
+    let model = Model::untyped("solution parameters");
 
     param!(model, p = 2.0);
     param!(model, unused = 7.0);
@@ -70,7 +70,7 @@ fn check_scenarios<S: Solver>(mut solver: S, opts: &S::Options) {
 }
 
 fn check_infeasible_scenarios<S: Solver>(solver: &mut S, opts: &S::Options) {
-    let model = Model::new("infeasible solution parameters");
+    let model = Model::untyped("infeasible solution parameters");
     param!(model, p = 2.0);
     param!(model, unused = 7.0);
     variable!(model, 0.0 <= x <= 3.0);

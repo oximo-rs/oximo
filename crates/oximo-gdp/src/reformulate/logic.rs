@@ -2,7 +2,7 @@
 
 use super::GdpError;
 use super::plan::{Linear, PlanBuilder};
-use oximo_core::Model;
+use oximo_core::ModelCore;
 use oximo_core::gdp::{
     BooleanId, Cardinality, GdpLogicalArtifacts, GdpSnapshot, LogicalConstraintId, LogicalExpr,
 };
@@ -50,7 +50,7 @@ impl LogicCompiler {
 impl PlanBuilder {
     pub(super) fn plan_logic(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &GdpSnapshot,
         logical_start: usize,
     ) -> Result<(), GdpError> {
@@ -70,7 +70,7 @@ impl PlanBuilder {
         Ok(())
     }
 
-    fn and(&mut self, model: &Model, values: Vec<Linear>) -> Result<Linear, GdpError> {
+    fn and(&mut self, model: &ModelCore, values: Vec<Linear>) -> Result<Linear, GdpError> {
         if values.is_empty() {
             return Ok(Linear::constant(1.0));
         }
@@ -99,11 +99,11 @@ impl PlanBuilder {
         Ok(z)
     }
 
-    fn or(&mut self, model: &Model, values: Vec<Linear>) -> Result<Linear, GdpError> {
+    fn or(&mut self, model: &ModelCore, values: Vec<Linear>) -> Result<Linear, GdpError> {
         Ok(self.and(model, values.into_iter().map(Linear::not).collect())?.not())
     }
 
-    fn xor(&mut self, model: &Model, a: Linear, b: Linear) -> Result<Linear, GdpError> {
+    fn xor(&mut self, model: &ModelCore, a: Linear, b: Linear) -> Result<Linear, GdpError> {
         let z = self.auxiliary(model)?;
         self.row(
             model,
@@ -133,7 +133,7 @@ impl PlanBuilder {
 
     fn cardinality(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         kind: Cardinality,
         count: usize,
         values: Vec<Linear>,
@@ -191,7 +191,7 @@ impl PlanBuilder {
     // An asserted predicate only needs the implication from its context.
     pub(super) fn assert_logic(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &GdpSnapshot,
         root: &LogicalExpr,
         parent_id: Option<BooleanId>,
@@ -289,7 +289,7 @@ impl PlanBuilder {
 
     fn assert_cardinality(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &GdpSnapshot,
         kind: Cardinality,
         count: usize,
@@ -351,7 +351,7 @@ impl PlanBuilder {
 
     fn logic(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         data: &GdpSnapshot,
         root: &LogicalExpr,
     ) -> Result<Linear, GdpError> {

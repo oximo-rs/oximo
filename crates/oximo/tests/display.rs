@@ -5,14 +5,14 @@ use oximo::prelude::*;
 
 #[test]
 fn model_display_matches_grammar() {
-    let m = Model::new("diet");
+    let m = Model::untyped("diet");
     variable!(m, x >= 0.0);
     variable!(m, y >= 0.0);
     constraint!(m, c1, x + 2.0 * y <= 14.0);
     constraint!(m, c2, 3.0 * x - y >= 0.0);
     objective!(m, Min, 3.0 * x + 4.0 * y);
 
-    let expected = "Model 'diet' (LP)\n\
+    let expected = "Model 'diet'\n\
                     minimize 3 x + 4 y\n\
                     s.t.\n\
                     \x20 c1: x + 2 y <= 14\n\
@@ -25,7 +25,7 @@ fn model_display_matches_grammar() {
 
 #[test]
 fn display_covers_range_soc_and_domains() {
-    let m = Model::new("mix");
+    let m = Model::untyped("mix");
     variable!(m, x >= 0.0);
     variable!(m, y, Bin);
     variable!(m, t >= 0.0);
@@ -42,7 +42,7 @@ fn display_covers_range_soc_and_domains() {
 
 #[test]
 fn display_expr_and_constraint_adapters() {
-    let m = Model::new("adapters");
+    let m = Model::untyped("adapters");
     variable!(m, x);
     variable!(m, y);
     constraint!(m, c, x * y - y <= 3.0);
@@ -53,7 +53,7 @@ fn display_expr_and_constraint_adapters() {
 
 #[test]
 fn params_render_current_binding() {
-    let m = Model::new("params");
+    let m = Model::untyped("params");
     variable!(m, x >= 0.0);
     param!(m, price = 4.0);
     objective!(m, Min, price * x);

@@ -6,7 +6,7 @@ use oximo::prelude::*;
 use oximo::{HighsOptions, solvers::Highs};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("indicator_reformulated_example");
+    let model = Model::<Highs>::new("indicator_reformulated_example");
     variable!(model, produce, Binary);
     variable!(model, 0.0 <= quantity <= 10.0);
     indicator_constraint!(model, capacity, produce == 1 => quantity <= 7.0);

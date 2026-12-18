@@ -264,7 +264,7 @@ pub type IndexedVar<'a, K = IndexKey> = IndexedFamily<'a, K, VarFamily>;
 
 /// Indexed family of re-bindable parameters; see [`IndexedFamily`].
 ///
-/// Re-bind a single entry with [`Model::set_param_idx`](crate::Model::set_param_idx).
+/// Re-bind a single entry with [`Model::set_param_idx`](crate::ModelCore::set_param_idx).
 pub type IndexedParam<'a, K = IndexKey> = IndexedFamily<'a, K, ParamFamily>;
 
 impl<'a, K, F: Family> Clone for IndexedFamily<'a, K, F> {
@@ -416,16 +416,15 @@ impl<'a, K, F: Family, const N: usize> Index<[usize; N]> for IndexedFamily<'a, K
 
 #[cfg(test)]
 mod tests {
-    use crate::Model;
     use crate::constraint::Relate;
     use crate::set::{IndexKey, IndexKeyRef, Set};
     use std::sync::Arc;
 
     #[test]
     fn families_over_one_set_share_its_keys_and_lookup() {
-        let model = Model::new("shared_set");
+        let model = crate::Model::untyped("shared_set");
         let set = Set::strings(["a", "b", "c"]);
-        let x = model.__indexed_var("x", &set).build();
+        let x = model.__untyped_indexed_var("x", &set).build();
         let p = model.__indexed_param("p", &set, |_: String| 1.0);
         assert!(Arc::ptr_eq(&x.set, &p.set));
         assert_eq!(
@@ -436,7 +435,7 @@ mod tests {
         assert!(x.set.lookup_built_for_test().is_some());
         assert!(p.get("b").is_some());
 
-        let rows = model.__add_constraints_over("r", &set, |s: String| x[s].le(1.0));
+        let rows = model.__untyped_add_constraints_over("r", &set, |s: String| x[s].le(1.0));
         assert!(Arc::ptr_eq(&x.set, &rows.storage.set));
         assert_eq!(rows.get("b"), rows.iter().nth(1).map(|(_, id)| id));
         assert_eq!(

@@ -19,7 +19,7 @@ impl<'a> std::ops::Mul<VariableHandle<'a>> for Weight {
 }
 
 fn main() {
-    let m = Model::new("custom expression input");
+    let m = Model::untyped("custom expression input");
     variable!(m, x);
     let input = Input(x + 1.0);
     let _: Expr<'_, Affine> = sum!(m, &input for _i in 0..2);

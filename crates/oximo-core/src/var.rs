@@ -3,9 +3,9 @@ use oximo_expr::{Constant, Expr, ExprArena, ModelError, VarId};
 use smol_str::SmolStr;
 
 use crate::domain::Domain;
-use crate::model::Model;
+use crate::model::ModelCore;
 
-/// Variable metadata held by the [`Model`]. Users do not construct this
+/// Variable metadata held by the [`Model`](crate::Model). Users do not construct this
 /// directly, they get an [`Expr`] back from [`VarBuilder::build`] and look up
 /// solution values via [`crate::Model`] / `oximo_solver::SolverResult`.
 #[derive(Clone, Debug)]
@@ -56,7 +56,7 @@ mod sealed {
 pub trait IntoBound<'a>: sealed::Sealed {
     /// # Errors
     /// Rejects a foreign handle or a composed parameter expression.
-    fn into_bound(self, model: &Model) -> Result<Bound, ModelError>
+    fn into_bound(self, model: &ModelCore) -> Result<Bound, ModelError>
     where
         Self: Sized,
     {
@@ -164,17 +164,29 @@ pub(crate) fn assert_fixable(name: &str, domain: Domain, lb: f64, ub: f64, value
 
 /// Builder backing the `variable!` macro. Configure bounds / domain, then call
 /// [`Self::build`] to register the variable and obtain an `Expr` handle.
+///
+/// `T` is the model's compile-time [`Target`](crate::Target).
+/// Typed domain setters require `T` to support the variable-in-set pair.
 #[must_use = "VarBuilder does nothing until you call .build()"]
-pub struct VarBuilder<'a> {
-    pub(crate) model: &'a Model,
+pub struct VarBuilder<'a, T: crate::Target = crate::Untyped> {
+    pub(crate) model: &'a ModelCore,
     pub(crate) name: SmolStr,
     pub(crate) lb: Bound,
     pub(crate) ub: Bound,
     pub(crate) domain: Domain,
     pub(crate) initial: Option<f64>,
+    pub(crate) target: std::marker::PhantomData<fn() -> T>,
 }
 
-impl<'a> std::fmt::Debug for VarBuilder<'a> {
+impl<'a, T: crate::Target> VarBuilder<'a, T> {
+    /// Reinterpret the builder for another target (used by typed models).
+    pub(crate) fn with_target<U: crate::Target>(self) -> VarBuilder<'a, U> {
+        let Self { model, name, lb, ub, domain, initial, target: _ } = self;
+        VarBuilder { model, name, lb, ub, domain, initial, target: std::marker::PhantomData }
+    }
+}
+
+impl<'a, T: crate::Target> std::fmt::Debug for VarBuilder<'a, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VarBuilder")
             .field("name", &self.name)
@@ -185,7 +197,7 @@ impl<'a> std::fmt::Debug for VarBuilder<'a> {
     }
 }
 
-impl<'a> VarBuilder<'a> {
+impl<'a, T: crate::Target> VarBuilder<'a, T> {
     /// # Panics
     /// Panics for a foreign handle or a composed bound expression.
     pub fn lb(mut self, v: impl IntoBound<'a>) -> Self {
@@ -229,20 +241,54 @@ impl<'a> VarBuilder<'a> {
         self.bounds(value, value)
     }
 
-    pub fn domain(mut self, d: Domain) -> Self {
+    /// Set a runtime [`Domain`], checked when solving.
+    /// Only untyped models accept runtime values.
+    /// Typed models use setters such as `integer`.
+    pub fn domain(mut self, d: Domain) -> Self
+    where
+        T: crate::target::IsUntyped,
+    {
         self.domain = d;
         self
     }
 
-    pub fn integer(mut self) -> Self {
+    /// `SingleVariable`-in-[`Integer`](crate::Integer).
+    pub fn integer(mut self) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::Integer>,
+    {
         self.domain = Domain::Integer;
         self
     }
 
-    pub fn binary(mut self) -> Self {
+    /// `SingleVariable`-in-[`Binary`](crate::Binary), with bounds `[0, 1]`.
+    pub fn binary(mut self) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::Binary>,
+    {
         self.domain = Domain::Binary;
         self.lb = Bound::Constant(0.0);
         self.ub = Bound::Constant(1.0);
+        self
+    }
+
+    /// `SingleVariable`-in-[`SemiContinuous`](crate::SemiContinuous): zero or
+    /// between `threshold` and the upper bound.
+    pub fn semi_continuous(mut self, threshold: f64) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::SemiContinuous>,
+    {
+        self.domain = Domain::SemiContinuous { threshold };
+        self
+    }
+
+    /// `SingleVariable`-in-[`SemiInteger`](crate::SemiInteger): zero or an
+    /// integer between `threshold` and the upper bound.
+    pub fn semi_integer(mut self, threshold: f64) -> Self
+    where
+        T: crate::Supports<crate::SingleVariable, crate::SemiInteger>,
+    {
+        self.domain = Domain::SemiInteger { threshold };
         self
     }
 
@@ -253,7 +299,7 @@ impl<'a> VarBuilder<'a> {
 
     #[inline]
     pub fn build(self) -> oximo_expr::VariableHandle<'a> {
-        self.model.register_var(self)
+        self.model.register_var(self.with_target())
     }
 }
 

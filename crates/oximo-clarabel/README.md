@@ -26,7 +26,7 @@ use oximo_core::prelude::*;
 use oximo_clarabel::{Clarabel, ClarabelOptions};
 use oximo_solver::{Solver, TerminationStatus};
 
-let m = Model::new("socp");
+let m = Model::<Clarabel>::new("socp");
 variable!(m, x);
 variable!(m, y);
 variable!(m, t >= 0.0);
@@ -44,23 +44,6 @@ Run the bundled SOCP example:
 ```sh
 cargo run -p oximo --example gradostat_multiperiod_socp --features clarabel
 ```
-
-## Supported model kinds
-
-| Kind                                           | Supported                                                                                                                 |
-|------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| `LP`                                           | Yes                                                                                                                       |
-| `QP` (quadratic objective, linear constraints) | Yes, the objective Hessian must be positive semidefinite (Clarabel does not check and a non-convex `P` fails numerically) |
-| `SDP`                                          | Yes, with an SDP feature and BLAS/LAPACK provider                                                                         |
-| `MISDP`                                        | No                                                                                                                        |
-| `SOCP`                                         | Yes                                                                                                                       |
-| `MILP`/`MIQP`/`MISOCP`                         | No, Clarabel has no integer support (returned as `UnsupportedKind`)                                                       |
-| `QCP`/`MIQCP`                                  | No, convex-QCP-to-SOC reformulation is not implemented. Write the constraint in SOC form instead.                         |
-
-A quadratic constraint that is already SOC-shaped, `sum p_i x_i^2 <= n t^2`
-with `t >= 0` or the rotated `sum p_i x_i^2 <= c y z` with `y, z >= 0`, is
-detected as `SOCP` and solved whether written with `<=` or `>=` (e.g.
-`t^2 >= x^2 + y^2`). A general convex quadratic constraint is not.
 
 ## Persistent handle (repeated solves)
 

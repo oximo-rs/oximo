@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn affine_supports_preserve_zeros_and_normalize_noncanonical_rows() {
-        let model = Model::new("supports");
+        let model = Model::untyped("supports");
         let x = model.__var("x").build();
         let y = model.__var("y").build();
         let z = model.__var("z").build();
@@ -310,7 +310,7 @@ pub mod benchmark_support {
     pub const THRESHOLD: usize = 1_024;
 
     pub fn model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("analysis_bench");
+        let model = Model::untyped("analysis_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let z = model.__var("z").lb(-5.0).ub(5.0).build();

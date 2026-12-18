@@ -1,8 +1,9 @@
 //! Constraint registration and typed registry inspection.
 
-use super::{Model, validate_batch_names};
+use super::{ModelCore, validate_batch_names};
 use crate::constraint::{
-    AlgebraicConstraint, ConstraintHandle, ConstraintId, IntoRhs, RangeConstraintHandles, Relate,
+    AffineRhs, AlgebraicConstraint, ConstraintHandle, ConstraintId, IntoRhs,
+    RangeConstraintHandles, Relate,
 };
 use crate::domain::Domain;
 use crate::function_set::{
@@ -112,7 +113,13 @@ impl PendingSemantic {
 
     /// Record a directly declared row using its compact signature or retained source pair.
     #[inline]
-    fn record_declared(self, model: &Model, id: ConstraintId, name: &SmolStr, alternative: bool) {
+    fn record_declared(
+        self,
+        model: &ModelCore,
+        id: ConstraintId,
+        name: &SmolStr,
+        alternative: bool,
+    ) {
         match self {
             Self::Direct(_) => {
                 model.record_declared_scalar(id);
@@ -250,8 +257,9 @@ impl PendingSoc {
             );
             term.into_id()
         }));
-        crate::soc::assert_soc_dimension(B::KIND, roots.len());
-        Self { name, components: roots.into(), kind: B::KIND }
+        let kind = <B::Set as crate::SocSet>::KIND;
+        crate::soc::assert_soc_dimension(kind, roots.len());
+        Self { name, components: roots.into(), kind }
     }
 
     /// Remap every SOC component after merging a worker arena.
@@ -268,7 +276,7 @@ pub(super) struct PendingSos {
     pub(super) members: Vec<SosMember>,
 }
 
-/// A borrowed constraint from a [`Model`].
+/// A borrowed constraint from a [`Model`](crate::Model).
 ///
 /// Algebraic, explicitly declared SOC/PSD, SOS, and indicator constraints
 /// retain their typed IDs and storage. This enum provides a unified inspection
@@ -282,12 +290,12 @@ pub enum ConstraintRef<'a> {
     Indicator { id: IndicatorConstraintId, constraint: &'a IndicatorConstraint },
 }
 
-/// Borrowed homogeneous algebraic, cone, SOS and indicator views of a [`Model`].
+/// Borrowed homogeneous algebraic, cone, SOS and indicator views of a [`Model`](crate::Model).
 ///
 /// The underlying algebraic, explicit-SOC, PSD, SOS, and indicator registries remain
 /// separate, so backends can iterate a homogeneous slice without a
 /// per-constraint branch.
-/// Use [`Model::semantic_constraints`] to inspect the original function/set identity.
+/// Use [`Model::semantic_constraints`](crate::ModelCore::semantic_constraints) to inspect the original function/set identity.
 /// [`Self::iter`] visits algebraic constraints in [`ConstraintId`] order,
 /// followed by explicit cones, SOS constraints, and indicator constraints in
 /// their respective ID order.
@@ -371,12 +379,13 @@ impl ModelConstraints<'_> {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Register a semantic pair with a recognized algebraic, conic, SOS, or indicator view.
     ///
     /// # Panics
     /// Panics for an unsupported representation, invalid data, or a duplicate registry name.
-    pub fn add_constraint<F, S>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_constraint<F, S>(
         &self,
         name: impl Into<SmolStr>,
         constraint: Constraint<F, S>,
@@ -395,7 +404,7 @@ impl Model {
                     return ConstraintHandle::new(id, self.id());
                 }
             };
-        let handle = self.__add_constraint(name, scalar);
+        let handle = self.__core_add_constraint(name, scalar);
         ConstraintHandle::new(handle.id(), self.id())
     }
 
@@ -403,7 +412,8 @@ impl Model {
     ///
     /// # Panics
     /// Panics for invalid data, ownership, or duplicate names.
-    pub fn add_lowered_constraint<I: crate::function_set::ConstraintIr>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_lowered_constraint<I: crate::function_set::ConstraintIr>(
         &self,
         name: impl Into<SmolStr>,
         ir: I,
@@ -417,7 +427,7 @@ impl Model {
         name: SmolStr,
         ir: AlgebraicConstraintIr<'_>,
     ) -> crate::ScalarConstraintHandle {
-        self.__add_constraint(name, ir)
+        self.__core_add_constraint(name, ir)
     }
 
     // Constraints
@@ -431,7 +441,7 @@ impl Model {
     /// the constraint count exceeds `u32::MAX`.
     #[doc(hidden)]
     #[inline]
-    pub fn __add_constraint<C: crate::function_set::ScalarConstraintInput>(
+    pub(crate) fn __core_add_constraint<C: crate::function_set::ScalarConstraintInput>(
         &self,
         name: impl Into<SmolStr>,
         c: C,
@@ -490,7 +500,7 @@ impl Model {
             self.alternative_scalar_views.borrow_mut().insert(id.into(), view);
         }
 
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         id
     }
 
@@ -554,7 +564,7 @@ impl Model {
             names.insert(item.name, id);
             ids.push(id);
         }
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         ids
     }
 
@@ -577,17 +587,17 @@ impl Model {
     /// Register an anonymous constraint, deriving a unique name `_c{n}` from an
     /// internal counter. Backs the name-less form of the `constraint!` macro.
     #[doc(hidden)]
-    pub fn __add_constraint_auto<C: crate::function_set::ScalarConstraintInput>(
+    pub(crate) fn __untyped_add_constraint_auto<C: crate::function_set::ScalarConstraintInput>(
         &self,
         c: C,
     ) -> ConstraintHandle<C::Function, C::Set> {
-        self.__add_constraint(self.next_auto_name(), c)
+        self.__core_add_constraint(self.next_auto_name(), c)
     }
 
     /// Register a canonical interval row. This is intentionally hidden from
     /// the public builder API; file readers need to preserve native range rows.
     #[doc(hidden)]
-    pub fn __add_constraint_interval<'a>(
+    pub(crate) fn __untyped_add_constraint_interval<'a>(
         &self,
         name: impl Into<SmolStr>,
         lhs: impl Into<Expr<'a>>,
@@ -596,20 +606,24 @@ impl Model {
     ) -> ConstraintId {
         let lhs: Expr = lhs.into();
         self.assert_expr_belongs(&lhs);
-        self.add_constraint(name, Constraint::new(lhs.into_function(), Interval { lower, upper }))
-            .row_id()
+        self.__untyped_add_constraint(
+            name,
+            Constraint::new(lhs.into_function(), Interval { lower, upper }),
+        )
+        .row_id()
     }
 
     /// Bulk-register constraints. Each entry is `(name, ConstraintExpr)`.
     /// Useful with `.par_iter().map(...).collect()` style construction.
     #[inline]
-    pub fn add_constraints<'a, I, C>(&'a self, items: I)
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_constraints<'a, I, C>(&'a self, items: I)
     where
         I: IntoIterator<Item = (SmolStr, C)>,
         C: crate::function_set::ScalarConstraintInput,
     {
         for (name, c) in items {
-            self.__add_constraint(name, c);
+            self.__core_add_constraint(name, c);
         }
     }
 
@@ -619,7 +633,7 @@ impl Model {
     /// bounds are pure constants and the body is linear (the condition under which
     /// one two-sided row is representable).
     #[doc(hidden)]
-    pub fn __add_range<
+    pub(crate) fn __untyped_add_range<
         'a,
         B1,
         B2,
@@ -675,20 +689,22 @@ impl Model {
                     crate::ConstraintOrigin::Range(name.clone()),
                 );
                 names.insert(name, id);
-                self.invalidate_kind();
+                self.invalidate_signature();
                 return RangeConstraintHandles::Interval(ConstraintHandle::new(id, self.id()));
             }
 
-            let lower = self.__add_constraint(
+            let lower = self.__core_add_constraint(
                 format!("{name}_lo"),
                 Constraint::new(function.clone(), GreaterThan(lower)),
             );
-            let upper = self
-                .__add_constraint(format!("{name}_hi"), Constraint::new(function, LessThan(upper)));
+            let upper = self.__core_add_constraint(
+                format!("{name}_hi"),
+                Constraint::new(function, LessThan(upper)),
+            );
             RangeConstraintHandles::Split { lower: lower.scalar_view(), upper: upper.scalar_view() }
         } else {
-            let lower = self.__add_constraint(format!("{name}_lo"), mid.clone().ge(lo));
-            let upper = self.__add_constraint(format!("{name}_hi"), mid.le(hi));
+            let lower = self.__core_add_constraint(format!("{name}_lo"), mid.clone().ge(lo));
+            let upper = self.__core_add_constraint(format!("{name}_hi"), mid.le(hi));
             RangeConstraintHandles::Split { lower: lower.scalar_view(), upper: upper.scalar_view() }
         };
 
@@ -715,7 +731,7 @@ impl Model {
 
     /// Anonymous form of [`Self::__add_range`] (auto-named rows).
     #[doc(hidden)]
-    pub fn __add_range_auto<
+    pub(crate) fn __untyped_add_range_auto<
         'a,
         B1,
         B2,
@@ -739,24 +755,27 @@ impl Model {
 
             if function.is_affine() {
                 RangeConstraintHandles::Interval(
-                    self.__add_constraint(
+                    self.__core_add_constraint(
                         self.next_auto_name(),
                         Constraint::new(function, Interval { lower, upper }),
                     )
                     .scalar_view(),
                 )
             } else {
-                let lower = self
-                    .__add_constraint_auto(Constraint::new(function.clone(), GreaterThan(lower)));
-                let upper = self.__add_constraint_auto(Constraint::new(function, LessThan(upper)));
+                let lower = self.__untyped_add_constraint_auto(Constraint::new(
+                    function.clone(),
+                    GreaterThan(lower),
+                ));
+                let upper =
+                    self.__untyped_add_constraint_auto(Constraint::new(function, LessThan(upper)));
                 RangeConstraintHandles::Split {
                     lower: lower.scalar_view(),
                     upper: upper.scalar_view(),
                 }
             }
         } else {
-            let lower = self.__add_constraint_auto(mid.clone().ge(lo));
-            let upper = self.__add_constraint_auto(mid.le(hi));
+            let lower = self.__untyped_add_constraint_auto(mid.clone().ge(lo));
+            let upper = self.__untyped_add_constraint_auto(mid.le(hi));
             RangeConstraintHandles::Split { lower: lower.scalar_view(), upper: upper.scalar_view() }
         };
 
@@ -824,7 +843,8 @@ impl Model {
     ///
     /// # Panics
     /// Panics for invalid ownership, duplicate names, or count overflow.
-    pub fn add_psd_constraint<'a>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_psd_constraint<'a>(
         &'a self,
         name: impl Into<SmolStr>,
         matrix: impl IntoSymmetricAffineFunction<'a>,
@@ -850,13 +870,13 @@ impl Model {
             active: true,
         });
         self.record_declared_native(id.into(), super::semantic::Representation::Psd);
-        self.invalidate_kind();
+        self.invalidate_signature();
         PsdConstraintHandle::new(id, self.id())
     }
 
     /// Register a PSD constraint with an automatically generated unique name.
     #[doc(hidden)]
-    pub fn __add_psd_constraint_auto<'a>(
+    pub(crate) fn __untyped_add_psd_constraint_auto<'a>(
         &'a self,
         matrix: impl IntoSymmetricAffineFunction<'a>,
     ) -> PsdConstraintHandle {
@@ -866,7 +886,7 @@ impl Model {
             let name = format!("_psd{n}");
 
             if !self.psd_names().contains_key(name.as_str()) {
-                return self.add_psd_constraint(name, matrix);
+                return self.__untyped_add_psd_constraint(name, matrix);
             }
         }
     }
@@ -919,7 +939,7 @@ impl Model {
     ) -> std::result::Result<(), ModelMismatchError> {
         self.ensure_model_id(handle.model_id())?;
         self.psd_constraints.borrow_mut()[handle.index()].active = active;
-        self.invalidate_kind();
+        self.invalidate_signature();
         Ok(())
     }
 
@@ -937,7 +957,8 @@ impl Model {
     /// Panics if a SOC constraint with the same name is already registered, if
     /// `terms` is empty, if any term or the bound is not affine, or if the
     /// count exceeds `u32::MAX`.
-    pub fn add_soc_constraint<
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_soc_constraint<
         'a,
         A: IntoAffineFunction<'a>,
         B: crate::function_set::SocMember<'a>,
@@ -947,7 +968,7 @@ impl Model {
         terms: impl IntoIterator<Item = A>,
         bound: B,
     ) -> SocConstraintHandle {
-        self.__add_soc_constraint_head(name, terms, bound)
+        self.__untyped_add_soc_constraint_head(name, terms, bound)
     }
 
     /// Register the explicit rotated second-order cone constraint
@@ -959,7 +980,8 @@ impl Model {
     /// # Panics
     ///
     /// Panics under the same conditions as [`Self::add_soc_constraint`].
-    pub fn add_rotated_soc_constraint<
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_rotated_soc_constraint<
         'a,
         A: IntoAffineFunction<'a>,
         U: crate::function_set::SocMember<'a>,
@@ -971,7 +993,7 @@ impl Model {
         u: U,
         v: V,
     ) -> crate::RotatedSocConstraintHandle {
-        self.__add_soc_constraint_head(name, terms, crate::function_set::RotatedHead(u, v))
+        self.__untyped_add_soc_constraint_head(name, terms, crate::function_set::RotatedHead(u, v))
     }
 
     /// Register a standard or rotated cone selected by its head type.
@@ -979,7 +1001,11 @@ impl Model {
     ///
     /// Not part of the stable public API.
     #[doc(hidden)]
-    pub fn __add_soc_constraint_head<'a, A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+    pub(crate) fn __untyped_add_soc_constraint_head<
+        'a,
+        A: IntoAffineFunction<'a>,
+        B: SocHeadInput<'a>,
+    >(
         &'a self,
         name: impl Into<SmolStr>,
         terms: impl IntoIterator<Item = A>,
@@ -1030,7 +1056,7 @@ impl Model {
         names.insert_unique(name.clone(), id);
         rows.push(SocConstraint::new(name, components, kind));
         self.record_declared_native(id.into(), super::semantic::Representation::Soc);
-        self.invalidate_kind();
+        self.invalidate_signature();
         id
     }
 
@@ -1067,7 +1093,7 @@ impl Model {
             names.insert(item.name, id);
         }
 
-        self.cached_kind.set(None);
+        self.invalidate_signature();
     }
 
     /// A fresh unique auto-name `_soc{n}` in the SOC namespace, skipping any a
@@ -1089,12 +1115,16 @@ impl Model {
     /// from an internal counter. Backs the name-less form of the
     /// `soc_constraint!` macro. Not part of the stable public API.
     #[doc(hidden)]
-    pub fn __add_soc_constraint_auto<'a, A: IntoAffineFunction<'a>, B: SocHeadInput<'a>>(
+    pub(crate) fn __untyped_add_soc_constraint_auto<
+        'a,
+        A: IntoAffineFunction<'a>,
+        B: SocHeadInput<'a>,
+    >(
         &'a self,
         terms: impl IntoIterator<Item = A>,
         bound: B,
     ) -> B::Handle {
-        self.__add_soc_constraint_head(self.next_auto_soc_name(), terms, bound)
+        self.__untyped_add_soc_constraint_head(self.next_auto_soc_name(), terms, bound)
     }
 
     /// Typed explicit-SOC registry for specialized backend passes.
@@ -1182,7 +1212,8 @@ impl Model {
     ///
     /// Panics when a member belongs to another model, is not a bare variable,
     /// or the name, members, variables, or weights violate SOS invariants.
-    pub fn add_sos_constraint<'a, V: ExprInput<'a>>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_sos_constraint<'a, V: ExprInput<'a>>(
         &'a self,
         name: impl Into<SmolStr>,
         sos_type: SosType,
@@ -1209,7 +1240,7 @@ impl Model {
         self.record_sos_semantic(id, name.clone());
         all.push(SosConstraint { name: name.clone(), sos_type, members, active: true });
         by_name.insert(name, id);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         SosConstraintHandle::new(id, self.id())
     }
 
@@ -1246,7 +1277,7 @@ impl Model {
             });
             names.insert(item.name, id);
         }
-        self.cached_kind.set(None);
+        self.invalidate_signature();
     }
 
     /// Register one prepared SOS constraint and its source metadata.
@@ -1269,7 +1300,7 @@ impl Model {
             active: true,
         });
         names.insert(item.name, id);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
     }
 
     /// Register an SOS1 or SOS2 constraint with consecutive positional
@@ -1283,13 +1314,14 @@ impl Model {
     ///
     /// Panics under the same conditions as [`Self::add_sos_constraint`], or
     /// when the iterator contains more than `u32::MAX` members.
-    pub fn add_sos_constraint_auto_weights<'a, V: ExprInput<'a>>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_sos_constraint_auto_weights<'a, V: ExprInput<'a>>(
         &'a self,
         name: impl Into<SmolStr>,
         sos_type: SosType,
         variables: impl IntoIterator<Item = V>,
     ) -> SosConstraintHandle {
-        self.add_sos_constraint(
+        self.__untyped_add_sos_constraint(
             name,
             sos_type,
             variables.into_iter().enumerate().map(|(index, variable)| {
@@ -1317,22 +1349,26 @@ impl Model {
 
     /// Register an SOS constraint with supplied weights and an automatically generated name.
     #[doc(hidden)]
-    pub fn __add_sos_constraint_auto<'a, V: ExprInput<'a>>(
+    pub(crate) fn __untyped_add_sos_constraint_auto<'a, V: ExprInput<'a>>(
         &'a self,
         sos_type: SosType,
         members: impl IntoIterator<Item = (V, f64)>,
     ) -> SosConstraintHandle {
-        self.add_sos_constraint(self.next_auto_sos_name(), sos_type, members)
+        self.__untyped_add_sos_constraint(self.next_auto_sos_name(), sos_type, members)
     }
 
     /// Register an SOS constraint with automatic weights and an automatically generated name.
     #[doc(hidden)]
-    pub fn __add_sos_constraint_auto_weights<'a, V: ExprInput<'a>>(
+    pub(crate) fn __core_add_sos_constraint_auto_weights<'a, V: ExprInput<'a>>(
         &'a self,
         sos_type: SosType,
         variables: impl IntoIterator<Item = V>,
     ) -> SosConstraintHandle {
-        self.add_sos_constraint_auto_weights(self.next_auto_sos_name(), sos_type, variables)
+        self.__untyped_add_sos_constraint_auto_weights(
+            self.next_auto_sos_name(),
+            sos_type,
+            variables,
+        )
     }
 
     /// Borrow the SOS registry, including inactive and reformulated sources.
@@ -1422,7 +1458,7 @@ impl Model {
             active: true,
         });
         names.insert(name, id);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
         id
     }
 
@@ -1553,7 +1589,7 @@ impl Model {
             ids.push(id);
         }
         if !ids.is_empty() {
-            self.cached_kind.set(None);
+            self.invalidate_signature();
         }
         ids
     }
@@ -1563,7 +1599,8 @@ impl Model {
     /// # Panics
     /// Panics for invalid triggers or bounds,
     /// foreign ownership, duplicate names, or count overflow.
-    pub fn add_indicator_constraint<'a>(
+    #[doc(hidden)]
+    pub(crate) fn __untyped_add_indicator_constraint<'a>(
         &'a self,
         name: impl Into<SmolStr>,
         trigger: impl Into<Expr<'a>>,
@@ -1584,19 +1621,6 @@ impl Model {
         IndicatorConstraintHandle::new(id, self.id())
     }
 
-    /// Register a named indicator constraint on behalf of the modeling macro.
-    #[doc(hidden)]
-    pub fn __add_indicator_constraint<'a>(
-        &'a self,
-        name: impl Into<SmolStr>,
-        trigger: impl Into<Expr<'a>>,
-        active_value: bool,
-        consequent: impl IntoAffineConstraint<'a>,
-    ) -> IndicatorConstraintHandle {
-        let trigger: Expr = trigger.into();
-        self.add_indicator_constraint(name, trigger, active_value, consequent)
-    }
-
     /// Generate a unique `_ind{n}` name in the indicator registry.
     fn next_auto_indicator_name(&self) -> SmolStr {
         loop {
@@ -1612,14 +1636,14 @@ impl Model {
 
     /// Register an indicator constraint with an automatically generated unique name.
     #[doc(hidden)]
-    pub fn __add_indicator_constraint_auto<'a>(
+    pub(crate) fn __untyped_add_indicator_constraint_auto<'a>(
         &'a self,
         trigger: impl Into<Expr<'a>>,
         active_value: bool,
         consequent: impl IntoAffineConstraint<'a>,
     ) -> IndicatorConstraintHandle {
         let trigger: Expr = trigger.into();
-        self.add_indicator_constraint(
+        self.__untyped_add_indicator_constraint(
             self.next_auto_indicator_name(),
             trigger,
             active_value,
@@ -1629,7 +1653,7 @@ impl Model {
 
     /// Register an indicator whose affine consequent lies between numeric bounds.
     #[doc(hidden)]
-    pub fn __add_indicator_interval<'a>(
+    pub(crate) fn __untyped_add_indicator_interval<'a>(
         &'a self,
         name: impl Into<SmolStr>,
         trigger: impl Into<Expr<'a>>,
@@ -1655,7 +1679,7 @@ impl Model {
 
     /// Register a two-sided indicator range as one interval or two scalar consequents.
     #[doc(hidden)]
-    pub fn __add_indicator_range<'a, B1: IntoRhs<'a>, B2: IntoRhs<'a>>(
+    pub(crate) fn __untyped_add_indicator_range<'a, B1: AffineRhs<'a>, B2: AffineRhs<'a>>(
         &'a self,
         name: &str,
         trigger: impl Into<Expr<'a>>,
@@ -1665,7 +1689,7 @@ impl Model {
         hi: B2,
     ) -> RangeIndicatorConstraintHandles {
         let trigger: Expr = trigger.into();
-        let mid = mid.into_affine_function().expression().as_dynamic();
+        let mid = mid.into_affine_function().expression();
         self.assert_expr_belongs(&mid);
         let trigger = self.indicator_trigger(trigger.as_dynamic());
         if let (Some(lower), Some(upper)) = (lo.const_bound(), hi.const_bound())
@@ -1709,7 +1733,7 @@ impl Model {
 
     /// Register a two-sided indicator range with an automatically generated base name.
     #[doc(hidden)]
-    pub fn __add_indicator_range_auto<'a, B1: IntoRhs<'a>, B2: IntoRhs<'a>>(
+    pub(crate) fn __untyped_add_indicator_range_auto<'a, B1: AffineRhs<'a>, B2: AffineRhs<'a>>(
         &'a self,
         trigger: impl Into<Expr<'a>>,
         active_value: bool,
@@ -1720,7 +1744,7 @@ impl Model {
         let trigger: Expr = trigger.into();
         let mid = mid.into_affine_function().expression();
         let name = self.next_auto_indicator_name();
-        self.__add_indicator_range(&name, trigger, active_value, mid, lo, hi)
+        self.__untyped_add_indicator_range(&name, trigger, active_value, mid, lo, hi)
     }
 
     /// Borrow the indicator registry, including inactive and reformulated sources.

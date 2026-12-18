@@ -23,13 +23,13 @@ help: the following other types implement trait `IntoAffineFunction<'a>`
   | ------------------------------------------- in this macro invocation
   | leaf_functions!(oximo_expr::ParameterDegree);
   | -------------------------------------------- in this macro invocation
-note: required by a bound in `model::indexed::<impl oximo_core::Model>::__add_indicator_ranges_over`
- --> src/model/indexed.rs
+note: required by a bound in `oximo_core::Model::<T>::__add_indicator_ranges_over`
+ --> src/model/typed.rs
   |
-  | impl Model {
+  | impl<T: Target> Model<T> {
 ...
   |     pub fn __add_indicator_ranges_over<
 ...
   |         E: IntoAffineFunction<'a>,
-  |            ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `model::indexed::<impl Model>::__add_indicator_ranges_over`
+  |            ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_indicator_ranges_over`
   = note: this error originates in the macro `indicator_constraint` which comes from the expansion of the macro `leaf_functions` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -5,11 +5,12 @@
 //! callers that solve an independently transformed model and need results in
 //! the original model's coordinates.
 
+use oximo_core::ModelCore;
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 
 use oximo_core::{
-    ConstraintId, Model, ModelId, ParameterDeclarations, SemanticConstraintId, SocConstraint,
+    ConstraintId, ModelId, ParameterDeclarations, SemanticConstraintId, SocConstraint,
     SocConstraintId, VarId,
 };
 use rustc_hash::FxHashSet;
@@ -81,7 +82,7 @@ pub fn require_active_dual_evidence(
 #[track_caller]
 pub fn finalize_result(
     result: SolverResult,
-    model: &oximo_core::Model,
+    model: &oximo_core::ModelCore,
     num_variables: usize,
 ) -> SolverResult {
     let coordinates =
@@ -103,7 +104,7 @@ pub fn finalize_result(
 #[track_caller]
 pub fn finalize_result_with_coordinates(
     result: SolverResult,
-    model: &Model,
+    model: &ModelCore,
     coordinates: SourceCoordinates,
 ) -> SolverResult {
     let plan = SourceProjectionPlan::new(coordinates);
@@ -180,7 +181,7 @@ impl ProjectionCoordinates<'_> {
 #[inline]
 fn finalize_result_retaining(
     result: SolverResult,
-    model: &oximo_core::Model,
+    model: &oximo_core::ModelCore,
     variables: &SourceIndices,
     retained: &FxHashSet<VarId>,
     projection: ProjectionCoordinates<'_>,
@@ -555,7 +556,7 @@ fn valid_soc_dual(z: &[f64], cone: &SocConstraint) -> bool {
 }
 
 /// Drop cone duals whose shape or head signs do not match the source cone.
-fn retain_valid_soc_duals(result: &mut SolverResult, model: &oximo_core::Model) {
+fn retain_valid_soc_duals(result: &mut SolverResult, model: &oximo_core::ModelCore) {
     if result.soc_dual.is_empty() {
         return;
     }
@@ -587,7 +588,7 @@ pub struct SourceCoordinates {
 impl SourceCoordinates {
     /// Capture the source model's current coordinate counts.
     #[must_use]
-    pub fn capture(model: &Model) -> Self {
+    pub fn capture(model: &ModelCore) -> Self {
         Self {
             variables: model.num_variables(),
             algebraic_constraints: model.constraints().algebraic().len(),
@@ -721,13 +722,13 @@ impl SourceProjectionPlan {
     /// Capture coordinate counts and an immutable parameter declaration prefix
     /// before solving or transforming.
     #[must_use]
-    pub fn capture(source: &Model) -> Self {
+    pub fn capture(source: &ModelCore) -> Self {
         Self::with_coordinates(source, SourceCoordinates::capture(source))
     }
 
     /// Capture parameters now while using previously captured coordinate counts.
     #[must_use]
-    pub fn with_coordinates(source: &Model, coordinates: SourceCoordinates) -> Self {
+    pub fn with_coordinates(source: &ModelCore, coordinates: SourceCoordinates) -> Self {
         Self { parameters: Some(source.parameter_declarations()), ..Self::new(coordinates) }
     }
 
@@ -805,11 +806,11 @@ impl SourceProjectionPlan {
 ///
 /// Model and point provenance are checked at runtime.
 pub struct SourceProjection<'a> {
-    source: &'a Model,
+    source: &'a ModelCore,
     plan: Cow<'a, SourceProjectionPlan>,
     objective: ObjectiveTransform,
     reevaluate: Option<SourceObjective<'a>>,
-    transformed: Option<&'a Model>,
+    transformed: Option<&'a ModelCore>,
     parameters: ParameterDeclarations,
     parameter_count: usize,
 }
@@ -821,14 +822,14 @@ impl<'a> SourceProjection<'a> {
     /// Use [`Self::with_coordinates`] when an in-place reformulation has already
     /// appended generated entities.
     #[must_use]
-    pub fn capture(source: &'a Model) -> Self {
+    pub fn capture(source: &'a ModelCore) -> Self {
         Self::with_coordinates(source, SourceCoordinates::capture(source))
     }
 
     /// Use coordinate counts captured earlier and freeze parameter declarations
     /// now.
     #[must_use]
-    pub fn with_coordinates(source: &'a Model, coordinates: SourceCoordinates) -> Self {
+    pub fn with_coordinates(source: &'a ModelCore, coordinates: SourceCoordinates) -> Self {
         let parameters = source.parameter_declarations();
         let plan = SourceProjectionPlan::new(coordinates);
         let parameter_count = parameters.len();
@@ -845,7 +846,7 @@ impl<'a> SourceProjection<'a> {
 
     /// Borrow a reusable plan without copying its membership sets.
     #[must_use]
-    pub fn with_plan(source: &'a Model, plan: &'a SourceProjectionPlan) -> Self {
+    pub fn with_plan(source: &'a ModelCore, plan: &'a SourceProjectionPlan) -> Self {
         let parameters = plan.parameters.clone().unwrap_or_else(|| source.parameter_declarations());
         let parameter_count = parameters.len();
         Self {
@@ -917,7 +918,7 @@ impl<'a> SourceProjection<'a> {
     /// The transformed model must be the source itself or a descendant fork or
     /// reformulation.
     #[must_use]
-    pub fn from_transformed(mut self, transformed: &'a Model) -> Self {
+    pub fn from_transformed(mut self, transformed: &'a ModelCore) -> Self {
         let inherited = self.source.shared_parameter_prefix(transformed).unwrap_or(usize::MAX);
         self.parameter_count = self.parameters.len().min(inherited);
         self.transformed = Some(transformed);
@@ -1117,14 +1118,14 @@ impl std::fmt::Debug for SourceProjection<'_> {
             .field("plan", &self.plan)
             .field("objective", &self.objective)
             .field("reevaluate", &self.reevaluate.is_some())
-            .field("transformed", &self.transformed.map(Model::id))
+            .field("transformed", &self.transformed.map(ModelCore::id))
             .field("parameters", &self.parameter_count)
             .finish()
     }
 }
 
 fn check_source_coordinates(
-    model: &Model,
+    model: &ModelCore,
     plan: &SourceProjectionPlan,
 ) -> Result<(), ProjectionError> {
     let coordinates = plan.coordinates;

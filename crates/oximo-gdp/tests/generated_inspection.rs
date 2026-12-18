@@ -1,7 +1,7 @@
 use oximo_gdp::prelude::*;
 
 fn model_with_hull() -> (Model, GdpReformulationReport) {
-    let model = Model::new("Hull report inspection");
+    let model = Model::untyped("Hull report inspection");
 
     variable!(model, 0.0 <= x <= 4.0);
     constraint!(model, original, x <= 4.0);
@@ -63,7 +63,7 @@ fn gdp_variable_iterator_can_be_returned_from_a_local_report() {
 
 #[test]
 fn empty_unbound_gdp_report_inspection_is_empty() {
-    let model = Model::new("unbound report inspection");
+    let model = Model::untyped("unbound report inspection");
     let report = GdpReformulationReport::default();
     assert_eq!(report.generated_variables(&model).len(), 0);
 }
@@ -111,7 +111,7 @@ fn gdp_display_includes_every_generated_row_and_excludes_declared_rows() {
 
 #[test]
 fn an_empty_gdp_report_displays_only_its_summary() {
-    let model = Model::new("empty GDP display");
+    let model = Model::untyped("empty GDP display");
     let report = GdpReformulationReport::default();
     assert_eq!(
         report.display(&model).to_string(),

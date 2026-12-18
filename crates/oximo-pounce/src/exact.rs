@@ -2,11 +2,11 @@
 //! [`NlpEvaluator`] (exact gradient, sparse Jacobian, and sparse Hessian of
 //! the Lagrangian) into the shared [`crate::tnlp`] adapter.
 
+use oximo_core::ModelCore;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use oximo_autodiff::NlpEvaluator;
-use oximo_core::Model;
 use oximo_solver::SolverError;
 
 use crate::tnlp::DerivativeOracle;
@@ -19,14 +19,14 @@ pub(crate) type Resident = crate::tnlp::Resident<NlpEvaluator>;
 ///
 /// Fails only when the model has no objective, which
 /// [`crate::translate::setup`] already verifies.
-pub(crate) fn build(model: &Model) -> Result<Oracle, SolverError> {
+pub(crate) fn build(model: &ModelCore) -> Result<Oracle, SolverError> {
     let eval =
         NlpEvaluator::new(model).map_err(|e| SolverError::Backend(format!("autodiff: {e}")))?;
     Ok(Rc::new(RefCell::new(eval)))
 }
 
 pub(crate) fn build_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &oximo_solver::prepare::LoweringContext<'_>,
 ) -> Result<Oracle, SolverError> {
     let evaluator = NlpEvaluator::__new_at(model, prepared.arena())
@@ -58,7 +58,7 @@ pub(crate) fn supports_resident(_oracle: &Oracle) -> bool {
 
 /// Exact derivatives always drive the `TNLP` surface directly.
 pub(crate) fn run(
-    model: &Model,
+    model: &ModelCore,
     oracle: &Oracle,
     prep: &crate::translate::Prepared,
     opts: &crate::options::PounceOptions,

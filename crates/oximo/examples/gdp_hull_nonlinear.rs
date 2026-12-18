@@ -36,7 +36,7 @@ use oximo::prelude::*;
 use oximo::{ScipOptions, solvers::Scip};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::new("shifted nonlinear Hull");
+    let model = Model::untyped("shifted nonlinear Hull");
 
     variable!(model, 1.0 <= flow <= 4.0);
     let active = disjunct!(model, active, |d| {

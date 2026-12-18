@@ -2,6 +2,7 @@
 //! validation rejects, with the same error.
 
 use super::*;
+use oximo_core::Model;
 use oximo_core::prelude::*;
 use oximo_expr::{Expr, ExprNode, UnaryOp};
 use oximo_solver::ExpressionOperator;
@@ -76,7 +77,7 @@ const PLACES: [Place; 9] = [
 ];
 
 fn model_with(place: Place, body: &dyn Fn(&Model, ExprId, ExprId) -> ExprId, p: f64) -> Model {
-    let model = Model::new("planning parity");
+    let model = Model::untyped("planning parity");
     variable!(model, 1.0 <= x <= 2.0);
     param!(model, denominator = p);
     let x = (x + 0.0).id();
@@ -132,7 +133,7 @@ fn planning_rejects_exactly_what_operator_validation_rejects() {
 
 #[test]
 fn zero_powers_do_not_hide_zero_denominators_in_affine_rows() {
-    let model = Model::new("hidden zero denominator");
+    let model = Model::untyped("hidden zero denominator");
     variable!(model, 1.0 <= x <= 2.0);
     param!(model, p = 0.0);
     let lhs = (x + (x / p).powi(0)).as_affine().unwrap();
@@ -150,7 +151,7 @@ fn zero_powers_do_not_hide_zero_denominators_in_affine_rows() {
 
 #[test]
 fn rejected_row_replacement_keeps_resident_rows() {
-    let model = Model::new("rejected replacement");
+    let model = Model::untyped("rejected replacement");
     variable!(model, 1.0 <= x <= 2.0);
     param!(model, p = 1.0);
     let row = constraint!(model, row, (x / p).exp() <= 10.0);
@@ -183,7 +184,7 @@ fn quiet_env() -> Env {
 fn resident_refresh_validates_changed_bodies_before_mutation() {
     use oximo_solver::{Solver, UniversalOptionsExt};
 
-    let model = Model::new("resident zero denominator");
+    let model = Model::untyped("resident zero denominator");
     variable!(model, 1.0 <= x <= 2.0);
     param!(model, p = 1.0);
     // Affine after extraction: the zero power hides the division.
@@ -207,7 +208,7 @@ fn resident_refresh_validates_changed_bodies_before_mutation() {
 
 #[test]
 fn shared_validation_across_rows_still_rejects_zero_denominators() {
-    let model = Model::new("shared zero powers");
+    let model = Model::untyped("shared zero powers");
     variable!(model, 1.0 <= x <= 2.0);
     variable!(model, 1.0 <= y <= 2.0);
     param!(model, p = 1.0);

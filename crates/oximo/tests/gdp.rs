@@ -16,7 +16,7 @@ fn exports_point_to_the_cone_output_only_for_generated_cones() {
         ]
     };
 
-    let model = Model::new("source cone");
+    let model = Model::untyped("source cone");
     variable!(model, flow);
     variable!(model, 0.0 <= bound <= 2.0);
     model.add_soc_constraint("cone", [flow], bound);
@@ -28,7 +28,7 @@ fn exports_point_to_the_cone_output_only_for_generated_cones() {
     }
 
     for output in [GdpConeOutput::Native, GdpConeOutput::Algebraic] {
-        let model = Model::new("generated cone");
+        let model = Model::untyped("generated cone");
         variable!(model, -2.0 <= flow <= 2.0);
         variable!(model, -2.0 <= height <= 2.0);
         boolean_variable!(model, inside);
@@ -57,7 +57,7 @@ fn exports_point_to_the_cone_output_only_for_generated_cones() {
 fn exports_reject_unresolved_gdp_before_writing() {
     #[cfg(feature = "io")]
     {
-        let m = Model::new("export GDP");
+        let m = Model::untyped("export GDP");
         boolean_variable!(m, y);
         logical_constraint!(m, y);
         objective!(m, Feasibility);
@@ -88,7 +88,7 @@ fn exports_reject_unresolved_gdp_before_writing() {
 fn solve_time_reformulation_preserves_handles_and_applies_overrides() {
     use oximo::{GdpSolveError, HighsOptions, solvers::Highs};
 
-    let model = Model::new("solve-time choices");
+    let model = Model::untyped("solve-time choices");
     variable!(model, x);
     boolean_variable!(model, active[i in 0..3]);
     boolean_variable!(model, spare[i in 0..3]);
@@ -120,7 +120,7 @@ fn solve_time_reformulation_preserves_handles_and_applies_overrides() {
         assert_eq!(row.upper_m.unwrap().value, expected);
     }
 
-    let nonlinear = Model::new("unsupported backend");
+    let nonlinear = Model::untyped("unsupported backend");
     variable!(nonlinear, 0.0 <= z <= 3.0);
     let branch = disjunct!(nonlinear, |d| {
         constraint!(d, z.exp() <= 4.0);
@@ -138,7 +138,7 @@ fn solve_time_reformulation_preserves_handles_and_applies_overrides() {
 #[test]
 fn linear_gdp_matches_enumerated_branch_optimum_and_persistent_rejects_new_logic() {
     use oximo::{HighsOptions, solvers::Highs};
-    let model = Model::new("GDP MILP");
+    let model = Model::untyped("GDP MILP");
     variable!(model,0.0<=x<=10.0);
     variable!(model,0.0<=z<=10.0);
     let a = disjunct!(model, a, |d| {
@@ -156,7 +156,7 @@ fn linear_gdp_matches_enumerated_branch_optimum_and_persistent_rejects_new_logic
     assert!(Highs.solve(&model, &HighsOptions::default()).is_err());
     let mut best = f64::NEG_INFINITY;
     for (x_bound, z_bound) in [(2.0, 8.0), (7.0, 1.0)] {
-        let branch = Model::new("branch");
+        let branch = Model::untyped("branch");
         variable!(branch,0.0<=x<=x_bound);
         variable!(branch,0.0<=z<=z_bound);
         objective!(branch, Max, 3.0 * x + z);
@@ -184,7 +184,7 @@ fn linear_gdp_matches_enumerated_branch_optimum_and_persistent_rejects_new_logic
 fn direct_cardinality_with_repeated_terms_solves_correctly() {
     use oximo::{HighsOptions, solvers::Highs};
     for cancel in [false, true] {
-        let model = Model::new("compact cardinality");
+        let model = Model::untyped("compact cardinality");
         boolean_variable!(model, a);
         boolean_variable!(model, b);
         if cancel {
@@ -207,7 +207,7 @@ fn direct_cardinality_with_repeated_terms_solves_correctly() {
 #[test]
 fn nonlinear_gdp_matches_enumerated_branch_models() {
     use oximo::{ScipOptions, solvers::Scip};
-    let m = Model::new("GDP MINLP");
+    let m = Model::untyped("GDP MINLP");
     variable!(m,0.0<=x<=3.0);
     let a = disjunct!(m, a, |d| {
         constraint!(d, x.exp() <= 2.0);
@@ -222,7 +222,7 @@ fn nonlinear_gdp_matches_enumerated_branch_models() {
     assert_eq!(result.termination, TerminationStatus::Optimal);
     let mut best = f64::NEG_INFINITY;
     for bound in [2.0, 4.0] {
-        let branch = Model::new("nonlinear branch");
+        let branch = Model::untyped("nonlinear branch");
         variable!(branch,0.0<=x<=3.0);
         constraint!(branch, x.exp() <= bound);
         objective!(branch, Max, x);
@@ -241,7 +241,7 @@ fn nonlinear_gdp_matches_enumerated_branch_models() {
 fn global_bound_tightening_strengthens_lp_relaxation_without_changing_milp_optimum() {
     use oximo::{HighsOptions, solvers::Highs};
     for tighten in [false, true] {
-        let model = Model::new("GDP global cap");
+        let model = Model::untyped("GDP global cap");
         variable!(model, 0.0 <= x <= 1000.0);
         constraint!(model, x <= 10.0);
         boolean_variable!(model, active);
@@ -255,7 +255,7 @@ fn global_bound_tightening_strengthens_lp_relaxation_without_changing_milp_optim
         assert_eq!(integer.termination, TerminationStatus::Optimal);
         assert!((integer.objective().unwrap() - 12.0).abs() < 1e-7);
 
-        let relaxation = Model::new("GDP LP relaxation");
+        let relaxation = Model::untyped("GDP LP relaxation");
         variable!(relaxation, 0.0 <= flow <= 1000.0);
         variable!(relaxation, 0.0 <= selection <= 1.0);
         constraint!(relaxation, flow <= 10.0);
@@ -273,7 +273,7 @@ fn global_bound_tightening_strengthens_lp_relaxation_without_changing_milp_optim
 fn hierarchical_big_m_strengthens_the_lp_and_preserves_the_milp_optimum() {
     use oximo::{HighsOptions, solvers::Highs};
     for enabled in [false, true] {
-        let model = Model::new("hierarchical Big-M");
+        let model = Model::untyped("hierarchical Big-M");
         variable!(model, 0.0 <= x <= 10.0);
         boolean_variable!(model, parent);
         boolean_variable!(model, other);
@@ -293,7 +293,7 @@ fn hierarchical_big_m_strengthens_the_lp_and_preserves_the_milp_optimum() {
 
         // Copy the actual generated rows, replacing all variables with continuous
         // ones. This exercises the emitted coefficients rather than rebuilding M rows.
-        let relaxation = Model::new("hierarchical LP relaxation");
+        let relaxation = Model::untyped("hierarchical LP relaxation");
         let variables: Vec<_> = model
             .resolved_variables()
             .iter()
@@ -323,7 +323,7 @@ fn hierarchical_big_m_strengthens_the_lp_and_preserves_the_milp_optimum() {
 fn ill_scaled_big_m_is_rejected_and_tighter_bounds_preserve_the_active_optimum() {
     use oximo::{HighsOptions, solvers::Highs};
     for upper in [false, true] {
-        let model = Model::new("small active bound");
+        let model = Model::untyped("small active bound");
         variable!(model, -1e14 <= x <= 1e14);
         boolean_variable!(model, active);
         logical_constraint!(model, active);
@@ -354,7 +354,7 @@ fn ill_scaled_big_m_is_rejected_and_tighter_bounds_preserve_the_active_optimum()
 #[test]
 fn sos_then_hull_solve_preserves_original_values_without_leaking_auxiliaries() {
     use oximo::{HighsOptions, solvers::Highs};
-    let model = Model::new("SOS and Hull source values");
+    let model = Model::untyped("SOS and Hull source values");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, 0.0 <= y <= 4.0);

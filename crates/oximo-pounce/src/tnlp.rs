@@ -5,11 +5,11 @@
 //! solve through [`run`], so warm starts, option handling, statistics, and log
 //! capture behave identically regardless of where derivatives come from.
 
+use oximo_core::ModelCore;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::rc::Rc;
 
-use oximo_core::Model;
 use oximo_solver::{DualStatus, SolverError};
 use pounce_rs::pounce_nlp::solve_statistics::SolveStatistics;
 use pounce_rs::presolve::{ExpressionProvider, FbbtTape, PresolveOptions, WarmPoint};
@@ -65,7 +65,7 @@ fn to_index(v: usize) -> Index {
 /// Warm-starts from `warm` when given, and reads iteration
 /// statistics back off the application after the solve.
 pub(crate) fn run<O: DerivativeOracle + 'static>(
-    model: &Model,
+    model: &ModelCore,
     oracle: &Rc<RefCell<O>>,
     prep: &Prepared,
     opts: &PounceOptions,
@@ -170,7 +170,7 @@ pub(crate) fn run<O: DerivativeOracle + 'static>(
 
 fn wrap_with_fbbt_if_enabled<O: DerivativeOracle + 'static>(
     app: &mut IpoptApplication,
-    model: &Model,
+    model: &ModelCore,
     oracle: &Rc<RefCell<O>>,
     prep: &Prepared,
     tnlp: &Rc<RefCell<OximoTnlp<O>>>,
@@ -710,6 +710,7 @@ impl<O: DerivativeOracle> TNLP for OximoTnlp<O> {
 #[cfg(test)]
 mod search_curvature_tests {
     use super::*;
+    use oximo_core::Model;
     use oximo_core::{objective, variable};
     use oximo_solver::prepare::LoweringContext;
 
@@ -720,7 +721,7 @@ mod search_curvature_tests {
 
     #[test]
     fn interior_curvature_and_exact_local_hessians_are_preserved() {
-        let model = Model::new("curvature probes");
+        let model = Model::untyped("curvature probes");
 
         variable!(model, -2.0 <= x <= 2.0);
         objective!(model, Min, -x.powi(2));
@@ -806,12 +807,13 @@ mod log_tests {
 #[cfg(all(test, not(feature = "enzyme")))]
 mod fbbt_tests {
     use super::*;
+    use oximo_core::Model;
     use oximo_core::{constraint, objective, variable};
     use oximo_solver::prepare::LoweringContext;
 
     #[test]
     fn tnlp_expression_provider_tightens_bounds() {
-        let model = Model::new("tnlp_fbbt");
+        let model = Model::untyped("tnlp_fbbt");
         variable!(model, -10.0 <= x <= 10.0);
         objective!(model, Min, x.powi(2));
         constraint!(model, square_cap, x.powi(2) <= 4.0);

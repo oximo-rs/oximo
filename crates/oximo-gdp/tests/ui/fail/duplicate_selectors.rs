@@ -1,6 +1,6 @@
 use oximo_gdp::prelude::*;
 fn main() {
-    let model = Model::new("selectors");
+    let model = Model::untyped("selectors");
     boolean_variable!(model, a);
     boolean_variable!(model, b);
     disjunction!(model, [a, b], ExactlyOne, ExactlyOne);

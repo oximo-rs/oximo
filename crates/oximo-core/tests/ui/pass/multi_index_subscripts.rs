@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("multi_index_subscripts");
+    let model = Model::untyped("multi_index_subscripts");
     variable!(model, pair[i in 0..2, j in 0..2]);
     variable!(model, triple[i in 0..2, j in 0..2, k in 0..2]);
     let (i, j, k) = (0, 1, 0);

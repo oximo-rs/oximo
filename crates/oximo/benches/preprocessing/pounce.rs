@@ -48,7 +48,7 @@ fn classification(criterion: &mut Criterion) {
                 &mut group,
                 &format!("{kind}/{size}/{rows}"),
                 rows,
-                &model,
+                model.core(),
                 benchmark_support::classify,
             );
         }
@@ -65,7 +65,7 @@ fn initialization(criterion: &mut Criterion) {
             &mut group,
             &format!("qcp/crossover/{rows}"),
             rows,
-            &model,
+            model.core(),
             benchmark_support::initialize,
         );
     }
@@ -75,7 +75,7 @@ fn initialization(criterion: &mut Criterion) {
             &mut group,
             &format!("nlp/crossover/{rows}"),
             rows,
-            &model,
+            model.core(),
             benchmark_support::initialize,
         );
     }

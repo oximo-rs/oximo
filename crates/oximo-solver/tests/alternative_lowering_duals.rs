@@ -25,7 +25,7 @@ impl<'a> LowerConstraint<LessThan> for Scaled<'a> {
 
 #[test]
 fn explicit_ir_conversion_preserves_semantic_evaluation_and_dual_defaults() {
-    let model = Model::new("explicit lowering coordinates");
+    let model = Model::untyped("explicit lowering coordinates");
 
     variable!(model, x);
     let handle = model
@@ -46,7 +46,7 @@ fn explicit_ir_conversion_preserves_semantic_evaluation_and_dual_defaults() {
 
 #[test]
 fn finalization_uses_saved_parameters_and_preserves_explicit_semantic_mappings() {
-    let model = Model::new("model-aware result finalization");
+    let model = Model::untyped("model-aware result finalization");
 
     variable!(model, x);
     param!(model, cost = 2.0);
@@ -82,15 +82,15 @@ fn finalization_uses_saved_parameters_and_preserves_explicit_semantic_mappings()
 #[test]
 #[should_panic(expected = "dual provenance belongs to a different model")]
 fn finalization_rejects_a_foreign_model() {
-    let source = Model::new("source");
-    let foreign = Model::new("foreign");
+    let source = Model::untyped("source");
+    let foreign = Model::untyped("foreign");
 
     finalize_result(SolverResult::for_model(&source), &foreign, 0);
 }
 
 #[test]
 fn finalization_keeps_unavailable_dual_markers_after_clearing_uncertified_multipliers() {
-    let model = Model::new("unavailable semantic multipliers");
+    let model = Model::untyped("unavailable semantic multipliers");
 
     variable!(model, x);
     let scaled = model
@@ -107,7 +107,7 @@ fn finalization_keeps_unavailable_dual_markers_after_clearing_uncertified_multip
 
 #[test]
 fn alternative_dual_defaults_survive_normalization_and_preserve_explicit_mappings() {
-    let model = Model::new("dual coordinates");
+    let model = Model::untyped("dual coordinates");
 
     variable!(model, x);
     variable!(model, y);
@@ -196,7 +196,7 @@ impl<'a> LowerConstraint<LessThan> for OpaqueScaled<'a> {
 
 #[test]
 fn evaluation_requires_a_complete_semantic_scalar_pair() {
-    let model = Model::new("semantic evaluation");
+    let model = Model::untyped("semantic evaluation");
 
     variable!(model, x);
     variable!(model, y);
@@ -255,36 +255,31 @@ impl<'a> LowerConstraint<LessThan> for SquaredBound<'a> {
 #[test]
 fn native_lowering_is_checked_even_when_the_source_signature_is_supported() {
     use oximo_solver::{Solver, SolverError};
-    struct LinearOnly;
+    oximo_solver::profile! {
+        /// Affine rows and objectives; integer variables only in an LP relaxation.
+        struct LinearOnly;
+        name = "linear-only";
+        ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+        SingleVariable in [Integer, Binary] => native;
+        operators = all;
+        reject(|f| f.signature.has_discrete_variables(), "continuous models only");
+    }
     impl Solver for LinearOnly {
         type Options = ();
         fn name(&self) -> &str {
-            "linear-only"
+            Self::NAME
         }
         fn profile(
             &self,
             _opts: &Self::Options,
         ) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
-            std::borrow::Cow::Owned({
-                oximo_solver::SolverProfile::new(self.name())
-                    .with_scalar_constraints([oximo_expr::ExprClass::Linear])
-                    .with_scalar_objectives([oximo_expr::ExprClass::Linear])
-                    .with_kinds(
-                        oximo_solver::MODEL_KINDS.into_iter().filter(|&kind| kind == ModelKind::LP),
-                    )
-                    .with_domains([
-                        oximo_solver::VariableDomain::Real,
-                        oximo_solver::VariableDomain::Integer,
-                        oximo_solver::VariableDomain::Binary,
-                    ])
-                    .with_operators(oximo_solver::ExpressionOperator::ALL.iter().copied())
-            })
+            std::borrow::Cow::Borrowed(Self::static_profile())
         }
-        fn solve(&mut self, _: &Model, (): &()) -> Result<SolverResult, SolverError> {
+        fn solve_core(&mut self, _: &ModelCore, (): &()) -> Result<SolverResult, SolverError> {
             unreachable!()
         }
     }
-    let model = Model::new("unsupported selected representation");
+    let model = Model::untyped("unsupported selected representation");
     variable!(model, x >= 0.0);
     objective!(model, Max, x);
     let row = model.add_lowered_constraint(
@@ -302,7 +297,7 @@ fn native_lowering_is_checked_even_when_the_source_signature_is_supported() {
     assert!(declared.function.is::<ScalarFunctionData<Affine>>());
     assert!(declared.set.is::<LessThan>());
     assert!(
-        matches!(&diagnostic.requirement, oximo_solver::Requirement::Constraint(pair) if pair.function.is::<ScalarFunctionData<Quadratic>>())
+        matches!(&diagnostic.requirement, oximo_solver::Requirement::Pair(pair) if pair.function.is::<ScalarFunctionData<Quadratic>>())
     );
 }
 
@@ -312,7 +307,7 @@ fn projection_defaults_cannot_restore_generated_alternative_lowerings() {
 
     for interleaved in [false, true] {
         for certified in [false, true] {
-            let model = Model::new("projected semantic defaults");
+            let model = Model::untyped("projected semantic defaults");
 
             variable!(model, x);
             let original = model.add_lowered_constraint(

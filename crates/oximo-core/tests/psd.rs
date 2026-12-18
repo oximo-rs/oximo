@@ -4,13 +4,17 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[test]
 fn symmetric_variables_are_shared_and_unconstrained_until_psd_registration() {
-    let m = Model::new("matrix");
+    let m = Model::untyped("matrix");
     symmetric_variable!(m, X[3]);
     assert_eq!(m.num_variables(), 6);
     assert_eq!(X[(0, 2)].var_id(), X[(2, 0)].var_id());
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     let cone = psd_constraint!(m, positivity, &X);
-    assert_eq!(m.kind(), ModelKind::SDP);
+    assert!(m.signature().has_psd());
+    assert!(!m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     assert_eq!(m.constraints().positive_semidefinite().len(), 1);
     assert_eq!(m.num_constraints(), 1);
     assert!(m.has_cones());
@@ -20,12 +24,35 @@ fn symmetric_variables_are_shared_and_unconstrained_until_psd_registration() {
     ));
     assert!(m.to_string().contains("positivity: symmetric 3x3"));
     m.set_psd_active(cone, false).unwrap();
-    assert_eq!(m.kind(), ModelKind::LP);
+    assert!(m.signature().is_linear());
+    assert!(!m.signature().has_discrete_variables());
     assert!(!m.has_active_psd_constraints());
     m.set_psd_active(cone, true).unwrap();
-    assert_eq!(m.kind(), ModelKind::SDP);
+    assert!(m.signature().has_psd());
+    assert!(!m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
     variable!(m, _integer, Int);
-    assert_eq!(m.kind(), ModelKind::MISDP);
+    assert!(m.signature().has_psd());
+    assert!(!m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(m.signature().has_discrete_variables());
+}
+
+#[test]
+fn quadratic_rows_outrank_psd_cones_in_the_problem_class() {
+    let m = Model::untyped("quadratic rows and a PSD cone");
+    variable!(m, x);
+    variable!(m, y);
+    psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [x]));
+    assert!(m.signature().has_psd());
+    assert!(!m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
+    constraint!(m, bilinear, x * y <= 1.0);
+    assert!(m.signature().has_quadratic_rows());
+    assert!(!m.signature().has_nonlinear());
+    assert!(!m.signature().has_discrete_variables());
 }
 
 #[test]
@@ -46,7 +73,7 @@ fn triangle_constructors_and_frobenius_use_ordinary_entries() {
 
 #[test]
 fn affine_matrix_arithmetic_and_parameters_remain_symbolic() {
-    let m = Model::new("symbolic");
+    let m = Model::untyped("symbolic");
     symmetric_variable!(m, X[2]);
     variable!(m, t);
     param!(m, p = 2.0);
@@ -73,9 +100,9 @@ fn affine_matrix_arithmetic_and_parameters_remain_symbolic() {
 
 #[test]
 fn invalid_registrations_preserve_existing_registries() {
-    let m = Model::new("validation");
+    let m = Model::untyped("validation");
     variable!(m, x);
-    let other = Model::new("other");
+    let other = Model::untyped("other");
     symmetric_variable!(other, foreign[2]);
     assert!(catch_unwind(AssertUnwindSafe(|| m.add_psd_constraint("foreign", &foreign))).is_err());
     assert_eq!(m.num_psd_constraints(), 0);
@@ -102,7 +129,7 @@ fn invalid_registrations_preserve_existing_registries() {
 
 #[test]
 fn indexed_psd_forks_remap_in_deterministic_order_and_roll_back_errors() {
-    let m = Model::new("indexed");
+    let m = Model::untyped("indexed");
     variable!(m, x);
     param!(m, p = 1.0);
     // More than the parallel-registration threshold, with new roots per worker.
@@ -135,14 +162,17 @@ fn indexed_psd_forks_remap_in_deterministic_order_and_roll_back_errors() {
 
 #[test]
 fn reformulated_clone_preserves_psd_registry_and_parameters() {
-    let m = Model::new("source");
+    let m = Model::untyped("source");
     variable!(m, x);
     param!(m, p = 2.0);
     let handle = psd_constraint!(m, positivity, SymmetricMatrix::from_upper_triangle(1, [x + p]));
     let copy = m.to_reformulated_sos_model(SosReformulationOptions::default()).unwrap();
     let cloned = copy.model();
     assert_ne!(cloned.id(), m.id());
-    assert_eq!(cloned.kind(), ModelKind::SDP);
+    assert!(cloned.signature().has_psd());
+    assert!(!cloned.signature().has_quadratic_rows());
+    assert!(!cloned.signature().has_nonlinear());
+    assert!(!cloned.signature().has_discrete_variables());
     assert_eq!(cloned.psd_constraint_id("positivity"), Some(handle.psd_id()));
     assert_eq!(
         cloned.psd_constraints()[0].matrix.upper_triangle(),

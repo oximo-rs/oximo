@@ -3,7 +3,7 @@ use oximo_core::prelude::*;
 use oximo_solver::{PersistentSolver, Requirement, Solver, SolverError};
 
 fn sos_model() -> (Model, SosConstraintHandle) {
-    let m = Model::new("clarabel_sos");
+    let m = Model::untyped("clarabel_sos");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Feasibility);
@@ -20,7 +20,7 @@ fn clarabel_rejects_sos_constraints() {
         matches!(
             &error,
             SolverError::IncompatibleModel(report) if report.errors.iter().any(|diagnostic|
-                diagnostic.requirement == Requirement::Sos(SosType::Sos1)
+                diagnostic.requirement == Requirement::sos(SosType::Sos1)
                     && diagnostic.constraint() == Some(choice.id()))
         ),
         "{error}"
@@ -36,7 +36,7 @@ fn clarabel_persistent_rejects_sos_constraints() {
         matches!(
             &error,
             SolverError::IncompatibleModel(report) if report.errors.iter().any(|diagnostic|
-                diagnostic.requirement == Requirement::Sos(SosType::Sos1)
+                diagnostic.requirement == Requirement::sos(SosType::Sos1)
                     && diagnostic.constraint() == Some(choice.id()))
         ),
         "{error}"

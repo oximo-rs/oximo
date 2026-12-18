@@ -14,7 +14,7 @@ use oximo::solvers::Scip;
 pub fn bench(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("preprocessing/scip_snapshot");
     for rows in [32_u32, 1_024, 8_192] {
-        let model = Model::new("scip_snapshot_bench");
+        let model = Model::untyped("scip_snapshot_bench");
         let x = model.__var("x").lb(0.0).build();
         let y = model.__var("y").lb(0.0).build();
         model.__minimize(x + y);

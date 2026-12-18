@@ -1,0 +1,32 @@
+error[E0277]: `Clarabel` cannot solve `IndicatorFunctionData`-in-`IndicatorSet`
+ --> tests/ui/fail/clarabel_indicator.rs:9:11
+  |
+9 |     model.add_indicator_constraint("on", z, true, x.le(3.0));
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+  |
+  = help: the trait `Supports<IndicatorFunctionData, IndicatorSet>` is not implemented for `Clarabel`
+  = note: see the generated support table in the documentation of `Clarabel`
+  = note: or build the model with `Model::untyped` to defer the check to solve time
+  = help: `Clarabel` implements trait `Supports<F, S>`:
+            Supports<AnyScalarFunctionData, S>
+            Supports<ScalarFunctionData<Dynamic>, S>
+            Supports<ScalarFunctionData<oximo::Affine>, EqualTo>
+            Supports<ScalarFunctionData<oximo::Affine>, GreaterThan>
+            Supports<ScalarFunctionData<oximo::Affine>, LessThan>
+            Supports<ScalarFunctionData<oximo::Affine>, ObjectiveSet>
+            Supports<ScalarFunctionData<oximo::Affine>, oximo::Interval>
+            Supports<ScalarFunctionData<oximo::Constant>, S>
+            Supports<ScalarFunctionData<oximo::Quadratic>, GreaterThan>
+            Supports<ScalarFunctionData<oximo::Quadratic>, LessThan>
+            Supports<ScalarFunctionData<oximo::Quadratic>, ObjectiveSet>
+            Supports<VectorAffineData, RotatedSecondOrderCone>
+            Supports<VectorAffineData, oximo::SecondOrderCone>
+note: required by a bound in `oximo::Model::<T>::add_indicator_constraint`
+ --> $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | impl<T: Target> Model<T> {
+...
+  |     pub fn add_indicator_constraint<'a>(
+...
+  |         T: Supports<IndicatorFunctionData, IndicatorSet>,
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::add_indicator_constraint`

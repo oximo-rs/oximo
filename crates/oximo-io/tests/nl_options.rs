@@ -9,7 +9,7 @@ use oximo_io::{
 use tempfile::TempDir;
 
 fn simple_lp() -> Model {
-    let m = Model::new("opt");
+    let m = Model::untyped("opt");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Min, x + 2.0 * y);
@@ -29,7 +29,7 @@ fn no_comments() {
 #[test]
 fn precision_knob() {
     let m = {
-        let m = Model::new("p");
+        let m = Model::untyped("p");
         variable!(m, x);
         objective!(m, Min, x * std::f64::consts::PI);
         constraint!(m, c0, x >= 0.0);
@@ -46,7 +46,7 @@ fn precision_knob() {
 #[test]
 fn nonfinite_strings() {
     let m = {
-        let m = Model::new("nf");
+        let m = Model::untyped("nf");
         variable!(m, f64::NEG_INFINITY <= x <= f64::INFINITY);
         objective!(m, Min, x);
         constraint!(m, c0, x >= 0.0);
@@ -66,7 +66,7 @@ fn nonfinite_strings() {
 
 #[test]
 fn nonfinite_constant_in_residual() {
-    let m = Model::new("nf_res");
+    let m = Model::untyped("nf_res");
     variable!(m, x);
     objective!(m, Min, f64::INFINITY * x.sin());
     constraint!(m, c0, x >= 0.0);
@@ -86,7 +86,7 @@ fn nonfinite_constant_in_residual() {
 
 #[test]
 fn rejects_semi_domains() {
-    let m = Model::new("semic");
+    let m = Model::untyped("semic");
     variable!(m, 0.0 <= x <= 10.0, SemiCont(2.0));
     objective!(m, Min, x);
     let err = to_nl_string_with(&m, &WriteOptions::default()).unwrap_err();
@@ -95,7 +95,7 @@ fn rejects_semi_domains() {
         "expected UnsupportedDomain(SemiContinuous), got {err:?}"
     );
 
-    let m = Model::new("semii");
+    let m = Model::untyped("semii");
     variable!(m, 0.0 <= x <= 10.0, SemiInt(2.0));
     objective!(m, Min, x);
     let err = to_nl_string_with(&m, &WriteOptions::default()).unwrap_err();
@@ -219,7 +219,7 @@ fn d_segment_hook() {
 #[test]
 fn complementarity_in_r() {
     let m = {
-        let m = Model::new("comp");
+        let m = Model::untyped("comp");
         variable!(m, x >= 0.0);
         objective!(m, Min, x);
         constraint!(m, c0, x >= 0.0);

@@ -120,7 +120,7 @@ Reference coordinates default to zero. Restricted-domain functions such as
 ```rust
 use oximo_gdp::prelude::*;
 
-let model = Model::new("logarithmic Hull");
+let model = Model::untyped("logarithmic Hull");
 variable!(model, 1.0 <= flow <= 4.0);
 boolean_variable!(model, active);
 disjunct_constraint!(model, active, flow.ln() <= 3.0_f64.ln());
@@ -165,7 +165,7 @@ exactly one branch by default:
 ```rust
 use oximo_gdp::prelude::*;
 
-let model = Model::new("unit selection");
+let model = Model::untyped("unit selection");
 variable!(model, 0.0 <= flow <= 10.0);
 variable!(model, 0.0 <= cost <= 2.0);
 let small = disjunct!(model, small, |d| {
@@ -217,7 +217,7 @@ Choose a default method and override individual disjunctions:
 
 ```rust
 # use oximo_gdp::prelude::*;
-# let model = Model::new("mixed methods");
+# let model = Model::untyped("mixed methods");
 # variable!(model, 0.0 <= x <= 4.0);
 # boolean_variable!(model, active);
 # boolean_variable!(model, other);
@@ -240,7 +240,7 @@ You can inspect a validated size summary before changing the model, and cap expa
 ```rust
 use oximo_gdp::prelude::*;
 
-let model = Model::new("planned Hull");
+let model = Model::untyped("planned Hull");
 variable!(model, 0.0 <= x <= 4.0);
 boolean_variable!(model, active);
 disjunct_constraint!(model, active, x <= 2.0);

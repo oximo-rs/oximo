@@ -6,7 +6,7 @@ use oximo_solver::{PersistentSolver, Solver, TerminationStatus};
 
 #[test]
 fn persistent_matches_cold_solve_on_objective_sweep() {
-    let m = Model::new("pricing");
+    let m = Model::untyped("pricing");
     param!(m, p1 = 0.0);
     variable!(m, x1 >= 0.0);
     variable!(m, x2 >= 0.0);
@@ -28,7 +28,7 @@ fn persistent_matches_cold_solve_on_objective_sweep() {
 
 #[test]
 fn persistent_rebuilds_on_constraint_rhs_change() {
-    let m = Model::new("capacity");
+    let m = Model::untyped("capacity");
     param!(m, cap = 100.0);
     variable!(m, x1 >= 0.0);
     variable!(m, x2 >= 0.0);
@@ -48,7 +48,7 @@ fn persistent_rebuilds_on_constraint_rhs_change() {
 
 #[test]
 fn persistent_bound_change_via_fix() {
-    let m = Model::new("bounds");
+    let m = Model::untyped("bounds");
     variable!(m, x1 >= 0.0);
     variable!(m, x2 >= 0.0);
     constraint!(m, labor, 2.0 * x1 + x2 <= 100.0);
@@ -66,7 +66,7 @@ fn persistent_bound_change_via_fix() {
 
 #[test]
 fn persistent_feasibility_no_objective() {
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, 0.0 <= y <= 10.0);
     constraint!(m, c, x + y == 5.0);
@@ -84,7 +84,7 @@ fn persistent_feasibility_no_objective() {
 
 #[test]
 fn persistent_reset_rebuilds_cleanly() {
-    let m = Model::new("reset");
+    let m = Model::untyped("reset");
     variable!(m, x1 >= 0.0);
     variable!(m, x2 >= 0.0);
     constraint!(m, labor, 2.0 * x1 + x2 <= 100.0);
@@ -104,7 +104,7 @@ fn persistent_reset_rebuilds_cleanly() {
 
 #[test]
 fn persistent_rebuilds_on_new_constraint() {
-    let m = Model::new("grow");
+    let m = Model::untyped("grow");
     variable!(m, x1 >= 0.0);
     variable!(m, x2 >= 0.0);
     constraint!(m, labor, 2.0 * x1 + x2 <= 100.0);
@@ -125,7 +125,7 @@ fn persistent_rebuilds_on_new_constraint() {
 
 #[test]
 fn persistent_milp_objective_sweep() {
-    let m = Model::new("knap");
+    let m = Model::untyped("knap");
     param!(m, v0 = 1.0);
     variable!(m, x0 >= 0.0, Int);
     variable!(m, x1 >= 0.0, Int);
@@ -144,7 +144,7 @@ fn persistent_milp_objective_sweep() {
 
 #[test]
 fn persistent_nonlinear_refresh_in_lazy_update_mode() {
-    let model = Model::new("lazy_refresh");
+    let model = Model::untyped("lazy_refresh");
     param!(model, price = 1.0);
     variable!(model, x, lb = 0.0, ub = 2.0);
     variable!(model, y, lb = 0.0, ub = 2.0);

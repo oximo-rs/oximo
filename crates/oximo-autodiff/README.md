@@ -44,7 +44,7 @@ use oximo_core::Model;
 use oximo_core::prelude::*;
 use oximo_autodiff::NlpEvaluator;
 
-let m = Model::new("nlp");
+let m = Model::untyped("nlp");
 variable!(m, -10.0 <= x <= 10.0);
 variable!(m, -10.0 <= y <= 10.0);
 objective!(m, Min, (1.0 - x).powi(2) + 100.0 * (y - x.powi(2)).powi(2));

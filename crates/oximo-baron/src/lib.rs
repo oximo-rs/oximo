@@ -16,21 +16,34 @@ pub use translate::benchmark_support;
 pub use options::BaronOptions;
 pub use translate::solve;
 
-use oximo_core::{Model, ModelKind};
-use oximo_solver::{
-    ExpressionOperator, Iis, InfeasibilityDiagnosis, MODEL_KINDS, Solver, SolverError,
-    SolverProfile, SolverResult,
-};
-use std::{borrow::Cow, sync::LazyLock};
+use oximo_core::ModelCore;
+use oximo_solver::{Iis, InfeasibilityDiagnosis, Solver, SolverError, SolverProfile, SolverResult};
+use std::borrow::Cow;
 
-/// BARON backend. Writes an oximo [`Model`] to a temporary `.bar` file, invokes
-/// the `baron` executable, and parses the result.
-#[derive(Debug, Default, Clone)]
-pub struct Baron {
-    /// Optional override for the BARON executable path. When `None`, `"baron"`
-    /// is looked up from `PATH`. Overridden per-call by
-    /// [`BaronOptions::baron_path`].
-    pub exec: Option<String>,
+oximo_solver::profile! {
+    /// BARON backend. Writes an oximo [`Model`] to a temporary `.bar` file, invokes
+    /// the `baron` executable, and parses the result.
+    #[derive(Debug, Default, Clone)]
+    pub struct Baron {
+        /// Optional override for the BARON executable path. When `None`, `"baron"`
+        /// is looked up from `PATH`. Overridden per-call by
+        /// [`BaronOptions::baron_path`].
+        pub exec: Option<String>,
+    }
+
+    name = "BARON";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    Indicator in [IndicatorSet] => after(IndicatorBigM);
+    VariableVector in [Sos1, Sos2] => after(SosBinary);
+    operators = all except [
+        Unary(Cbrt), Unary(Expm1), Unary(Log2), Unary(Log1p), Unary(Sin), Unary(Cos),
+        Unary(Tan), Unary(Asin), Unary(Acos), Unary(Atan), Unary(Sinh), Unary(Cosh),
+        Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2, Min, Max,
+    ];
 }
 
 impl Baron {
@@ -47,64 +60,24 @@ impl Baron {
     }
 }
 
-/// Display name for this backend; the single source for both [`Solver::name`]
-/// and the `solver_name` stamped on every [`SolverResult`].
-pub(crate) const NAME: &str = "BARON";
-
-pub(crate) const fn supported(kind: ModelKind) -> bool {
-    matches!(
-        kind,
-        ModelKind::LP
-            | ModelKind::MILP
-            | ModelKind::QP
-            | ModelKind::MIQP
-            | ModelKind::QCP
-            | ModelKind::MIQCP
-            | ModelKind::SOCP
-            | ModelKind::MISOCP
-            | ModelKind::NLP
-            | ModelKind::MINLP
-    )
-}
-
-static PROFILE: LazyLock<SolverProfile> = LazyLock::new(build_profile);
-
-fn build_profile() -> SolverProfile {
-    use oximo_expr::ExprClass::{Linear, Nonlinear, Quadratic};
-    use oximo_solver::VariableDomain::{Binary, Integer, Real};
-
-    SolverProfile::new(NAME)
-        .with_scalar_constraints([Linear, Quadratic, Nonlinear])
-        .with_scalar_objectives([Linear, Quadratic, Nonlinear])
-        .with_soc(true)
-        .with_kinds(MODEL_KINDS.into_iter().filter(|kind| supported(*kind)))
-        .with_domains([Real, Integer, Binary])
-        .with_operators(
-            ExpressionOperator::ALL.iter().copied().filter(|operator| supports_operator(*operator)),
-        )
-}
-
 impl Solver for Baron {
     type Options = BaronOptions;
 
     fn profile(&self, _opts: &Self::Options) -> Cow<'_, SolverProfile> {
-        Cow::Borrowed(&PROFILE)
+        Cow::Borrowed(Self::static_profile())
     }
 
     fn name(&self) -> &str {
-        NAME
+        Self::NAME
     }
 
+    /// Renders the `.bar` input, whose translation is the local check.
     fn validate_requirements(
         &self,
-        model: &Model,
+        model: &ModelCore,
         opts: &Self::Options,
-        requirements: &oximo_solver::ModelRequirements,
+        _requirements: &oximo_solver::ModelRequirements,
     ) -> Vec<oximo_solver::RequirementDiagnostic> {
-        if !self.profile(opts).check(requirements).is_supported() {
-            return Vec::new();
-        }
-
         translate::validate_model(model, opts)
             .err()
             .map(|error| {
@@ -114,23 +87,17 @@ impl Solver for Baron {
             .collect()
     }
 
-    fn solve(&mut self, model: &Model, opts: &BaronOptions) -> Result<SolverResult, SolverError> {
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        opts: &BaronOptions,
+    ) -> Result<SolverResult, SolverError> {
         translate::solve(model, opts, self.exec.as_deref())
     }
 }
 
 impl InfeasibilityDiagnosis for Baron {
-    fn compute_iis(&mut self, model: &Model, opts: &BaronOptions) -> Result<Iis, SolverError> {
+    fn compute_iis(&mut self, model: &ModelCore, opts: &BaronOptions) -> Result<Iis, SolverError> {
         translate::compute_iis(model, opts, self.exec.as_deref())
-    }
-}
-
-pub(crate) fn supports_operator(operator: oximo_solver::ExpressionOperator) -> bool {
-    use oximo_expr::UnaryOp::{Abs, Exp, Exp2, Log, Log10, Neg, Sqrt};
-    use oximo_solver::ExpressionOperator::{Atan2, Max, Min, Unary};
-    match operator {
-        Unary(op) => matches!(op, Neg | Abs | Sqrt | Exp | Exp2 | Log | Log10),
-        Atan2 | Min | Max => false,
-        _ => true,
     }
 }

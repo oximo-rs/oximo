@@ -21,13 +21,13 @@ help: the following other types implement trait `IntoAffineMatrixEntry<'a>`
   | expression_entries!(Constant, Affine, oximo_expr::VariableDegree, oximo_expr::ParameterDegree);
   | ---------------------------------------------------------------------------------------------- in this macro invocation
   = note: required for `oximo_core::SymmetricMatrix<Expr<'_, oximo_core::Quadratic>>` to implement `IntoSymmetricAffineFunction<'_>`
-note: required by a bound in `model::constraints::<impl oximo_core::Model>::__add_psd_constraint_auto`
- --> src/model/constraints.rs
+note: required by a bound in `oximo_core::Model::<T>::__add_psd_constraint_auto`
+ --> src/model/typed.rs
   |
-  | impl Model {
+  | impl<T: Target> Model<T> {
 ...
   |     pub fn __add_psd_constraint_auto<'a>(
   |         &'a self,
   |         matrix: impl IntoSymmetricAffineFunction<'a>,
-  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `model::constraints::<impl Model>::__add_psd_constraint_auto`
+  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_psd_constraint_auto`
   = note: this error originates in the macro `expression_entries` (in Nightly builds, run with -Z macro-backtrace for more info)

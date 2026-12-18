@@ -1,8 +1,9 @@
 //! Ten-line `.nl` header (always ASCII, even when the body is binary).
 
+use oximo_core::ModelCore;
 use std::io::Write;
 
-use oximo_core::{AlgebraicConstraint, Domain, Model, ResolvedVariable, Sense};
+use oximo_core::{AlgebraicConstraint, Domain, ResolvedVariable, Sense};
 
 use super::analyze::{Analysis, Row};
 use super::options::{NlFormat, WriteOptions};
@@ -116,7 +117,7 @@ impl Stats {
 
 pub(crate) fn write_header<W: Write>(
     w: &mut Writer<'_, W>,
-    model: &Model,
+    model: &ModelCore,
     s: &Stats,
     opts: &WriteOptions,
 ) -> Result<(), IoError> {

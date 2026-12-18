@@ -1,0 +1,37 @@
+error[E0277]: `Highs` cannot solve `ScalarFunctionData<oximo::Quadratic>`-in-`LessThan`
+ --> tests/ui/fail/highs_quadratic_row.rs:7:5
+  |
+7 |     constraint!(model, disk, x * x <= 4.0);
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+  |
+  = help: the trait `Supports<ScalarFunctionData<oximo::Quadratic>, LessThan>` is not implemented for `Highs`
+  = note: see the generated support table in the documentation of `Highs`
+  = note: or build the model with `Model::untyped` to defer the check to solve time
+  = help: `Highs` implements trait `Supports<F, S>`:
+            Supports<AnyScalarFunctionData, S>
+            Supports<IndicatorFunctionData, IndicatorSet>
+            Supports<ScalarFunctionData<Dynamic>, S>
+            Supports<ScalarFunctionData<oximo::Affine>, EqualTo>
+            Supports<ScalarFunctionData<oximo::Affine>, GreaterThan>
+            Supports<ScalarFunctionData<oximo::Affine>, LessThan>
+            Supports<ScalarFunctionData<oximo::Affine>, ObjectiveSet>
+            Supports<ScalarFunctionData<oximo::Affine>, oximo::Interval>
+            Supports<ScalarFunctionData<oximo::Constant>, S>
+            Supports<ScalarFunctionData<oximo::Quadratic>, ObjectiveSet>
+            Supports<SingleVariable, oximo::Binary>
+            Supports<SingleVariable, oximo::Integer>
+            Supports<SingleVariable, oximo::SemiContinuous>
+            Supports<SingleVariable, oximo::SemiInteger>
+            Supports<VariableVectorData, oximo::Sos1>
+            Supports<VariableVectorData, oximo::Sos2>
+            Supports<VariableVectorData, oximo::oximo_core::SpecialOrderedSet>
+note: required by a bound in `oximo::Model::<T>::add_constraint`
+ --> $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | impl<T: Target> Model<T> {
+...
+  |     pub fn add_constraint<F, S>(
+...
+  |         T: Supports<F::Owned, S>,
+  |            ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::add_constraint`
+  = note: this error originates in the macro `constraint` (in Nightly builds, run with -Z macro-backtrace for more info)

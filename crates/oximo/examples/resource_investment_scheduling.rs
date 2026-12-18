@@ -282,7 +282,7 @@ fn technological_precedence_closure() -> [[bool; N_TESTS]; N_TESTS] {
     precedes
 }
 
-fn declare_model_variables<'a>(model: &'a Model, sets: &ModelSets) -> ModelVariables<'a> {
+fn declare_model_variables<'a>(model: &'a Model<Highs>, sets: &ModelSets) -> ModelVariables<'a> {
     let tests = &sets.tests;
     let resources = &sets.resources;
     let products = &sets.products;
@@ -323,7 +323,7 @@ fn declare_model_variables<'a>(model: &'a Model, sets: &ModelSets) -> ModelVaria
 }
 
 fn add_timing_and_sequencing_constraints(
-    model: &Model,
+    model: &Model<Highs>,
     sets: &ModelSets,
     variables: &ModelVariables<'_>,
 ) {
@@ -363,7 +363,7 @@ fn add_timing_and_sequencing_constraints(
 }
 
 fn add_resource_constraints(
-    model: &Model,
+    model: &Model<Highs>,
     sets: &ModelSets,
     variables: &ModelVariables<'_>,
     case: AcquisitionCase,
@@ -408,7 +408,7 @@ fn add_resource_constraints(
 }
 
 fn add_discounting_constraints(
-    model: &Model,
+    model: &Model<Highs>,
     sets: &ModelSets,
     variables: &ModelVariables<'_>,
     discount_grid: &DiscountGrid,
@@ -469,7 +469,7 @@ fn add_discounting_constraints(
 }
 
 fn set_npv_objective(
-    model: &Model,
+    model: &Model<Highs>,
     sets: &ModelSets,
     variables: &ModelVariables<'_>,
     discount_grid: &DiscountGrid,
@@ -626,7 +626,7 @@ fn print_case(case: AcquisitionCase, result: &SolverResult, summary: &CaseSummar
 fn solve_case(case: AcquisitionCase) -> Result<CaseSummary, Box<dyn std::error::Error>> {
     let discount_grid = DiscountGrid::section_5();
     let sets = ModelSets::new(discount_grid.len());
-    let model = Model::new(case.name());
+    let model = Model::<Highs>::new(case.name());
     let variables = declare_model_variables(&model, &sets);
 
     add_timing_and_sequencing_constraints(&model, &sets, &variables);

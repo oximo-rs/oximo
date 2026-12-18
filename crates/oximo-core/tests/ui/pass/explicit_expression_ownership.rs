@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let m = Model::new("explicit sharing");
+    let m = Model::untyped("explicit sharing");
     variable!(m, x);
     variable!(m, y);
     let e = x + y;

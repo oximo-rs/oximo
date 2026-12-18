@@ -7,7 +7,7 @@ use oximo_solver::reconstruct::{
 use oximo_solver::{DualStatus, PrimalStatus, SolutionPoint, SolverResult, TerminationStatus};
 
 fn model_with_variables(count: usize) -> oximo_core::Model {
-    let model = oximo_core::Model::new("result finalization");
+    let model = oximo_core::Model::untyped("result finalization");
     for index in 0..count {
         model.__var(format!("x{index}")).build();
     }
@@ -18,7 +18,7 @@ fn model_with_variables(count: usize) -> oximo_core::Model {
 fn active_dual_evidence_reports_all_missing_groups_and_preserves_native_logs() {
     use oximo_core::prelude::*;
 
-    let model = Model::new("active dual evidence");
+    let model = Model::untyped("active dual evidence");
     variable!(model, x);
     let inactive_row = constraint!(model, inactive_row, x <= 1.0);
     let row = constraint!(model, row, x >= 0.0);
@@ -77,7 +77,7 @@ fn active_dual_evidence_reports_all_missing_groups_and_preserves_native_logs() {
 fn custom_solver_can_grow_public_result_fields_without_preallocating() {
     use oximo_core::prelude::*;
 
-    let model = Model::new("custom result assembly");
+    let model = Model::untyped("custom result assembly");
     variable!(model, x);
     let row = constraint!(model, row, x >= 0.0);
     param!(model, cap = 1.0);
@@ -115,7 +115,7 @@ fn native_dual_accumulation_reports_bounds_without_mutating_values() {
 fn finalization_bounds_all_scalar_fields_without_a_source_projection() {
     use oximo_core::SocConstraintId;
     use oximo_core::prelude::*;
-    let model = Model::new("scalar coordinate bounds");
+    let model = Model::untyped("scalar coordinate bounds");
 
     variable!(model, x);
     variable!(model, later);
@@ -156,7 +156,7 @@ fn finalization_bounds_all_scalar_fields_without_a_source_projection() {
 #[test]
 fn finalization_does_not_pad_short_or_unavailable_scalar_fields() {
     use oximo_core::prelude::*;
-    let model = Model::new("short scalar buffers");
+    let model = Model::untyped("short scalar buffers");
 
     variable!(model, x);
     constraint!(model, first, x >= 0.0);
@@ -178,7 +178,7 @@ fn finalization_does_not_pad_short_or_unavailable_scalar_fields() {
 #[test]
 fn captured_finalization_excludes_later_declarations_in_every_registry() {
     use oximo_core::prelude::*;
-    let model = Model::new("callback declarations");
+    let model = Model::untyped("callback declarations");
 
     variable!(model, x);
     let row = constraint!(model, row, x >= 0.0);

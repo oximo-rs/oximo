@@ -4,7 +4,7 @@ use oximo::{ScipOptions, solvers::Scip};
 
 #[test]
 fn scip_solves_nested_nonlinear_hull_and_shifted_logarithm() {
-    let model = Model::new("nested nonlinear Hull");
+    let model = Model::untyped("nested nonlinear Hull");
 
     variable!(model, 0.0 <= x <= 5.0);
     let parent = disjunct!(model, parent, |d| {
@@ -30,7 +30,7 @@ fn scip_solves_nested_nonlinear_hull_and_shifted_logarithm() {
     assert!((result.value_of(x).unwrap().unwrap() - 3.0).abs() < 1e-5);
     assert_eq!(result.boolean_value_of(exponential).unwrap(), Some(true));
 
-    let model = Model::new("shifted logarithm Hull");
+    let model = Model::untyped("shifted logarithm Hull");
 
     variable!(model, 1.0 <= flow <= 4.0);
     boolean_variable!(model, active);
@@ -51,7 +51,7 @@ fn scip_solves_nested_nonlinear_hull_and_shifted_logarithm() {
 fn scip_solves_mixed_nested_methods_with_active_and_inactive_parents() {
     for parent_hull in [false, true] {
         for inactive_parent in [false, true] {
-            let model = Model::new("mixed nested MINLP");
+            let model = Model::untyped("mixed nested MINLP");
 
             variable!(model, 0.0 <= x <= 5.0);
             let parent = disjunct!(model, parent, |d| {
@@ -122,7 +122,7 @@ fn scip_solves_mixed_nested_methods_with_active_and_inactive_parents() {
 
 #[test]
 fn nonlinear_hull_and_logical_auxiliaries_share_the_committed_arena() {
-    let model = Model::new("Hull with compound logic");
+    let model = Model::untyped("Hull with compound logic");
 
     variable!(model, -1.0 <= x <= 3.0);
     boolean_variable!(model, active);

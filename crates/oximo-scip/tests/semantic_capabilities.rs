@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 use oximo_core::{IndicatorFunctionData, IndicatorSet};
 use oximo_scip::{Scip, ScipOptions};
-use oximo_solver::{ConstraintSignature, PersistentSolver, RequirementSupport, Solver};
+use oximo_solver::{PairSignature, PersistentSolver, RequirementSupport, Solver};
 
 fn assert_validated_solve(
     solver: &mut dyn Solver<Options = ScipOptions>,
@@ -12,14 +12,14 @@ fn assert_validated_solve(
     assert!(solver.validate_model(model, options).is_supported());
     let validation = solver.validate_model(model, options);
     assert!(validation.is_supported(), "{validation:?}");
-    let result = solver.solve(model, options).unwrap();
+    let result = solver.solve_core(model, options).unwrap();
     assert_eq!(result.model_id(), model.id());
     assert!((result.objective().unwrap() - expected).abs() < 1e-5);
 }
 
 #[test]
 fn native_indicators_validate_and_translate_for_cold_and_persistent_solvers() {
-    let model = Model::new("indicator capabilities");
+    let model = Model::untyped("indicator capabilities");
     variable!(model, 0.0 <= x <= 10.0);
     variable!(model, enabled, Bin);
     model.fix(enabled, 1.0).unwrap();
@@ -33,9 +33,7 @@ fn native_indicators_validate_and_translate_for_cold_and_persistent_solvers() {
         assert_eq!(
             solver
                 .profile(&options)
-                .constraint_support(
-                    ConstraintSignature::of::<IndicatorFunctionData, IndicatorSet>()
-                ),
+                .constraint_support(PairSignature::of::<IndicatorFunctionData, IndicatorSet>()),
             RequirementSupport::Supported
         );
         assert_validated_solve(solver, &model, &options, 2.0);
@@ -44,10 +42,19 @@ fn native_indicators_validate_and_translate_for_cold_and_persistent_solvers() {
 
 #[test]
 fn semi_domains_validate_and_translate_for_cold_and_persistent_solvers() {
-    for domain in
-        [Domain::SemiContinuous { threshold: 1.0 }, Domain::SemiInteger { threshold: 1.0 }]
-    {
-        let model = Model::new("semi domain capabilities");
+    use oximo_core::{SemiContinuous, SemiInteger, SingleVariable};
+    use oximo_solver::PairSignature;
+    for (domain, pair) in [
+        (
+            Domain::SemiContinuous { threshold: 1.0 },
+            PairSignature::of::<SingleVariable, SemiContinuous>(),
+        ),
+        (
+            Domain::SemiInteger { threshold: 1.0 },
+            PairSignature::of::<SingleVariable, SemiInteger>(),
+        ),
+    ] {
+        let model = Model::untyped("semi domain capabilities");
         let value = model.__var("value").domain(domain).lb(0.0).ub(4.0).build();
         constraint!(model, positive, value >= 0.5);
         objective!(model, Min, value);
@@ -57,7 +64,7 @@ fn semi_domains_validate_and_translate_for_cold_and_persistent_solvers() {
 
         for solver in [&mut cold as &mut dyn Solver<Options = ScipOptions>, &mut persistent] {
             assert_eq!(
-                solver.profile(&options).domain_support(domain),
+                solver.profile(&options).constraint_support(pair),
                 RequirementSupport::Supported
             );
             assert_validated_solve(solver, &model, &options, 1.0);
@@ -68,7 +75,7 @@ fn semi_domains_validate_and_translate_for_cold_and_persistent_solvers() {
 #[test]
 fn unsupported_operators_fail_validation_and_translation_for_both_solvers() {
     for in_objective in [true, false] {
-        let model = Model::new("unsupported operator capabilities");
+        let model = Model::untyped("unsupported operator capabilities");
         variable!(model, 0.0 <= x <= 1.0);
         if in_objective {
             objective!(model, Min, x.tan());
@@ -85,7 +92,7 @@ fn unsupported_operators_fail_validation_and_translation_for_both_solvers() {
             let validation = solver.validate_model(&model, &options);
             assert!(!validation.is_supported());
             assert!(validation.errors.iter().any(|diagnostic| matches!(&diagnostic.requirement, oximo_solver::Requirement::Operator(operator) if operator.to_string() == "tan")));
-            assert!(solver.solve(&model, &options).unwrap_err().to_string().contains("tan"));
+            assert!(solver.solve_core(&model, &options).unwrap_err().to_string().contains("tan"));
         }
     }
 }
@@ -101,7 +108,7 @@ fn aggregate_preflight_runs_before_plugin_callbacks_and_detailed_solves() {
     });
     let mut persistent = solver.persistent();
 
-    let model = Model::new("reject before plugins");
+    let model = Model::untyped("reject before plugins");
     variable!(model, x);
     constraint!(model, unsupported, x.tan() <= 1.0);
     objective!(model, Min, x.atan2(x));
@@ -121,7 +128,7 @@ fn aggregate_preflight_runs_before_plugin_callbacks_and_detailed_solves() {
 
 #[test]
 fn parameter_domain_errors_are_rechecked_without_discarding_native_state() {
-    let model = Model::new("cached structure and live numeric data");
+    let model = Model::untyped("cached structure and live numeric data");
     variable!(model, 1.0 <= x <= 3.0);
     param!(model, p = 1.0);
     objective!(model, Min, p.sqrt() * x);

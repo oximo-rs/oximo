@@ -1,3 +1,4 @@
+use oximo_core::ModelCore;
 use oximo_solver::prepare::{AffineTerms, LoweringContext, PreparedExpressions};
 use oximo_solver::reconstruct::{finalize_result, require_active_dual_evidence};
 use oximo_solver::{SolutionValueId, SolutionValues};
@@ -12,7 +13,7 @@ use std::{fs, io};
 static SOLVE_ID: AtomicU64 = AtomicU64::new(0);
 
 use oximo_core::{
-    AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, Model, ModelId, ModelKind,
+    AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, ModelId, ModelSignature,
     Objective, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
     SosConstraint, SosMember, SosType, VarId,
 };
@@ -33,7 +34,7 @@ use crate::options::write_options;
 ///
 /// # Errors
 ///
-/// Returns [`SolverError`] on unsupported model kind, nonlinear expressions,
+/// Returns [`SolverError`] on an unsupported model structure, nonlinear expressions,
 /// a missing GAMS executable, GAMS compilation errors, or I/O failures.
 ///
 /// # Panics
@@ -41,19 +42,20 @@ use crate::options::write_options;
 /// Panics if variable indices overflow `u32`.
 #[expect(clippy::too_many_lines)]
 pub fn solve(
-    model: &Model,
+    model: &ModelCore,
     opts: &GamsOptions,
     exec: Option<&str>,
 ) -> Result<SolverResult, SolverError> {
     let prepared =
         oximo_solver::Solver::profile(&crate::Gams::default(), opts).prepare_checked(model)?;
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
     let parameters = prepared.arena().parameter_snapshot();
-    let kind = prepared.kind();
+    let mixed_integer = prepared.signature().has_discrete_variables();
     let solve_type = validated_solve_type(&prepared, opts)?;
-    validate_indicator_solver(model, opts)?;
+    for indicator in prepared.constraints().indicators().iter().filter(|c| c.active) {
+        prepared.require_linear(indicator.lhs, || {
+            format!("the consequent of indicator constraint {:?}", indicator.name)
+        })?;
+    }
     let vars = prepared.variables();
     let model_constraints = prepared.constraints();
     let constraints = model_constraints.algebraic();
@@ -85,7 +87,7 @@ pub fn solve(
         objective,
         sense_kw,
         opts,
-    );
+    )?;
 
     // - Temp directory
     // Combine timestamp with a per-process atomic counter so concurrent
@@ -167,14 +169,6 @@ pub fn solve(
     let mut result = if sol_path.exists() {
         let content = fs::read_to_string(&sol_path)
             .map_err(|e| SolverError::Backend(format!("cannot read solution file: {e}")))?;
-        let mixed_integer = matches!(
-            kind,
-            ModelKind::MILP
-                | ModelKind::MIQP
-                | ModelKind::MIQCP
-                | ModelKind::MISOCP
-                | ModelKind::MINLP
-        );
         let mut result = parseoximo_solution(
             &content,
             &soc_forms,
@@ -247,8 +241,8 @@ fn active_dual_rows(rows: &[AlgebraicConstraint]) -> impl Iterator<Item = Constr
 /// default solver for the model type, whose name we do not resolve here.
 fn gams_solver_label(opts: &GamsOptions) -> Cow<'static, str> {
     match &opts.solver {
-        Some(cfg) => Cow::Owned(format!("{}/{}", crate::NAME, cfg.gams_name())),
-        None => Cow::Borrowed(crate::NAME),
+        Some(cfg) => Cow::Owned(format!("{}/{}", crate::Gams::NAME, cfg.gams_name())),
+        None => Cow::Borrowed(crate::Gams::NAME),
     }
 }
 
@@ -555,7 +549,7 @@ fn parseoximo_solution(
             .into(),
         ),
         raw_log,
-        solver_name: Some(crate::NAME.into()),
+        solver_name: Some(crate::Gams::NAME.into()),
         solver_version,
         parameters: parameters.clone(),
     }
@@ -855,80 +849,117 @@ fn build_model_section(
     objective: Option<&Objective>,
     sense_kw: &str,
     opts: &GamsOptions,
-) -> Option<(String, String)> {
+) -> Result<Option<(String, String)>, SolverError> {
     let solver_opt = build_solver_opt(opts, indicators);
 
     write_preamble(gms);
     write_var_declarations(gms, vars);
     write_sos_declarations(gms, sos_constraints);
     write_bounds_and_initials(gms, vars, sos_constraints);
-    write_equations(gms, prepared, constraints, socs, sos_constraints, indicators, objective);
+    write_equations(gms, prepared, constraints, socs, sos_constraints, indicators, objective)?;
     write_scip_indicator_file(gms, opts, indicators);
     write_options(gms, opts, solve_type);
     write_model_and_solve(gms, solve_type, sense_kw, solver_opt.is_some());
 
-    solver_opt
+    Ok(solver_opt)
 }
 
-pub(crate) fn gams_solve_type(kind: ModelKind) -> &'static str {
-    match kind {
-        ModelKind::LP => "LP",
-        ModelKind::MILP => "MIP",
-        ModelKind::QP | ModelKind::QCP | ModelKind::SOCP => "QCP",
-        ModelKind::MIQP | ModelKind::MIQCP | ModelKind::MISOCP => "MIQCP",
-        ModelKind::NLP => "NLP",
-        ModelKind::MINLP => "MINLP",
-        ModelKind::SDP | ModelKind::MISDP => {
-            unreachable!("PSD constraints rejected before GAMS translation")
+/// The GAMS model type oximo emits for a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GamsModelType {
+    Lp,
+    Mip,
+    Qcp,
+    Miqcp,
+    Nlp,
+    Dnlp,
+    Minlp,
+}
+
+impl GamsModelType {
+    pub(crate) const ALL: [Self; 7] =
+        [Self::Lp, Self::Mip, Self::Qcp, Self::Miqcp, Self::Nlp, Self::Dnlp, Self::Minlp];
+
+    /// Derive the model type from the model's function-in-set signature.
+    pub(crate) fn of(signature: ModelSignature, nonsmooth: bool) -> Self {
+        let discrete = signature.has_discrete_variables();
+        if signature.has_nonlinear() {
+            match (discrete, nonsmooth) {
+                (true, _) => Self::Minlp,
+                (false, true) => Self::Dnlp,
+                (false, false) => Self::Nlp,
+            }
+        } else if signature.objective_class() == oximo_expr::ExprClass::Quadratic
+            || signature.has_quadratic_rows()
+            || signature.has_second_order_cones()
+        {
+            if discrete { Self::Miqcp } else { Self::Qcp }
+        } else if discrete {
+            Self::Mip
+        } else {
+            Self::Lp
+        }
+    }
+
+    /// The GAMS solve-statement keyword.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lp => "LP",
+            Self::Mip => "MIP",
+            Self::Qcp => "QCP",
+            Self::Miqcp => "MIQCP",
+            Self::Nlp => "NLP",
+            Self::Dnlp => "DNLP",
+            Self::Minlp => "MINLP",
+        }
+    }
+
+    /// A combination rule rejecting models of this type, for sub-solvers
+    /// that do not accept it.
+    pub(crate) fn rule(self) -> oximo_solver::CombinationRule {
+        use oximo_solver::ModelFeatures;
+        fn rejects<const TYPE: u8>(f: &ModelFeatures) -> bool {
+            GamsModelType::of(f.signature, f.has_variable_nonsmooth) as u8 == TYPE
+        }
+        oximo_solver::CombinationRule {
+            rejects: match self {
+                Self::Lp => rejects::<{ GamsModelType::Lp as u8 }>,
+                Self::Mip => rejects::<{ GamsModelType::Mip as u8 }>,
+                Self::Qcp => rejects::<{ GamsModelType::Qcp as u8 }>,
+                Self::Miqcp => rejects::<{ GamsModelType::Miqcp as u8 }>,
+                Self::Nlp => rejects::<{ GamsModelType::Nlp as u8 }>,
+                Self::Dnlp => rejects::<{ GamsModelType::Dnlp as u8 }>,
+                Self::Minlp => rejects::<{ GamsModelType::Minlp as u8 }>,
+            },
+            reason: format!("the selected GAMS solver does not support {} models", self.as_str())
+                .into(),
         }
     }
 }
 
-fn gams_solve_type_for(kind: ModelKind, nonsmooth: bool) -> &'static str {
-    if nonsmooth && kind == ModelKind::NLP { "DNLP" } else { gams_solve_type(kind) }
-}
-
-/// Use the same operator checks and nonsmooth routing for validation and solving.
+/// The GAMS solve type of a checked model, also rejecting operators GAMS
+/// cannot write.
+///
+/// The profile's combination rules admit the sub-solver from the model's
+/// features before preparation, while the solve type comes from the prepared
+/// model.
 fn validated_solve_type(
     prepared: &LoweringContext<'_>,
     opts: &GamsOptions,
 ) -> Result<&'static str, SolverError> {
-    let kind = prepared.kind();
     let nonsmooth = analyze_gams_expressions(prepared)?;
-    let solve_type = gams_solve_type_for(kind, nonsmooth);
-    validate_solver_type(opts, kind, solve_type)?;
-    Ok(solve_type)
-}
-
-/// Reject an explicitly selected sub-solver that cannot handle `kind` before
-/// invoking GAMS, so the caller gets a clear error naming the solver and model
-/// type instead of a downstream GAMS compilation failure.
-pub(crate) fn validate_solver_type(
-    opts: &GamsOptions,
-    kind: ModelKind,
-    solve_type: &str,
-) -> Result<(), SolverError> {
-    if let Some(cfg) = &opts.solver
-        && !crate::solver_options::solver_supports_type(cfg.gams_name(), solve_type)
+    let model_type = GamsModelType::of(prepared.signature(), nonsmooth);
+    if let Some(solver) = &opts.solver
+        && !solver.supports_model_type(model_type)
     {
         return Err(SolverError::Backend(format!(
-            "GAMS solver {} does not support {solve_type} models (model kind {kind:?}); \
-            select a solver that supports {solve_type}",
-            cfg.gams_name()
+            "GAMS solver {} does not support {} models; select a solver that supports {}",
+            solver.gams_name(),
+            model_type.as_str(),
+            model_type.as_str()
         )));
     }
-    Ok(())
-}
-
-pub(crate) fn validate_indicator_solver(
-    model: &Model,
-    opts: &GamsOptions,
-) -> Result<(), SolverError> {
-    if model.has_active_indicator_constraints() && !indicator_supported(opts) {
-        Err(SolverError::UnsupportedIndicator)
-    } else {
-        Ok(())
-    }
+    Ok(model_type.as_str())
 }
 
 /// Native indicator mappings require a recognized, explicitly selected interface.
@@ -944,11 +975,6 @@ pub(crate) fn indicator_supported(opts: &GamsOptions) -> bool {
         return false;
     }
     matches!(config.gams_name(), "COPT" | "CPLEX" | "GUROBI" | "SCIP" | "XPRESS")
-}
-
-#[cfg(test)]
-fn validate_solver(opts: &GamsOptions, kind: ModelKind) -> Result<(), SolverError> {
-    validate_solver_type(opts, kind, gams_solve_type(kind))
 }
 
 /// Validate GAMS's expression-local vocabulary and detect active,
@@ -992,7 +1018,9 @@ fn analyze_gams_expressions(prepared: &LoweringContext<'_>) -> Result<bool, Solv
         }
         match arena.get(id) {
             ExprNode::Unary(op, child) => {
-                if !crate::supports_operator(oximo_solver::ExpressionOperator::Unary(*op)) {
+                if !crate::Gams::static_profile()
+                    .supports_operator(oximo_solver::ExpressionOperator::Unary(*op))
+                {
                     return Err(SolverError::UnsupportedNonlinearOperator {
                         backend: "GAMS",
                         operator: op.name(),
@@ -1227,7 +1255,7 @@ fn write_equations(
     sos_constraints: &[SosConstraint],
     indicators: &[IndicatorConstraint],
     objective: Option<&Objective>,
-) {
+) -> Result<(), SolverError> {
     let arena = prepared.arena();
     write!(gms, "Equations\n    eq_obj").unwrap();
     for (i, c) in constraints.iter().enumerate() {
@@ -1317,7 +1345,10 @@ fn write_equations(
     write_soc_equations(gms, prepared, socs);
     write_sos_link_equations(gms, sos_constraints);
     for (index, constraint) in indicators.iter().enumerate().filter(|(_, c)| c.active) {
-        let terms = prepared.linear(constraint.lhs).expect("indicator consequent is affine");
+        let terms = prepared.linear(constraint.lhs).ok_or_else(|| SolverError::Nonlinear {
+            location: format!("the consequent of indicator constraint {:?}", constraint.name),
+            term: "a non-affine term".into(),
+        })?;
         if let Some((sense, rhs)) = constraint.as_single() {
             let relation = match sense {
                 Sense::Le => "=l=",
@@ -1340,6 +1371,7 @@ fn write_equations(
         writeln!(gms, "eq_ind_use{trigger}.. v{trigger} =g= 0;").unwrap();
     }
     writeln!(gms).unwrap();
+    Ok(())
 }
 
 /// Link each ordered GAMS SOS component to the corresponding original oximo
@@ -1748,6 +1780,7 @@ fn parse_gams_float(s: &str) -> Option<f64> {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
     use rayon::prelude::*;
 
@@ -1757,7 +1790,7 @@ pub mod benchmark_support {
     pub const THRESHOLD: usize = 1_024;
 
     pub fn model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("gams_render_bench");
+        let model = Model::untyped("gams_render_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let z = model.__var("z").lb(-5.0).ub(5.0).build();
@@ -1773,7 +1806,17 @@ pub mod benchmark_support {
         model
     }
 
-    pub fn render_equations(model: &Model, parallel: bool) -> String {
+    /// Check the model against the default GAMS profile, then render its rows
+    /// and cones as GAMS equations.
+    ///
+    /// # Errors
+    /// Returns the compatibility report of an unsupported model, or the
+    /// translation error of a row GAMS cannot write.
+    pub fn render_equations(model: &ModelCore, parallel: bool) -> Result<String, SolverError> {
+        drop(
+            oximo_solver::Solver::profile(&crate::Gams::default(), &GamsOptions::default())
+                .prepare_checked(model)?,
+        );
         let arena = PreparedExpressions::new((*model.arena()).clone());
         let constraints = model.constraints().algebraic().to_vec();
         let socs = model.soc_constraints().clone();
@@ -1781,9 +1824,9 @@ pub mod benchmark_support {
         if parallel {
             write_parallel(&mut out, &arena, &constraints, &socs);
         } else {
-            write_equations(&mut out, &arena, &constraints, &socs, &[], &[], None);
+            write_equations(&mut out, &arena, &constraints, &socs, &[], &[], None)?;
         }
-        out
+        Ok(out)
     }
 
     fn write_parallel(
@@ -1865,12 +1908,13 @@ pub mod benchmark_support {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use oximo_core::prelude::*;
 
     fn finalize_parsed(mut result: SolverResult, num_variables: usize) -> SolverResult {
         assert_eq!(result.model_id, ModelId::UNASSIGNED);
-        let model = Model::new("parsed result fixture");
+        let model = Model::untyped("parsed result fixture");
         let variables: Vec<_> =
             (0..num_variables).map(|index| model.__var(format!("x{index}")).build()).collect();
         if let Some(x) = variables.first() {
@@ -1903,7 +1947,8 @@ mod tests {
         let mut gms = String::new();
         let prepared = LoweringContext::new(model).unwrap();
         let solve_type =
-            gams_solve_type_for(model.kind(), analyze_gams_expressions(&prepared).unwrap());
+            GamsModelType::of(model.signature(), analyze_gams_expressions(&prepared).unwrap())
+                .as_str();
         build_model_section(
             &mut gms,
             solve_type,
@@ -1916,7 +1961,8 @@ mod tests {
             objective.as_ref(),
             sense_kw,
             opts,
-        );
+        )
+        .unwrap();
         let soc_forms = explicit_soc_forms(&prepared, &socs).unwrap();
         write_solution_puts(&mut gms, vars.len(), constraints, &soc_forms);
         gms
@@ -1925,7 +1971,7 @@ mod tests {
     #[test]
     #[ignore = "requires an installed GAMS executable on PATH"]
     fn gams_compiles_complete_script_with_an_inactive_soc() {
-        let model = Model::new("GAMS cone activity compilation");
+        let model = Model::untyped("GAMS cone activity compilation");
         variable!(model, x);
         variable!(model, t >= 0.0);
         let inactive = model.add_soc_constraint("inactive", [x], t);
@@ -1958,7 +2004,7 @@ mod tests {
 
     #[test]
     fn complete_script_omits_inactive_soc_declarations_bodies_and_marginals() {
-        let model = Model::new("disabled SOC");
+        let model = Model::untyped("disabled SOC");
         variable!(model, x);
         variable!(model, t >= 0.0);
         let disabled = model.add_soc_constraint("disabled", [x], t);
@@ -1982,7 +2028,7 @@ mod tests {
 
     #[test]
     fn deferred_affine_sum_in_nonlinear_row_renders_without_stack_overflow() {
-        let m = Model::new("deep affine row");
+        let m = Model::untyped("deep affine row");
         variable!(m, x[i in 0..20_000]);
         let sum = (0..20_000)
             .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))
@@ -1997,7 +2043,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_nonlinear_objective_and_row_render_without_stack_overflow() {
-        let m = Model::new("deep nonlinear row");
+        let m = Model::untyped("deep nonlinear row");
         variable!(m, x);
         let mut expression = x.exp();
         for _ in 0..20_000 {
@@ -2112,7 +2158,7 @@ mod tests {
 
     #[test]
     fn active_groups_need_their_own_duals_and_inactive_prices_do_not_substitute() {
-        let model = Model::new("dual evidence groups");
+        let model = Model::untyped("dual evidence groups");
 
         variable!(model, x);
         let row = constraint!(model, row, x >= 0.0);
@@ -2282,7 +2328,7 @@ mod tests {
 
     #[test]
     fn put_and_gdx_points_share_translation_parameters_before_normalization() {
-        let model = Model::new("parsed parameter snapshots");
+        let model = Model::untyped("parsed parameter snapshots");
         param!(model, p = 2.0);
         variable!(model, x);
         let parameters = model.arena().parameter_snapshot();
@@ -2528,7 +2574,7 @@ mod tests {
     #[test]
     fn put_section_reads_soc_marginals() {
         let mut gms = String::new();
-        let model = Model::new("SOC puts");
+        let model = Model::untyped("SOC puts");
         variable!(model, x);
         variable!(model, t >= 0.0);
         model.add_soc_constraint("first", [x], t);
@@ -2582,20 +2628,24 @@ mod tests {
     #[test]
     fn indicators_require_supported_explicit_solver_and_preserve_options() {
         use crate::solver_options::{GamsCplexOptions, GamsSolverConfig};
-        let model = Model::new("indicator");
+        let model = Model::untyped("indicator");
         variable!(model, b, Binary);
         variable!(model, x);
         indicator_constraint!(model, cap, b == 1 => x <= 3.0);
         objective!(model, Max, x);
-        assert!(matches!(
-            validate_indicator_solver(&model, &GamsOptions::default()),
-            Err(SolverError::UnsupportedIndicator)
-        ));
+        let indicator_errors = |opts: &GamsOptions| {
+            oximo_solver::Solver::validate_model(&crate::Gams::default(), &model, opts)
+                .errors
+                .iter()
+                .filter(|error| error.reason.contains("IndicatorBigM"))
+                .count()
+        };
+        assert_eq!(indicator_errors(&GamsOptions::default()), 1);
         let opts = GamsOptions::default().solver(GamsSolverConfig::Cplex(GamsCplexOptions {
             raw: vec!["threads 2".into()],
             ..Default::default()
         }));
-        validate_indicator_solver(&model, &opts).unwrap();
+        assert_eq!(indicator_errors(&opts), 0);
         let gms = render(&model, &opts);
         assert!(gms.contains("eq_ind0.."), "{gms}");
         assert!(gms.contains("eq_ind_use0.. v0 =g= 0;"), "{gms}");
@@ -2613,7 +2663,7 @@ mod tests {
 
     #[test]
     fn linear_objective_uses_lp_solve_type() {
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 10.0);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, c, x + y <= 5.0);
@@ -2624,7 +2674,7 @@ mod tests {
 
     #[test]
     fn feasibility_minimizes_zero_with_lp_solve_type() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
         variable!(m, 0.0 <= x <= 10.0);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, c, x + y == 5.0);
@@ -2636,7 +2686,7 @@ mod tests {
 
     #[test]
     fn nlp_uses_transcendental_and_picks_nlp_solve_type() {
-        let m = Model::new("nlp");
+        let m = Model::untyped("nlp");
         variable!(m, -std::f64::consts::PI <= x <= std::f64::consts::PI);
         objective!(m, Min, x.sin() + x.exp());
         let gms = render(&m, &GamsOptions::default());
@@ -2647,7 +2697,7 @@ mod tests {
 
     #[test]
     fn abs_objective_emits_abs_func() {
-        let m = Model::new("absnlp");
+        let m = Model::untyped("absnlp");
         variable!(m, -5.0 <= x <= 5.0);
         objective!(m, Min, x.abs());
         let gms = render(&m, &GamsOptions::default());
@@ -2657,7 +2707,7 @@ mod tests {
 
     #[test]
     fn minlp_nonlinear_knapsack_routes_to_minlp_solve_type() {
-        let m = Model::new("minlp");
+        let m = Model::untyped("minlp");
         variable!(m, x, Bin);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, budget, x + y <= 8.0);
@@ -2669,7 +2719,7 @@ mod tests {
 
     #[test]
     fn min_max_render_natively_and_mixed_integer_nonsmooth_stays_minlp() {
-        let m = Model::new("nonsmooth_minlp");
+        let m = Model::untyped("nonsmooth_minlp");
         variable!(m, b, Bin);
         variable!(m, -2.0 <= x <= 2.0);
         objective!(m, Max, x.min(b - x).max(x + b));
@@ -2681,7 +2731,7 @@ mod tests {
 
     #[test]
     fn added_smooth_functions_render_with_gams_spellings() {
-        let m = Model::new("gams_functions");
+        let m = Model::untyped("gams_functions");
         variable!(m, 0.5 <= x <= 0.9);
         let e = x.sqrt()
             + x.exp2()
@@ -2709,7 +2759,7 @@ mod tests {
     #[test]
     fn unsupported_gams_unary_families_fail_with_typed_error() {
         for name in ["cbrt", "expm1", "log1p", "asinh"] {
-            let m = Model::new(name);
+            let m = Model::untyped(name);
             variable!(m, x);
             let expr = match name {
                 "cbrt" => x.cbrt(),
@@ -2729,22 +2779,45 @@ mod tests {
     }
 
     #[test]
-    fn solve_type_map_is_total_over_all_kinds() {
-        assert_eq!(gams_solve_type(ModelKind::LP), "LP");
-        assert_eq!(gams_solve_type(ModelKind::MILP), "MIP");
-        assert_eq!(gams_solve_type(ModelKind::QP), "QCP");
-        assert_eq!(gams_solve_type(ModelKind::MIQP), "MIQCP");
-        assert_eq!(gams_solve_type(ModelKind::QCP), "QCP");
-        assert_eq!(gams_solve_type(ModelKind::MIQCP), "MIQCP");
-        assert_eq!(gams_solve_type(ModelKind::SOCP), "QCP");
-        assert_eq!(gams_solve_type(ModelKind::MISOCP), "MIQCP");
-        assert_eq!(gams_solve_type(ModelKind::NLP), "NLP");
-        assert_eq!(gams_solve_type(ModelKind::MINLP), "MINLP");
+    fn model_type_follows_the_signature() {
+        let of = |m: &Model| GamsModelType::of(m.signature(), false);
+        let m = Model::untyped("lp");
+        variable!(m, 0.0 <= x <= 1.0);
+        objective!(m, Min, x);
+        assert_eq!(of(&m), GamsModelType::Lp);
+        variable!(m, _z, Bin);
+        assert_eq!(of(&m), GamsModelType::Mip);
+
+        let m = Model::untyped("qp");
+        variable!(m, 0.0 <= x <= 1.0);
+        objective!(m, Min, x * x);
+        assert_eq!(of(&m), GamsModelType::Qcp, "QP routes through QCP");
+        variable!(m, _z, Int);
+        assert_eq!(of(&m), GamsModelType::Miqcp, "MIQP routes through MIQCP");
+
+        let m = Model::untyped("socp");
+        variable!(m, x);
+        variable!(m, t >= 0.0);
+        m.add_soc_constraint("cone", [x], t);
+        objective!(m, Min, t);
+        assert_eq!(of(&m), GamsModelType::Qcp, "SOCP routes through QCP");
+
+        let m = Model::untyped("nlp");
+        variable!(m, 0.1 <= x <= 1.0);
+        objective!(m, Min, x.exp());
+        assert_eq!(of(&m), GamsModelType::Nlp);
+        assert_eq!(GamsModelType::of(m.signature(), true), GamsModelType::Dnlp);
+        variable!(m, _z, Bin);
+        assert_eq!(of(&m), GamsModelType::Minlp);
+        assert_eq!(GamsModelType::of(m.signature(), true), GamsModelType::Minlp);
+
+        let solve_types: Vec<_> = GamsModelType::ALL.iter().map(|t| t.as_str()).collect();
+        assert_eq!(solve_types, ["LP", "MIP", "QCP", "MIQCP", "NLP", "DNLP", "MINLP"]);
     }
 
     #[test]
     fn sos_constraints_emit_ordered_signed_auxiliaries_and_links() {
-        let m = Model::new("sos_render");
+        let m = Model::untyped("sos_render");
         let x = m.__var("x").bounds(-2.0, 2.0).initial(-1.0).build();
         let y = m.__var("y").bounds(0.0, 3.0).build();
         let z = m.__var("z").bounds(0.0, 4.0).build();
@@ -2805,13 +2878,14 @@ mod tests {
 
     #[test]
     fn explicit_soc_emits_sqr_rows_and_sign_row() {
-        let m = Model::new("socp");
+        let m = Model::untyped("socp");
         variable!(m, -10.0 <= x <= 10.0);
         variable!(m, -10.0 <= y <= 10.0);
         variable!(m, t >= 0.0);
         m.add_soc_constraint("cone", [x, y], t);
         objective!(m, Min, x + y);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let gms = render(&m, &GamsOptions::default());
         assert!(gms.contains("eq_soc0, eq_soc0_sign"), "declares SOC equations:\n{gms}");
@@ -2828,17 +2902,17 @@ mod tests {
         use crate::GamsSolver;
         use crate::solver_options::GamsSolverConfig;
         let cplex = GamsSolverConfig::from(GamsSolver::Cplex);
-        assert!(cplex.supports(ModelKind::QCP));
-        assert!(cplex.supports(ModelKind::SOCP), "SOCP routes through QCP");
-        assert!(cplex.supports(ModelKind::MISOCP));
+        assert!(cplex.supports_model_type(GamsModelType::Qcp));
+        assert!(cplex.supports_model_type(GamsModelType::Qcp), "SOCP routes through QCP");
+        assert!(cplex.supports_model_type(GamsModelType::Miqcp));
         let highs = GamsSolverConfig::from(GamsSolver::Highs);
-        assert!(!highs.supports(ModelKind::QCP), "HiGHS under GAMS is LP/MIP only");
-        assert!(!highs.supports(ModelKind::SOCP));
+        assert!(!highs.supports_model_type(GamsModelType::Qcp), "HiGHS under GAMS is LP/MIP only");
+        assert!(!highs.supports_model_type(GamsModelType::Qcp));
     }
 
     #[test]
     fn quadratic_constraint_emits_full_expression_against_rhs() {
-        let m = Model::new("qcp");
+        let m = Model::untyped("qcp");
         variable!(m, 0.0 <= x <= 5.0);
         variable!(m, 0.0 <= y <= 5.0);
         constraint!(m, xy, x * y <= 4.0);
@@ -2852,7 +2926,7 @@ mod tests {
 
     #[test]
     fn integer_power_uses_power_func() {
-        let m = Model::new("pow");
+        let m = Model::untyped("pow");
         variable!(m, -10.0 <= x <= 10.0);
         objective!(m, Min, x.powi(3));
         let gms = render(&m, &GamsOptions::default());
@@ -2863,7 +2937,7 @@ mod tests {
 
     #[test]
     fn real_power_falls_back_to_double_star() {
-        let m = Model::new("rpow");
+        let m = Model::untyped("rpow");
         variable!(m, 0.1 <= x <= 10.0);
         objective!(m, Min, x.powf(0.5));
         let gms = render(&m, &GamsOptions::default());
@@ -2871,57 +2945,72 @@ mod tests {
     }
 
     #[test]
-    fn validate_solver_rejects_lp_only_solver_on_nlp() {
+    fn the_emitted_solve_type_is_checked_against_the_selected_solver() {
         use crate::GamsSolver;
-        use crate::solver_options::{GamsCplexOptions, GamsSolverConfig};
-        let o = GamsOptions::default().solver(GamsSolverConfig::Cplex(GamsCplexOptions::default()));
-        let err = validate_solver(&o, ModelKind::NLP).unwrap_err();
-        match err {
-            SolverError::Backend(msg) => {
-                assert!(msg.contains("CPLEX"), "names solver: {msg}");
-                assert!(msg.contains("NLP"), "names solve type: {msg}");
-            }
-            other => panic!("expected Backend error, got {other:?}"),
-        }
-        // A named LP/MIP solver is rejected the same way.
-        let o = GamsOptions::default().solver(GamsSolver::Highs);
-        assert!(validate_solver(&o, ModelKind::MINLP).is_err());
-    }
-
-    #[test]
-    fn validate_solver_accepts_compatible_solver() {
-        use crate::solver_options::{GamsIpoptOptions, GamsSolverConfig};
-        let o = GamsOptions::default().solver(GamsSolverConfig::Ipopt(GamsIpoptOptions::default()));
-        assert!(validate_solver(&o, ModelKind::LP).is_ok());
-        assert!(validate_solver(&o, ModelKind::NLP).is_ok());
-        assert!(validate_solver(&o, ModelKind::QP).is_ok(), "QP routes through QCP");
-        // IPOPT does LP/NLP/QCP only, so the integer kinds must be rejected.
-        assert!(validate_solver(&o, ModelKind::MILP).is_err());
-        assert!(validate_solver(&o, ModelKind::MIQP).is_err());
-    }
-
-    #[test]
-    fn nonsmooth_nlp_routes_to_dnlp_and_checks_subsolver_capability() {
         use crate::solver_options::{GamsCplexOptions, GamsIpoptOptions, GamsSolverConfig};
-        assert_eq!(gams_solve_type_for(ModelKind::NLP, true), "DNLP");
-        assert_eq!(gams_solve_type_for(ModelKind::NLP, false), "NLP");
-        assert_eq!(gams_solve_type_for(ModelKind::MINLP, true), "MINLP");
 
-        let ipopt =
-            GamsOptions::default().solver(GamsSolverConfig::Ipopt(GamsIpoptOptions::default()));
-        assert!(validate_solver_type(&ipopt, ModelKind::NLP, "DNLP").is_ok());
-        let cplex =
-            GamsOptions::default().solver(GamsSolverConfig::Cplex(GamsCplexOptions::default()));
-        assert!(validate_solver_type(&cplex, ModelKind::NLP, "DNLP").is_err());
+        let nonsmooth = Model::untyped("dnlp");
+        variable!(nonsmooth, -1.0 <= y <= 2.0);
+        objective!(nonsmooth, Min, y.abs());
+        let prepared = LoweringContext::new(&nonsmooth).unwrap();
+        let solve_type = |solver: Option<GamsSolverConfig>| {
+            let options = match solver {
+                Some(solver) => GamsOptions::default().solver(solver),
+                None => GamsOptions::default(),
+            };
+            validated_solve_type(&prepared, &options)
+        };
+
+        let error = solve_type(Some(GamsSolverConfig::Cplex(GamsCplexOptions::default())))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("CPLEX does not support DNLP models"), "{error}");
+
+        let ipopt = GamsSolverConfig::Ipopt(GamsIpoptOptions::default());
+        assert_eq!(solve_type(Some(ipopt)).unwrap(), "DNLP");
+        assert_eq!(solve_type(None).unwrap(), "DNLP", "GAMS picks the default solver");
+        let custom = GamsSolverConfig::Named(GamsSolver::Custom("MYSOLVER".into()));
+        assert_eq!(solve_type(Some(custom)).unwrap(), "DNLP", "unknown solvers are not validated");
     }
 
     #[test]
-    fn validate_solver_noop_without_solver_and_for_custom() {
+    fn the_profile_rejects_model_types_the_selected_solver_lacks() {
         use crate::GamsSolver;
-        // No explicit solver: GAMS picks its default, nothing to validate.
-        assert!(validate_solver(&GamsOptions::default(), ModelKind::MINLP).is_ok());
-        // Unknown/custom names can't be validated, so they pass.
-        let o = GamsOptions::default().solver(GamsSolver::Custom("MYSOLVER".into()));
-        assert!(validate_solver(&o, ModelKind::MINLP).is_ok());
+        use crate::solver_options::{GamsCplexOptions, GamsIpoptOptions, GamsSolverConfig};
+        use oximo_solver::Solver;
+
+        let nlp = Model::untyped("nlp");
+        variable!(nlp, 0.1 <= x <= 2.0);
+        objective!(nlp, Min, x.exp());
+        let nonsmooth = Model::untyped("dnlp");
+        variable!(nonsmooth, -1.0 <= y <= 2.0);
+        objective!(nonsmooth, Min, y.abs());
+        let integer = Model::untyped("mip");
+        variable!(integer, 0.0 <= z <= 3.0, Int);
+        objective!(integer, Min, z);
+        let accepts = |solver: GamsSolverConfig, model: &Model| {
+            crate::Gams::default()
+                .profile(&GamsOptions::default().solver(solver))
+                .check_model(model)
+                .is_supported()
+        };
+        let cplex = || GamsSolverConfig::Cplex(GamsCplexOptions::default());
+        let ipopt = || GamsSolverConfig::Ipopt(GamsIpoptOptions::default());
+
+        let report = crate::Gams::default()
+            .profile(&GamsOptions::default().solver(cplex()))
+            .check_model(&nlp)
+            .to_string();
+        assert!(report.contains("does not support NLP models"), "{report}");
+        assert!(!accepts(cplex(), &nonsmooth), "CPLEX does not accept DNLP");
+        assert!(accepts(ipopt(), &nlp));
+        assert!(accepts(ipopt(), &nonsmooth), "IPOPT accepts DNLP");
+        assert!(!accepts(ipopt(), &integer), "IPOPT does not accept MIP");
+        for options in [
+            GamsOptions::default(),
+            GamsOptions::default().solver(GamsSolver::Custom("MYSOLVER".into())),
+        ] {
+            assert!(crate::Gams::default().profile(&options).check_model(&integer).is_supported());
+        }
     }
 }

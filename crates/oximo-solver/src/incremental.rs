@@ -1,6 +1,7 @@
+use oximo_core::ModelCore;
 use std::{borrow::Cow, hash::Hasher};
 
-use oximo_core::{Model, ModelKind, ObjectiveSense, ResolvedVariable};
+use oximo_core::{ObjectiveSense, ResolvedVariable};
 use oximo_expr::VarId;
 use rustc_hash::FxHasher;
 
@@ -14,7 +15,7 @@ use crate::status::SolverError;
 /// Two snapshots of the same model whose `fingerprint`s match differ only in
 /// pushable quantities, so a backend may update those in place and warm-start. A
 /// fingerprint mismatch means the structure changed and the model must be rebuilt.
-/// All vectors are indexed in [`Model::variables`] (column) order.
+/// All vectors are indexed in [`Model::variables`](oximo_core::ModelCore::variables) (column) order.
 ///
 /// This is solver-agnostic, each backend's persistent handle computes a baseline
 /// snapshot when it (re)builds and a fresh one on each re-solve, pushes the diffs
@@ -44,51 +45,54 @@ pub struct Snapshot {
 /// # Errors
 ///
 /// Returns [`SolverError::Nonlinear`] if the objective or any constraint is not
-/// linear, or [`SolverError::UnsupportedKind`] if the model is a second-order
-/// cone program (explicit [`oximo_core::SocConstraint`]s or SOC-shaped
-/// quadratic constraints detected by [`Model::kind`]).
-pub fn snapshot(model: &Model) -> Result<Snapshot, SolverError> {
+/// linear, or [`SolverError::UnsupportedConstraint`] if the model has
+/// second-order cones (explicit [`oximo_core::SocConstraint`]s or SOC-shaped
+/// quadratic constraints recognized by [`Model::signature`](oximo_core::ModelCore::signature)).
+pub fn snapshot(model: &ModelCore) -> Result<Snapshot, SolverError> {
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
     let prepared = crate::prepare::LoweringContext::new(model)?;
-    if let Some(objective) = prepared.objective() {
-        prepared.require_linear(objective.expr, || "the objective".into())?;
-    }
-    snapshot_prepared(model, &prepared)
+
+    snapshot_prepared(model, &prepared, SnapshotObjective::RequireLinear)
+}
+
+/// How [`snapshot_prepared`] treats the objective.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotObjective {
+    /// Reject a quadratic objective with [`SolverError::Nonlinear`].
+    RequireLinear,
+    /// Capture only the affine part of a quadratic objective.
+    /// The caller tracks the quadratic part itself.
+    AffinePart,
 }
 
 /// Capture a linear snapshot from an already captured solve-time view.
+///
+/// # Errors
+/// Returns an error if `prepared` no longer matches `model`, or the model
+/// has rows a linear snapshot cannot capture.
 #[doc(hidden)]
 pub fn snapshot_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &crate::prepare::LoweringContext<'_>,
+    objective: SnapshotObjective,
 ) -> Result<Snapshot, SolverError> {
+    prepared.ensure_matches(model)?;
     if model.has_active_psd_constraints() {
         return Err(SolverError::UnsupportedConstraint("PSD"));
     }
-    let kind = prepared.kind();
-    if model.has_active_soc_constraints() || matches!(kind, ModelKind::SOCP | ModelKind::MISOCP) {
-        return Err(SolverError::UnsupportedKind(kind));
+    if prepared.signature().has_second_order_cones() {
+        return Err(SolverError::UnsupportedConstraint("second-order cone"));
     }
     let vars = prepared.variables();
     let model_constraints = prepared.constraints();
     let constraints = model_constraints.algebraic();
 
-    let objective = prepared.objective();
-    let obj = objective.as_ref();
-    let sense = obj.map_or(ObjectiveSense::Minimize, |o| o.sense);
-    let (obj_by_id, obj_constant) = match obj {
-        Some(o) => {
-            let lin = prepared.require_quadratic(o.expr, || "the objective".into())?;
-            let mut by_id = vec![0.0; vars.len()];
-            for &(v, c) in lin.linear() {
-                by_id[v.index()] = c;
-            }
-            (by_id, lin.constant())
-        }
-        None => (vec![0.0; vars.len()], 0.0),
-    };
+    let sense = prepared.objective().map_or(ObjectiveSense::Minimize, |o| o.sense);
+    let mut obj_by_id = vec![0.0; vars.len()];
+    let obj_constant = affine_objective(prepared, objective, &mut obj_by_id)?;
 
     let mut obj_costs = Vec::with_capacity(vars.len());
     let mut lb = Vec::with_capacity(vars.len());
@@ -163,20 +167,25 @@ pub fn snapshot_prepared(
 
 /// Refresh objective/bound-only changes without re-extracting or hashing rows.
 /// Row edits do a conservative full-fingerprint path.
+///
+/// # Errors
+/// As [`snapshot_prepared`].
 #[doc(hidden)]
 pub fn refresh_snapshot<'a>(
-    model: &Model,
+    model: &ModelCore,
     prepared: &crate::prepare::LoweringContext<'_>,
     change: &crate::resident::PreparationChange,
     base: &'a Snapshot,
+    objective: SnapshotObjective,
 ) -> Result<Cow<'a, Snapshot>, SolverError> {
+    prepared.ensure_matches(model)?;
     use crate::resident::PreparationChange;
     use oximo_core::ParameterTarget;
     if matches!(change, PreparationChange::Full)
         || matches!(change, PreparationChange::Selected(targets) if targets.iter().any(|target|
             !matches!(target, ParameterTarget::Objective | ParameterTarget::VariableBound(_))))
     {
-        return snapshot_prepared(model, prepared).map(Cow::Owned);
+        return snapshot_prepared(model, prepared, objective).map(Cow::Owned);
     }
     if matches!(change, PreparationChange::Unchanged)
         || matches!(change, PreparationChange::Selected(targets) if targets.is_empty())
@@ -187,14 +196,7 @@ pub fn refresh_snapshot<'a>(
     fresh.parameters = prepared.arena().parameter_snapshot();
     if change.contains(ParameterTarget::Objective) {
         fresh.obj_costs.fill(0.0);
-        fresh.obj_constant = 0.0;
-        if let Some(objective) = prepared.objective() {
-            let terms = prepared.require_quadratic(objective.expr, || "the objective".into())?;
-            for &(id, value) in terms.linear() {
-                fresh.obj_costs[id.index()] = value;
-            }
-            fresh.obj_constant = terms.constant();
-        }
+        fresh.obj_constant = affine_objective(prepared, objective, &mut fresh.obj_costs)?;
     }
     if let PreparationChange::Selected(targets) = change {
         for target in targets {
@@ -206,6 +208,37 @@ pub fn refresh_snapshot<'a>(
         }
     }
     Ok(Cow::Owned(fresh))
+}
+
+/// Write the objective's affine coefficients into `costs` (zeroed, by
+/// variable index) and return its constant, under the `objective` contract.
+fn affine_objective(
+    prepared: &crate::prepare::LoweringContext<'_>,
+    objective: SnapshotObjective,
+    costs: &mut [f64],
+) -> Result<f64, SolverError> {
+    let Some(expr) = prepared.objective().map(|o| o.expr) else {
+        return Ok(0.0);
+    };
+
+    match objective {
+        SnapshotObjective::RequireLinear => {
+            let terms = prepared.require_linear(expr, || "the objective".into())?;
+            for &(id, value) in terms.coeffs.iter() {
+                costs[id.index()] = value;
+            }
+
+            Ok(terms.constant)
+        }
+        SnapshotObjective::AffinePart => {
+            let terms = prepared.require_quadratic(expr, || "the objective".into())?;
+            for &(id, value) in terms.linear() {
+                costs[id.index()] = value;
+            }
+
+            Ok(terms.constant())
+        }
+    }
 }
 
 /// Hash the parts that decide column count, integrality, and objective sense.
@@ -264,21 +297,51 @@ mod tests {
 
     #[test]
     fn prepared_snapshot_rejects_active_psd_like_the_public_snapshot() {
-        let m = Model::new("PSD snapshot guard");
+        let m = Model::untyped("PSD snapshot guard");
         variable!(m, x);
         psd_constraint!(m, SymmetricMatrix::from_upper_triangle(1, [x]));
         objective!(m, Min, x);
         let prepared = crate::prepare::LoweringContext::new(&m).unwrap();
         assert!(matches!(
-            super::snapshot_prepared(&m, &prepared),
+            super::snapshot_prepared(&m, &prepared, super::SnapshotObjective::RequireLinear),
             Err(crate::SolverError::UnsupportedConstraint("PSD"))
         ));
         assert!(matches!(snapshot(&m), Err(crate::SolverError::UnsupportedConstraint("PSD"))));
     }
 
     #[test]
+    fn snapshots_reject_a_context_captured_from_another_model() {
+        let m = Model::untyped("snapshot model");
+        variable!(m, 0.0 <= x <= 2.0);
+        objective!(m, Max, x);
+        let base = snapshot(&m).unwrap();
+        let other = Model::untyped("another model");
+        variable!(other, 0.0 <= y <= 1.0);
+        objective!(other, Max, y);
+        let prepared = crate::prepare::LoweringContext::new(&other).unwrap();
+        let stale = |result: Result<(), crate::SolverError>| {
+            matches!(result, Err(crate::SolverError::Backend(message))
+                if message.contains("no longer matches"))
+        };
+        assert!(stale(
+            super::snapshot_prepared(&m, &prepared, super::SnapshotObjective::RequireLinear)
+                .map(|_| ())
+        ));
+        assert!(stale(
+            super::refresh_snapshot(
+                &m,
+                &prepared,
+                &crate::resident::PreparationChange::Unchanged,
+                &base,
+                super::SnapshotObjective::RequireLinear,
+            )
+            .map(|_| ())
+        ));
+    }
+
+    #[test]
     fn unchanged_numeric_snapshot_is_borrowed_after_unused_parameter_change() {
-        let m = Model::new("borrowed numeric baseline");
+        let m = Model::untyped("borrowed numeric baseline");
         param!(m, unused = 1.0);
         variable!(m, 0.0 <= x <= 2.0);
         objective!(m, Max, x);
@@ -290,6 +353,7 @@ mod tests {
             &prepared,
             &crate::resident::PreparationChange::Unchanged,
             &base,
+            super::SnapshotObjective::RequireLinear,
         )
         .unwrap();
         assert!(matches!(fresh, std::borrow::Cow::Borrowed(_)));
@@ -328,7 +392,7 @@ mod tests {
 
     #[test]
     fn objective_coeff_change_keeps_fingerprint() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         param!(m, p = 1.0);
         variable!(m, x >= 0.0);
         variable!(m, y >= 0.0);
@@ -344,7 +408,7 @@ mod tests {
 
     #[test]
     fn bound_change_keeps_fingerprint() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         variable!(m, x >= 0.0);
         constraint!(m, c, x <= 10.0);
         objective!(m, Max, x);
@@ -358,7 +422,7 @@ mod tests {
 
     #[test]
     fn reformulated_inactive_sos_snapshots_as_linear_structure() {
-        let m = Model::new("reformulated_sos");
+        let m = Model::untyped("reformulated_sos");
         variable!(m, 0.0 <= x <= 1.0);
         variable!(m, 0.0 <= y <= 1.0);
         sos_constraint!(m, choice, SOS1, [x, y]);
@@ -373,7 +437,7 @@ mod tests {
 
     #[test]
     fn constraint_rhs_change_breaks_fingerprint() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         param!(m, cap = 10.0);
         variable!(m, x >= 0.0);
         constraint!(m, c, x <= cap);
@@ -387,7 +451,7 @@ mod tests {
 
     #[test]
     fn constraint_coeff_change_breaks_fingerprint() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         param!(m, a = 1.0);
         variable!(m, x >= 0.0);
         variable!(m, y >= 0.0);
@@ -402,7 +466,7 @@ mod tests {
 
     #[test]
     fn nonlinear_objective_is_rejected() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         variable!(m, x >= 0.0);
         objective!(m, Min, x.powi(2));
         assert!(snapshot(&m).is_err());
@@ -410,20 +474,20 @@ mod tests {
 
     #[test]
     fn soc_constraint_is_rejected() {
-        let m = Model::new("t");
+        let m = Model::untyped("t");
         variable!(m, x >= 0.0);
         variable!(m, t >= 0.0);
         m.add_soc_constraint("cone", [x], t);
         objective!(m, Min, t);
         assert!(matches!(
             snapshot(&m),
-            Err(crate::status::SolverError::UnsupportedKind(ModelKind::SOCP))
+            Err(crate::status::SolverError::UnsupportedConstraint("second-order cone"))
         ));
     }
 
     #[test]
     fn feasibility_is_a_zero_objective() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
         variable!(m, x >= 0.0);
         variable!(m, y >= 0.0);
         constraint!(m, c, x + y == 5.0);
@@ -436,7 +500,7 @@ mod tests {
 
     #[test]
     fn undeclared_objective_is_rejected() {
-        let m = Model::new("undeclared");
+        let m = Model::untyped("undeclared");
         variable!(m, x >= 0.0);
         constraint!(m, c, x <= 5.0);
         assert!(matches!(

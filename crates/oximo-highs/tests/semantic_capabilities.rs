@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 use oximo_core::{FunctionRepresentationRef, ScalarFunctionData};
 use oximo_highs::{Highs, HighsOptions};
-use oximo_solver::{ConstraintSignature, RequirementSupport, Solver};
+use oximo_solver::{PairSignature, RequirementSupport, Solver};
 
 struct Scaled<'a>(Expr<'a, Affine>);
 impl Function for Scaled<'_> {
@@ -20,27 +20,35 @@ impl<'a> LowerConstraint<LessThan> for Scaled<'a> {
 
 #[test]
 fn individually_supported_domains_and_objectives_do_not_admit_miqp() {
-    for domain in [Domain::Integer, Domain::SemiContinuous { threshold: 1.0 }] {
-        let model = Model::new("mixed quadratic");
+    use oximo_core::{Integer, SemiContinuous, SingleVariable};
+    use oximo_solver::PairSignature;
+    for (domain, pair) in [
+        (Domain::Integer, PairSignature::of::<SingleVariable, Integer>()),
+        (
+            Domain::SemiContinuous { threshold: 1.0 },
+            PairSignature::of::<SingleVariable, SemiContinuous>(),
+        ),
+    ] {
+        let model = Model::untyped("mixed quadratic");
         let x = model.__var("x").domain(domain).build();
         objective!(model, Min, x.square());
         let options = HighsOptions::default();
-        assert_eq!(Highs.profile(&options).domain_support(domain), RequirementSupport::Supported);
+        assert_eq!(Highs.profile(&options).constraint_support(pair), RequirementSupport::Supported);
         assert_eq!(
-            Highs.profile(&options).objective_support(
-                oximo_core::SemanticType::of::<ScalarFunctionData<Quadratic>>(),
-                ObjectiveSense::Minimize
-            ),
+            Highs
+                .profile(&options)
+                .objective_support(oximo_core::SemanticType::of::<ScalarFunctionData<Quadratic>>()),
             RequirementSupport::Supported
         );
-        assert_eq!(model.kind(), ModelKind::MIQP);
+        assert!(model.signature().is_quadratic_objective_only());
+        assert!(model.signature().has_discrete_variables());
         assert!(!Highs.validate_model(&model, &options).is_supported());
     }
 }
 
 #[test]
 fn compilation_can_narrow_without_changing_the_declared_function() {
-    let model = Model::new("quadratic upper bound");
+    let model = Model::untyped("quadratic upper bound");
 
     variable!(model, x >= 0.0);
     let function = ScalarQuadraticFunction::from(x);
@@ -50,10 +58,9 @@ fn compilation_can_narrow_without_changing_the_declared_function() {
 
     let options = HighsOptions::default();
     assert_eq!(
-        Highs.profile(&options).constraint_support(ConstraintSignature::of::<
-            ScalarFunctionData<Quadratic>,
-            GreaterThan,
-        >()),
+        Highs
+            .profile(&options)
+            .constraint_support(PairSignature::of::<ScalarFunctionData<Quadratic>, GreaterThan>()),
         RequirementSupport::Unsupported
     );
     assert!(Highs.validate_model(&model, &options).is_supported());
@@ -70,7 +77,7 @@ fn compilation_can_narrow_without_changing_the_declared_function() {
 fn affine_intervals_with_quadratic_declarations_narrow_without_bridges() {
     use oximo_solver::PersistentSolver;
 
-    let model = Model::new("conservative interval degree");
+    let model = Model::untyped("conservative interval degree");
 
     variable!(model, x);
     let row = model.add_constraint(
@@ -83,9 +90,7 @@ fn affine_intervals_with_quadratic_declarations_narrow_without_bridges() {
     assert_eq!(
         Highs
             .profile(&options)
-            .constraint_support(
-                ConstraintSignature::of::<ScalarFunctionData<Quadratic>, Interval>()
-            ),
+            .constraint_support(PairSignature::of::<ScalarFunctionData<Quadratic>, Interval>()),
         RequirementSupport::Unsupported
     );
     assert!(Highs.validate_model(&model, &options).is_supported());
@@ -105,7 +110,7 @@ fn affine_intervals_with_quadratic_declarations_narrow_without_bridges() {
 #[test]
 fn inactive_soc_does_not_block_lp_solving_or_persistent_snapshots() {
     use oximo_solver::PersistentSolver;
-    let model = Model::new("disabled cone LP");
+    let model = Model::untyped("disabled cone LP");
 
     variable!(model, 3.0 <= fixed_x <= 3.0);
     variable!(model, bound >= 0.0);
@@ -113,7 +118,8 @@ fn inactive_soc_does_not_block_lp_solving_or_persistent_snapshots() {
     objective!(model, Min, bound);
 
     model.set_constraint_active(cone, false).unwrap();
-    assert_eq!(model.kind(), ModelKind::LP);
+    assert!(model.signature().is_linear());
+    assert!(!model.signature().has_discrete_variables());
 
     let options = HighsOptions::default();
     assert!(Highs.validate_model(&model, &options).is_supported());
@@ -128,7 +134,7 @@ fn inactive_soc_does_not_block_lp_solving_or_persistent_snapshots() {
 
 #[test]
 fn alternative_lowering_updates_fail_before_changing_the_native_optimum() {
-    let model = Model::new("scaled scalar lowering");
+    let model = Model::untyped("scaled scalar lowering");
 
     variable!(model, 0.0 <= x <= 10.0);
     objective!(model, Max, x);
@@ -147,7 +153,7 @@ fn alternative_lowering_updates_fail_before_changing_the_native_optimum() {
     let result = Highs.solve(&model, &HighsOptions::default()).unwrap();
     assert!((result.value_of(x).unwrap().unwrap() - 2.0).abs() < 1e-9);
 
-    let direct_model = Model::new("direct semantic registration");
+    let direct_model = Model::untyped("direct semantic registration");
     variable!(direct_model, 0.0 <= y <= 10.0);
     objective!(direct_model, Max, y);
     let direct =
@@ -161,7 +167,7 @@ fn alternative_lowering_updates_fail_before_changing_the_native_optimum() {
 fn alternative_lowering_duals_do_not_inherit_native_row_coordinates() {
     use oximo_solver::{DualStatus, PersistentSolver};
 
-    let model = Model::new("direct and scaled multipliers");
+    let model = Model::untyped("direct and scaled multipliers");
     variable!(model, 0.0 <= x <= 10.0);
     variable!(model, 0.0 <= y <= 10.0);
     param!(model, cost = 1.0);

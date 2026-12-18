@@ -26,15 +26,15 @@ help: the following other types implement trait `IntoAffineFunction<'a>`
   | ------------------------------------------- in this macro invocation
   | leaf_functions!(oximo_expr::ParameterDegree);
   | -------------------------------------------- in this macro invocation
-note: required by a bound in `model::constraints::<impl oximo_core::Model>::__add_indicator_range_auto`
- --> src/model/constraints.rs
+note: required by a bound in `oximo_core::Model::<T>::__add_indicator_range_auto`
+ --> src/model/typed.rs
   |
-  | impl Model {
+  | impl<T: Target> Model<T> {
 ...
-  |     pub fn __add_indicator_range_auto<'a, B1: IntoRhs<'a>, B2: IntoRhs<'a>>(
+  |     pub fn __add_indicator_range_auto<'a, B1: AffineRhs<'a>, B2: AffineRhs<'a>>(
 ...
   |         mid: impl IntoAffineFunction<'a>,
-  |                   ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `model::constraints::<impl Model>::__add_indicator_range_auto`
+  |                   ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_indicator_range_auto`
   = note: this error originates in the macro `leaf_functions` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: consider removing this method call, as the receiver has type `Expr<'_, oximo_expr::degree::VariableDegree>` and `Expr<'_, oximo_expr::degree::VariableDegree>: IntoAffineFunction<'_>` trivially holds
   |

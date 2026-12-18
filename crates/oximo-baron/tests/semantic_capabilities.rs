@@ -6,7 +6,7 @@ use oximo_solver::{Solver, SolverError};
 fn validation_rejects_unsupported_operators_in_objectives_and_constraints() {
     for operator in ["sin", "cbrt", "atan2", "min", "max"] {
         for in_objective in [false, true] {
-            let model = Model::new(operator);
+            let model = Model::untyped(operator);
             variable!(model, x);
             let expression = match operator {
                 "sin" => x.sin(),
@@ -39,7 +39,7 @@ fn validation_rejects_unsupported_operators_in_objectives_and_constraints() {
 
 #[test]
 fn validation_checks_only_active_expressions_and_observes_reactivation() {
-    let model = Model::new("active expressions");
+    let model = Model::untyped("active expressions");
     variable!(model, x);
     let _unused = x.cbrt();
     let row = constraint!(model, unsupported, x.sin() <= 2.0);
@@ -55,7 +55,7 @@ fn validation_checks_only_active_expressions_and_observes_reactivation() {
 
 #[test]
 fn validation_accepts_feasibility_and_rejects_missing_objectives() {
-    let model = Model::new("feasibility");
+    let model = Model::untyped("feasibility");
     variable!(model, x >= 0.0);
     constraint!(model, bound, x <= 2.0);
     let solver = Baron::new();
@@ -67,7 +67,7 @@ fn validation_accepts_feasibility_and_rejects_missing_objectives() {
 
 #[test]
 fn all_unmet_operator_requirements_are_reported_before_external_execution() {
-    let model = Model::new("multiple unsupported operators");
+    let model = Model::untyped("multiple unsupported operators");
 
     variable!(model, x);
     constraint!(model, row, x.cbrt() + x.asinh() <= 2.0);

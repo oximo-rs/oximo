@@ -1,0 +1,15 @@
+error[E0599]: no method named `reformulate_indicators` found for reference `&oximo_core::ModelCore` in the current scope
+  --> tests/ui/target_fail/typed_core_mutator.rs:11:10
+   |
+11 |     core.reformulate_indicators(IndicatorReformulationOptions::default()).unwrap();
+   |          ^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: there is a method `to_reformulated_indicator_constraint_model` with a similar name, but with different arguments
+  --> src/reformulation/indicator.rs
+   |
+   | /     pub fn to_reformulated_indicator_constraint_model(
+   | |         &self,
+   | |         id: IndicatorConstraintId,
+   | |         options: IndicatorReformulationOptions,
+   | |     ) -> Result<ReformulatedModel, ReformulationError> {
+   | |______________________________________________________^

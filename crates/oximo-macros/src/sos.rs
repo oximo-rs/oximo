@@ -21,7 +21,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
     if let Some(extra) = parts.next() {
         return Err(syn::Error::new_spanned(extra, "sos_constraint! unexpected trailing tokens"));
     }
-    let root = oximo_root();
+    let root = oximo_root()?;
     let named = third.is_some();
     let (sos_type, members) = if let Some(third) = third {
         (parse_type(&second, &root)?, parse_members(&third)?)
@@ -96,8 +96,8 @@ fn parse_type(tokens: &TokenStream2, root: &TokenStream2) -> syn::Result<TokenSt
         return Err(syn::Error::new_spanned(extra, "sos_constraint! expected SOS1 or SOS2"));
     }
     match id.to_string().as_str() {
-        "SOS1" => Ok(quote!(#root::SosType::Sos1)),
-        "SOS2" => Ok(quote!(#root::SosType::Sos2)),
+        "SOS1" => Ok(quote!(#root::__macro_support::Sos1)),
+        "SOS2" => Ok(quote!(#root::__macro_support::Sos2)),
         _ => Err(syn::Error::new(id.span(), "expected SOS1 or SOS2")),
     }
 }

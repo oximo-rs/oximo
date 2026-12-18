@@ -29,14 +29,19 @@
 
 #[cfg(any(feature = "gams", feature = "gurobi"))]
 mod model {
+    use oximo::core::target::Covers;
+    use oximo::core::target::bundles::{AffineObjective, AffineRows, Integers, NonlinearRows};
     use oximo::prelude::*;
 
-    fn solve_and_report<S: Solver>(
+    fn solve_and_report<S, I>(
         label: &str,
         mut solver: S,
         opts: &S::Options,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let m = Model::new("procsel");
+    ) -> Result<(), Box<dyn std::error::Error>>
+    where
+        S: Solver + AffineRows + NonlinearRows + Integers + AffineObjective + Covers<S, I>,
+    {
+        let m = Model::<S>::new("procsel");
 
         // Positive variables (consumptions, capacities, purchases).
         variable!(m, a2 >= 0.0);

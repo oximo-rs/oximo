@@ -1,0 +1,33 @@
+error[E0277]: `AffineOnly` cannot solve `VectorAffineData`-in-`oximo_core::SecondOrderCone`
+  --> tests/ui/target_fail/typed_soc.rs:10:7
+   |
+10 |     m.add_soc_constraint("cone", [x], t);
+   |       ^^^^^^^^^^^^^^^^^^ no native support and no explicit reformulation into supported pairs
+   |
+help: the trait `oximo_core::Supports<VectorAffineData, oximo_core::SecondOrderCone>` is not implemented for `AffineOnly`
+  --> tests/ui/target_fail/../common/affine_only.rs
+   |
+   | pub enum AffineOnly {}
+   | ^^^^^^^^^^^^^^^^^^^
+   = note: see the generated support table in the documentation of `AffineOnly`
+   = note: or build the model with `Model::untyped` to defer the check to solve time
+help: `AffineOnly` implements trait `oximo_core::Supports<F, S>`
+  --> tests/ui/target_fail/../common/affine_only.rs
+   |
+   | impl Supports<ScalarFunctionData<Affine>, LessThan> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+...
+   | impl Supports<ScalarFunctionData<Affine>, GreaterThan> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::GreaterThan>`
+...
+   | impl Supports<ScalarFunctionData<Affine>, Interval> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::Interval>`
+note: required by a bound in `oximo_core::Model::<T>::add_soc_constraint`
+  --> src/model/typed.rs
+   |
+   | impl<T: Target> Model<T> {
+...
+   |     pub fn add_soc_constraint<'a, A: IntoAffineFunction<'a>, B: SocMember<'a>>(
+...
+   |         T: Supports<VectorAffineData, SecondOrderCone>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::add_soc_constraint`

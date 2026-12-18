@@ -46,10 +46,9 @@ pub use options::{
 };
 pub use reader::{read_nl, read_nl_file};
 
+use oximo_core::ModelCore;
 use std::io::Write;
 use std::path::Path;
-
-use oximo_core::Model;
 
 use crate::error::IoError;
 use writer::Writer;
@@ -60,7 +59,7 @@ use writer::Writer;
 /// # Errors
 ///
 /// Returns [`IoError`] on missing objective, unsupported nodes, or I/O failure.
-pub fn write_nl<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
+pub fn write_nl<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError> {
     write_nl_with(model, out, &WriteOptions::default())
 }
 
@@ -70,7 +69,7 @@ pub fn write_nl<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
 /// # Errors
 ///
 /// Returns [`IoError`] on missing objective, unsupported nodes, or I/O failure.
-pub fn to_nl_string(model: &Model) -> Result<String, IoError> {
+pub fn to_nl_string(model: &ModelCore) -> Result<String, IoError> {
     to_nl_string_with(model, &WriteOptions::default())
 }
 
@@ -85,7 +84,7 @@ pub fn to_nl_string(model: &Model) -> Result<String, IoError> {
 /// second-order cone constraints ([`IoError::Conic`]; the NL format has no
 /// conic segment), or I/O failure.
 pub fn write_nl_with<W: Write>(
-    model: &Model,
+    model: &ModelCore,
     out: &mut W,
     opts: &WriteOptions,
 ) -> Result<(), IoError> {
@@ -151,7 +150,7 @@ pub fn write_nl_with<W: Write>(
 /// [`NlFormat::Binary`] (binary output is not UTF-8, so use [`write_nl_with`]
 /// with a byte sink instead), or [`IoError`] on an undeclared objective,
 /// unsupported nodes, or I/O failure.
-pub fn to_nl_string_with(model: &Model, opts: &WriteOptions) -> Result<String, IoError> {
+pub fn to_nl_string_with(model: &ModelCore, opts: &WriteOptions) -> Result<String, IoError> {
     if opts.format == NlFormat::Binary {
         return Err(IoError::BinaryToString);
     }
@@ -173,7 +172,7 @@ pub fn to_nl_string_with(model: &Model, opts: &WriteOptions) -> Result<String, I
 /// # Errors
 ///
 /// Returns [`IoError`] on I/O failure or model-content errors.
-pub fn write_nl_files(model: &Model, stub: &Path, opts: &WriteOptions) -> Result<(), IoError> {
+pub fn write_nl_files(model: &ModelCore, stub: &Path, opts: &WriteOptions) -> Result<(), IoError> {
     model.ensure_gdp_reformulated().map_err(|_| IoError::UnreformulatedGdp)?;
     let nl_path = stub.with_extension("nl");
     {
@@ -186,7 +185,7 @@ pub fn write_nl_files(model: &Model, stub: &Path, opts: &WriteOptions) -> Result
     Ok(())
 }
 
-fn write_aux_files(model: &Model, stub: &Path, nonfinite_strings: bool) -> Result<(), IoError> {
+fn write_aux_files(model: &ModelCore, stub: &Path, nonfinite_strings: bool) -> Result<(), IoError> {
     let vars = model.resolved_variables();
     let model_constraints = model.constraints();
     let constraints = model_constraints.algebraic();

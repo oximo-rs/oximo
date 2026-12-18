@@ -106,16 +106,15 @@ mod tests {
     use oximo_expr::extract_linear;
 
     use super::*;
-    use crate::model::Model;
 
     #[test]
     fn sum_over_finishes_callbacks_before_rejecting_foreign_arena() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
-        let model = Model::new("local");
-        let other = Model::new("foreign");
-        let x = model.__var("x").build();
-        let y = other.__var("y").build();
+        let model = crate::Model::untyped("local");
+        let other = crate::Model::untyped("foreign");
+        let x = model.__untyped_var("x").build();
+        let y = other.__untyped_var("y").build();
         let mut visited = Vec::new();
         let before = model.arena().len();
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -131,9 +130,9 @@ mod tests {
 
     #[test]
     fn sum_over_keeps_child_order_for_inline_and_spilled_sums() {
-        let model = Model::new("sum_order");
+        let model = crate::Model::untyped("sum_order");
         let keys = Set::range(0..8_usize);
-        let x = model.__indexed_var("x", &keys).build();
+        let x = model.__untyped_indexed_var("x", &keys).build();
         for count in [1_usize, 4, 8] {
             let total = __sum_over(&(0..count), |i| x[count - i - 1]);
             let arena = model.arena();
@@ -153,9 +152,9 @@ mod tests {
 
     #[test]
     fn sum_over_scalar_set() {
-        let m = Model::new("scalar");
+        let m = crate::Model::untyped("scalar");
         let items = Set::range(0..4);
-        let x = m.__indexed_var("x", &items).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &items).lb(0.0).build();
 
         let total = __sum_over(&items, |i: usize| x[i]);
         let arena = m.arena();
@@ -166,11 +165,11 @@ mod tests {
 
     #[test]
     fn sum_over_tuple_set() {
-        let m = Model::new("tuple");
+        let m = crate::Model::untyped("tuple");
         let plants = Set::strings(["seattle", "san-diego"]);
         let markets = Set::strings(["nyc", "chicago", "topeka"]);
         let routes = &plants * &markets;
-        let x = m.__indexed_var("x", &routes).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &routes).lb(0.0).build();
 
         let total = __sum_over(&routes, |(p, q): (String, String)| x[(p, q)]);
         let arena = m.arena();
@@ -180,11 +179,11 @@ mod tests {
 
     #[test]
     fn nested_sum_over_double_sum() {
-        let m = Model::new("nested");
+        let m = crate::Model::untyped("nested");
         let plants = Set::strings(["a", "b"]);
         let markets = Set::strings(["x", "y", "z"]);
         let routes = &plants * &markets;
-        let x = m.__indexed_var("x", &routes).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &routes).lb(0.0).build();
 
         let total = __sum_over(&plants, |p: String| __sum_over(&markets, |q: String| x[(&p, q)]));
         let arena = m.arena();
@@ -194,9 +193,9 @@ mod tests {
 
     #[test]
     fn sum_over_passes_typed_usize_key() {
-        let m = Model::new("usizekey");
+        let m = crate::Model::untyped("usizekey");
         let items = Set::range(0..3);
-        let x = m.__indexed_var("x", &items).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &items).lb(0.0).build();
 
         let total = __sum_over(&items, |i: usize| x[i]);
         let arena = m.arena();
@@ -206,9 +205,9 @@ mod tests {
 
     #[test]
     fn sum_over_slice_of_usize() {
-        let m = Model::new("slice");
+        let m = crate::Model::untyped("slice");
         let items = Set::range(0..5);
-        let x = m.__indexed_var("x", &items).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &items).lb(0.0).build();
 
         let picked: &[usize] = &[0, 2, 4];
         let total = __sum_over(picked, |i: usize| x[i]);
@@ -219,9 +218,9 @@ mod tests {
 
     #[test]
     fn sum_over_vec_of_usize() {
-        let m = Model::new("vec");
+        let m = crate::Model::untyped("vec");
         let items = Set::range(0..5);
-        let x = m.__indexed_var("x", &items).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &items).lb(0.0).build();
 
         let picked: Vec<usize> = vec![1, 3];
         let total = __sum_over(&picked, |i: usize| x[i]);
@@ -232,9 +231,9 @@ mod tests {
 
     #[test]
     fn sum_over_array_of_usize() {
-        let m = Model::new("array");
+        let m = crate::Model::untyped("array");
         let items = Set::range(0..5);
-        let x = m.__indexed_var("x", &items).lb(0.0).build();
+        let x = m.__untyped_indexed_var("x", &items).lb(0.0).build();
 
         let picked: [usize; 4] = [0, 1, 2, 3];
         let total = __sum_over(&picked, |i: usize| x[i]);
@@ -246,17 +245,17 @@ mod tests {
     #[test]
     #[should_panic(expected = "sum_over on empty domain")]
     fn sum_over_empty_set_panics() {
-        let m = Model::new("empty");
+        let m = crate::Model::untyped("empty");
         let empty = Set::range(0..0);
-        let _x = m.__indexed_var("x", &Set::range(0..1)).lb(0.0).build();
+        let _x = m.__untyped_indexed_var("x", &Set::range(0..1)).lb(0.0).build();
         let _: Expr = __sum_over(&empty, |_: usize| -> Expr { panic!("closure should not run") });
     }
 
     #[test]
     #[should_panic(expected = "sum_over on empty domain")]
     fn sum_over_empty_slice_panics() {
-        let m = Model::new("empty_slice");
-        let _x = m.__indexed_var("x", &Set::range(0..1)).lb(0.0).build();
+        let m = crate::Model::untyped("empty_slice");
+        let _x = m.__untyped_indexed_var("x", &Set::range(0..1)).lb(0.0).build();
         let empty: &[usize] = &[];
         let _: Expr = __sum_over(empty, |_: usize| -> Expr { panic!("closure should not run") });
     }

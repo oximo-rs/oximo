@@ -12,7 +12,7 @@ fn size(model: &Model) -> GdpModelSize {
 
 #[test]
 fn indexed_reference_coordinates_shift_affine_copies_and_last_value_wins() {
-    let model = Model::new("indexed shifts");
+    let model = Model::untyped("indexed shifts");
 
     variable!(model, 1.0 <= x[i in 0..3] <= 4.0);
     boolean_variable!(model, active);
@@ -36,9 +36,9 @@ fn indexed_reference_coordinates_shift_affine_copies_and_last_value_wins() {
 
 #[test]
 fn compound_references_are_distinct_from_foreign_handles() {
-    let model = Model::new("reference diagnostics");
+    let model = Model::untyped("reference diagnostics");
 
-    let foreign = Model::new("foreign references");
+    let foreign = Model::untyped("foreign references");
     variable!(model, 0.0 <= x <= 1.0);
     variable!(foreign, y);
     boolean_variable!(model, active);
@@ -68,7 +68,7 @@ fn compound_references_are_distinct_from_foreign_handles() {
 #[test]
 fn restricted_domain_diagnostics_include_intervals_scope_and_validation_context() {
     for nested in [false, true] {
-        let model = Model::new("log domain");
+        let model = Model::untyped("log domain");
 
         variable!(model, 1.0 <= x <= 4.0);
         boolean_variable!(model, active);
@@ -131,7 +131,7 @@ fn restricted_domain_diagnostics_include_intervals_scope_and_validation_context(
 #[test]
 fn planning_counts_match_committed_sizes_and_limits_are_atomic() {
     for inner_hull in [false, true] {
-        let model = Model::new("planned nested enumeration");
+        let model = Model::untyped("planned nested enumeration");
 
         variable!(model, -2.0 <= x <= 4.0);
         boolean_variable!(model, parent);
@@ -225,7 +225,7 @@ fn planning_counts_match_committed_sizes_and_limits_are_atomic() {
 
 #[test]
 fn typed_activations_query_fractional_values_without_an_expression_arena() {
-    let model = Model::new("typed activations");
+    let model = Model::untyped("typed activations");
 
     variable!(model, 0.0 <= x <= 4.0);
     boolean_variable!(model, active);
@@ -269,7 +269,7 @@ fn typed_activations_query_fractional_values_without_an_expression_arena() {
             Ok(None)
         );
     }
-    let inclusive = Model::new("pattern activation");
+    let inclusive = Model::untyped("pattern activation");
     variable!(inclusive, 0.0 <= y <= 4.0);
     boolean_variable!(inclusive, left);
     boolean_variable!(inclusive, right);
@@ -301,7 +301,7 @@ fn typed_activations_query_fractional_values_without_an_expression_arena() {
 
 #[test]
 fn planning_totals_include_native_constraints_and_pending_suffixes() {
-    let model = Model::new("native constraint totals");
+    let model = Model::untyped("native constraint totals");
 
     variable!(model, 0.0 <= x <= 4.0);
     variable!(model, 0.0 <= t <= 10.0);
@@ -339,7 +339,7 @@ fn planning_totals_include_native_constraints_and_pending_suffixes() {
 
 #[test]
 fn division_diagnostics_preserve_operand_order_and_planning_leaves_dependencies_mutable() {
-    let model = Model::new("division intervals");
+    let model = Model::untyped("division intervals");
 
     variable!(model, 1.0 <= x <= 4.0);
     variable!(model, 1.0 <= y <= 2.0);
@@ -368,7 +368,7 @@ fn division_diagnostics_preserve_operand_order_and_planning_leaves_dependencies_
 
 #[test]
 fn nested_expansion_is_limited_across_groups_and_temporary_planning() {
-    let model = Model::new("depth six inclusive expansion");
+    let model = Model::untyped("depth six inclusive expansion");
 
     variable!(model, -2.0 <= x <= 4.0);
     let mut parent = None;
@@ -469,7 +469,7 @@ fn nested_expansion_is_limited_across_groups_and_temporary_planning() {
 
 #[test]
 fn branch_sum_activations_query_fractional_weight_values() {
-    let model = Model::new("branch sum query");
+    let model = Model::untyped("branch sum query");
 
     variable!(model, 0.0 <= x <= 4.0);
     let branches: Vec<_> = (0..4).map(|i| model.add_boolean(format!("b{i}"))).collect();
@@ -498,7 +498,7 @@ fn branch_sum_activations_query_fractional_weight_values() {
 
 #[test]
 fn hull_activation_queries_check_report_result_and_solution_ownership() {
-    let model = Model::new("activation ownership");
+    let model = Model::untyped("activation ownership");
 
     variable!(model, 0.0 <= x <= 4.0);
     boolean_variable!(model, active);

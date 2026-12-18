@@ -6,7 +6,7 @@ use oximo_solver::prepare::{Extracted, PreparedExpressions};
 
 #[test]
 fn direct_coefficients_are_shared_even_above_the_extraction_cache_budget() {
-    let model = Model::new("large direct quadratic");
+    let model = Model::untyped("large direct quadratic");
     variable!(model, x[i in 0..2048]);
     let mut builder = model.quadratic_builder();
     for i in 0..2048 {
@@ -31,7 +31,7 @@ fn direct_coefficients_are_shared_even_above_the_extraction_cache_budget() {
 
 #[test]
 fn symbolic_parents_keep_revision_valid_values_and_numeric_children_immutable() {
-    let model = Model::new("parameter around compact child");
+    let model = Model::untyped("parameter around compact child");
     variable!(model, x);
     param!(model, p = 2.0);
 
@@ -50,7 +50,7 @@ fn symbolic_parents_keep_revision_valid_values_and_numeric_children_immutable() 
 
 #[test]
 fn parameterized_parent_snapshots_preserve_the_smallest_hessian_diagonal() {
-    let model = Model::new("subnormal parent");
+    let model = Model::untyped("subnormal parent");
     variable!(model, x);
     param!(model, p = 1.0);
     let tiny = f64::from_bits(1);

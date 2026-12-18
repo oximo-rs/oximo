@@ -1,7 +1,13 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-pub use oximo_expr::ExprClass;
+extern crate self as oximo_solver;
+
+pub use oximo_expr::{ExprClass, UnaryOp};
+pub use oximo_macros::profile;
+
+#[doc(no_inline)]
+pub use oximo_core as core;
 
 pub mod translation;
 pub use translation::{
@@ -9,13 +15,13 @@ pub use translation::{
 };
 pub mod capability;
 pub use capability::{
-    CompatibilityReport, ConstraintSignature, MODEL_KINDS, RequirementAlternative,
-    RequirementDiagnostic, RequirementSupport, SolverProfile,
+    CombinationRule, CompatibilityReport, PairSignature, ProfileCache, RequirementAlternative,
+    RequirementDiagnostic, RequirementSupport, RouteKind, SolverProfile, SupportEntry,
 };
 pub mod requirements;
 pub use requirements::{
     ExpressionOperator, ModelFeatures, ModelRequirements, Requirement, RequirementEntity,
-    RequirementEntry, RequirementOrigin, VariableDomain,
+    RequirementEntry, RequirementOrigin,
 };
 pub mod incremental;
 pub mod infeasibility;
@@ -27,6 +33,7 @@ pub mod reconstruct;
 #[doc(hidden)]
 pub mod resident;
 pub mod result;
+pub mod retarget;
 pub mod soc_duals;
 pub mod solution_values;
 pub use soc_duals::{SocDualRef, SocDuals};
@@ -45,5 +52,6 @@ pub use result::{
     ConstraintEvaluation, DualStatus, ModelReport, ParameterSnapshot, SocEvaluation, SolutionPoint,
     SolverResult,
 };
+pub use retarget::{CheckedTarget, RetargetError};
 pub use solver::Solver;
 pub use status::{PrimalStatus, SolverError, TerminationStatus};

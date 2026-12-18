@@ -2369,6 +2369,7 @@ dependencies = [
  "oximo-scip",
  "oximo-solver",
  "rayon",
+ "trybuild",
 ]
 
 [[package]]
@@ -2553,6 +2554,7 @@ dependencies = [
  "criterion",
  "oximo-core",
  "oximo-expr",
+ "oximo-macros",
  "rustc-hash",
  "smallvec",
  "thiserror 2.0.18",

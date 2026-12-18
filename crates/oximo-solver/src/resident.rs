@@ -1,9 +1,10 @@
 //! Owned preparation retained by persistent adapters.
 
+use oximo_core::ModelCore;
 use std::sync::{Arc, Mutex};
 
 use oximo_core::{
-    Model, ModelKind, ModelParameterSnapshot, ParameterDependencies, ParameterTarget,
+    ModelParameterSnapshot, ModelSignature, ParameterDependencies, ParameterTarget,
     ResolvedVariable, SocHead, model::ModelUpdateKey,
 };
 use oximo_expr::{ExprClass, ExprId, LinearTerms, QuadraticTerms, classify};
@@ -61,7 +62,7 @@ struct Baseline {
     key: ModelUpdateKey,
     parameters: ModelParameterSnapshot,
     variables: Arc<Vec<ResolvedVariable>>,
-    kind: ModelKind,
+    signature: ModelSignature,
 }
 
 /// Parameter dependency tracking and reusable numeric expression preparation.
@@ -74,7 +75,7 @@ pub struct PersistentPreparation {
     dependencies: Option<ParameterDependencies>,
     expressions: Arc<ResidentExpressions>,
     change: Option<PreparationChange>,
-    kind_sensitive_rows: FxHashSet<oximo_core::ConstraintId>,
+    signature_sensitive_rows: FxHashSet<oximo_core::ConstraintId>,
     soc_status: Option<FxHashMap<oximo_core::ConstraintId, Option<SocHead<oximo_expr::VarId>>>>,
 }
 
@@ -91,29 +92,26 @@ impl PersistentPreparation {
         self.baseline = self.pending.take();
     }
 
-    /// Check `model` against `profile`, run `validate`, and prepare it while
-    /// reusing the model analysis when possible.
+    /// Check `model` against `profile` and prepare it while reusing the model
+    /// analysis when possible.
     ///
     /// Without a committed baseline, reuse the new preparation's analysis.
     /// Otherwise, check before preparing.
     ///
     /// # Errors
-    /// Returns compatibility, validation, or declaration errors from
-    /// [`Self::prepare`]. Leaves the preparation unchanged on error.
+    /// Returns compatibility errors, or declaration errors from
+    /// [`Self::prepare`]. On error, leaves the preparation unchanged.
     pub fn prepare_checked<'a>(
         &mut self,
-        model: &'a Model,
+        model: &'a ModelCore,
         profile: &crate::SolverProfile,
-        validate: impl FnOnce() -> Result<(), SolverError>,
     ) -> Result<LoweringContext<'a>, SolverError> {
         if self.baseline.is_some() {
             profile.check_model(model).into_result()?;
-            validate()?;
             return self.prepare(model);
         }
 
         let checked = profile.check_preparation(model, || self.prepare(model));
-        let checked = checked.and_then(|prepared| validate().map(|()| prepared));
         if checked.is_err() {
             self.clear();
         }
@@ -125,7 +123,10 @@ impl PersistentPreparation {
     ///
     /// # Errors
     /// Returns the same declaration errors as `LoweringContext::new`.
-    pub fn prepare<'a>(&mut self, model: &'a Model) -> Result<LoweringContext<'a>, SolverError> {
+    pub fn prepare<'a>(
+        &mut self,
+        model: &'a ModelCore,
+    ) -> Result<LoweringContext<'a>, SolverError> {
         model.ensure_gdp_reformulated()?;
         model.ensure_objective_declared()?;
 
@@ -158,7 +159,7 @@ impl PersistentPreparation {
         if change == PreparationChange::Full {
             self.dependencies = None;
             self.expressions = Arc::default();
-            self.kind_sensitive_rows.clear();
+            self.signature_sensitive_rows.clear();
             self.soc_status = None;
         } else if let PreparationChange::Selected(targets) = &change {
             if self.expressions.roots.is_empty() {
@@ -187,34 +188,38 @@ impl PersistentPreparation {
         };
         let expressions = PreparedExpressions::for_preparation((*arena).clone())
             .with_resident(Arc::clone(&self.expressions));
-        let kind = self.prepare_kind(model, expressions.arena(), &variables, &change, &expressions);
-        self.pending = Some(Baseline { key, parameters, variables: Arc::clone(&variables), kind });
+        let signature =
+            self.prepare_signature(model, expressions.arena(), &variables, &change, &expressions);
+        self.pending =
+            Some(Baseline { key, parameters, variables: Arc::clone(&variables), signature });
         self.change = Some(change);
-        Ok(LoweringContext::resident(model, expressions, variables, kind))
+        Ok(LoweringContext::resident(model, expressions, variables, signature))
     }
 
-    fn prepare_kind(
+    fn prepare_signature(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         arena: &oximo_expr::ExprArena,
         variables: &[ResolvedVariable],
         change: &PreparationChange,
         expressions: &PreparedExpressions,
-    ) -> ModelKind {
-        // SOC recognition can depend on numeric coefficients and bounds.
+    ) -> ModelSignature {
+        // Cone recognition can depend on numeric coefficients and bounds.
         // Recheck it on used changes.
-        let recheck_kind = match change {
+        let recheck = match change {
             PreparationChange::Full => true,
             PreparationChange::Unchanged => false,
             PreparationChange::Selected(targets) => targets.iter().any(|target| match target {
-                ParameterTarget::VariableBound(_) => !self.kind_sensitive_rows.is_empty(),
-                ParameterTarget::Algebraic(id) => self.kind_sensitive_rows.contains(id),
+                ParameterTarget::VariableBound(_) => !self.signature_sensitive_rows.is_empty(),
+                ParameterTarget::Algebraic(id) => self.signature_sensitive_rows.contains(id),
                 _ => false,
             }),
         };
-        let kind = if matches!(change, PreparationChange::Full) {
-            model.__kind_with_quadratic_at(arena, variables, &|root| expressions.quadratic(root))
-        } else if recheck_kind {
+        let signature = if matches!(change, PreparationChange::Full) {
+            model.__signature_with_quadratic_at(arena, variables, &|root| {
+                expressions.quadratic(root)
+            })
+        } else if recheck {
             let constraints = model.constraints();
             let classify_row = |id: oximo_core::ConstraintId| {
                 let row = &constraints.algebraic()[id.index()];
@@ -225,48 +230,42 @@ impl PersistentPreparation {
             let all_rows = self.soc_status.is_none();
             let status = self.soc_status.get_or_insert_with(FxHashMap::default);
             if all_rows {
-                for &id in &self.kind_sensitive_rows {
+                for &id in &self.signature_sensitive_rows {
                     status.insert(id, classify_row(id));
                 }
             } else if let PreparationChange::Selected(targets) = change {
                 for target in targets {
                     if let ParameterTarget::Algebraic(id) = target
-                        && self.kind_sensitive_rows.contains(id)
+                        && self.signature_sensitive_rows.contains(id)
                     {
                         status.insert(*id, classify_row(*id));
                     }
                 }
             }
-            let discrete = matches!(
-                self.baseline.as_ref().expect("baseline").kind,
-                ModelKind::MIQCP | ModelKind::MISOCP | ModelKind::MISDP
-            );
-            if status.values().any(|candidate| {
-                candidate.is_none_or(|head| head.iter().any(|v| variables[v.index()].lb < 0.0))
-            }) {
-                if discrete { ModelKind::MIQCP } else { ModelKind::QCP }
-            } else if model.has_active_psd_constraints() {
-                if discrete { ModelKind::MISDP } else { ModelKind::SDP }
-            } else if discrete {
-                ModelKind::MISOCP
-            } else {
-                ModelKind::SOCP
+            let mut quadratic_rows = false;
+            let mut cone_rows = false;
+            for candidate in status.values() {
+                if candidate.is_none_or(|head| head.iter().any(|v| variables[v.index()].lb < 0.0)) {
+                    quadratic_rows = true;
+                } else {
+                    cone_rows = true;
+                }
             }
+            self.baseline
+                .as_ref()
+                .expect("baseline")
+                .signature
+                .__with_quadratic_rows(quadratic_rows, cone_rows)
         } else {
-            self.baseline.as_ref().expect("baseline").kind
+            self.baseline.as_ref().expect("baseline").signature
         };
         if matches!(change, PreparationChange::Full)
-            && matches!(
-                kind,
-                ModelKind::QCP
-                    | ModelKind::MIQCP
-                    | ModelKind::SOCP
-                    | ModelKind::MISOCP
-                    | ModelKind::SDP
-                    | ModelKind::MISDP
-            )
+            && !signature.has_nonlinear()
+            && (signature.has_quadratic_rows()
+                || signature.has_second_order_cones()
+                || signature.has_psd())
         {
-            self.kind_sensitive_rows = model
+            self.signature_sensitive_rows = model
                 .constraints()
                 .algebraic()
                 .iter()
@@ -275,11 +274,11 @@ impl PersistentPreparation {
                 .map(|(i, _)| oximo_core::ConstraintId(u32::try_from(i).expect("row ID")))
                 .collect();
         }
-        kind
+        signature
     }
 }
 
-fn roots(model: &Model, selected: Option<&[ParameterTarget]>) -> Vec<ExprId> {
+fn roots(model: &ModelCore, selected: Option<&[ParameterTarget]>) -> Vec<ExprId> {
     let mut roots = Vec::new();
     if let Some(targets) = selected {
         let constraints = model.constraints();
@@ -358,7 +357,7 @@ mod tests {
     #[test]
     fn unused_registration_retains_the_index_and_new_uses_invalidate_it() {
         use oximo_core::prelude::*;
-        let m = Model::new("unused registration");
+        let m = Model::untyped("unused registration");
 
         param!(m, p = 1.0);
         variable!(m, x);
@@ -393,8 +392,8 @@ mod tests {
     use oximo_core::prelude::*;
 
     #[test]
-    fn selective_kind_cache_tracks_zero_crossings_and_bound_signs() {
-        let m = Model::new("kind metadata");
+    fn selective_signature_cache_tracks_zero_crossings_and_bound_signs() {
+        let m = Model::untyped("kind metadata");
 
         param!(m, p = 1.0);
         param!(m, q = 1.0);
@@ -411,22 +410,52 @@ mod tests {
         for value in [1.0, 0.0, -1.0, 2.0] {
             p.set_param_value(value).unwrap();
             let prepared = cache.prepare(&m).unwrap();
-            assert_eq!(prepared.kind(), m.kind());
+            assert_eq!(prepared.signature(), m.signature());
             drop(prepared);
             cache.commit();
         }
         for value in [-1.0, 0.0] {
             lower.set_param_value(value).unwrap();
             let prepared = cache.prepare(&m).unwrap();
-            assert_eq!(prepared.kind(), m.kind());
+            assert_eq!(prepared.signature(), m.signature());
             drop(prepared);
             cache.commit();
         }
     }
 
     #[test]
-    fn selective_kind_cache_tracks_rotated_cone_heads() {
-        let m = Model::new("resident rotated kind");
+    fn parameter_values_never_change_a_degree_class() {
+        let rows = Model::untyped("parametric quadratic row");
+        param!(rows, p = 0.0);
+        variable!(rows, -1.0 <= x <= 1.0);
+        variable!(rows, -1.0 <= y <= 1.0);
+        constraint!(rows, c, p * x * y + x <= 1.0);
+        objective!(rows, Min, x + y);
+
+        let objective = Model::untyped("parametric quadratic objective");
+        param!(objective, q = 0.0);
+        variable!(objective, -1.0 <= z <= 1.0);
+        objective!(objective, Min, q * z * z + z);
+
+        for (model, parameter, expected) in [
+            (&rows, p, ModelSignature::has_quadratic_rows as fn(ModelSignature) -> bool),
+            (&objective, q, ModelSignature::is_quadratic_objective_only),
+        ] {
+            let mut cache = PersistentPreparation::default();
+            for value in [0.0, 1.0, 0.0, 2.0] {
+                parameter.set_param_value(value).unwrap();
+                let prepared = cache.prepare(model).unwrap();
+                assert!(expected(model.signature()), "{} at {value}", model.name);
+                assert_eq!(prepared.signature(), model.signature(), "{} at {value}", model.name);
+                drop(prepared);
+                cache.commit();
+            }
+        }
+    }
+
+    #[test]
+    fn selective_signature_cache_tracks_rotated_cone_heads() {
+        let m = Model::untyped("resident rotated kind");
         param!(m, p = 1.0);
         param!(m, lower = 0.0);
         variable!(m, x);
@@ -440,15 +469,15 @@ mod tests {
             p.set_param_value(p_value).unwrap();
             lower.set_param_value(lower_value).unwrap();
             let prepared = cache.prepare(&m).unwrap();
-            assert_eq!(prepared.kind(), m.kind(), "p={p_value}, lower={lower_value}");
+            assert_eq!(prepared.signature(), m.signature(), "p={p_value}, lower={lower_value}");
             drop(prepared);
             cache.commit();
         }
     }
 
     #[test]
-    fn selective_kind_cache_tracks_ge_zero_crossings() {
-        let m = Model::new("ge kind metadata");
+    fn selective_signature_cache_tracks_ge_zero_crossings() {
+        let m = Model::untyped("ge kind metadata");
         param!(m, p = 1.0);
         variable!(m, -1.0 <= x <= 1.0);
         variable!(m, 0.0 <= t <= 2.0);
@@ -461,10 +490,10 @@ mod tests {
         let mut cache = PersistentPreparation::default();
         for (value, cone) in [(1.0, true), (0.0, false), (-1.0, false), (2.0, true)] {
             p.set_param_value(value).unwrap();
-            assert_eq!(m.kind() == ModelKind::SOCP, cone, "p={value}");
+            assert_eq!(m.signature().has_recognized_cones(), cone, "p={value}");
 
             let prepared = cache.prepare(&m).unwrap();
-            assert_eq!(prepared.kind(), m.kind(), "p={value}");
+            assert_eq!(prepared.signature(), m.signature(), "p={value}");
 
             drop(prepared);
             cache.commit();
@@ -472,8 +501,8 @@ mod tests {
     }
 
     #[test]
-    fn selective_kind_cache_tracks_ge_cone_heads() {
-        let m = Model::new("resident ge kind");
+    fn selective_signature_cache_tracks_ge_cone_heads() {
+        let m = Model::untyped("resident ge kind");
         param!(m, p = 1.0);
         param!(m, lower = 0.0);
         variable!(m, x);
@@ -485,18 +514,24 @@ mod tests {
         objective!(m, Min, t + u + v);
 
         let mut cache = PersistentPreparation::default();
-        for (p_value, lower_value, kind) in [
-            (1.0, 0.0, ModelKind::SOCP),
-            (2.0, 0.0, ModelKind::SOCP),
-            (2.0, -1.0, ModelKind::QCP),
-            (3.0, 0.0, ModelKind::SOCP),
-        ] {
+        for (p_value, lower_value, cone) in
+            [(1.0, 0.0, true), (2.0, 0.0, true), (2.0, -1.0, false), (3.0, 0.0, true)]
+        {
             p.set_param_value(p_value).unwrap();
             lower.set_param_value(lower_value).unwrap();
-            assert_eq!(m.kind(), kind, "p={p_value}, lower={lower_value}");
+            assert_eq!(
+                m.signature().has_recognized_cones(),
+                cone,
+                "p={p_value}, lower={lower_value}"
+            );
+            assert_eq!(
+                m.signature().has_quadratic_rows(),
+                !cone,
+                "p={p_value}, lower={lower_value}"
+            );
 
             let prepared = cache.prepare(&m).unwrap();
-            assert_eq!(prepared.kind(), kind, "p={p_value}, lower={lower_value}");
+            assert_eq!(prepared.signature(), m.signature(), "p={p_value}, lower={lower_value}");
 
             drop(prepared);
             cache.commit();
@@ -505,7 +540,7 @@ mod tests {
 
     #[test]
     fn selective_refresh_preserves_unaffected_terms_and_result_snapshots() {
-        let m = Model::new("resident cache");
+        let m = Model::untyped("resident cache");
 
         param!(m, p = 2.0);
         param!(m, q = 3.0);
@@ -554,7 +589,7 @@ mod tests {
 
     #[test]
     fn structure_edits_forks_and_uncommitted_preparation_invalidate() {
-        let mut m = Model::new("key");
+        let mut m = Model::untyped("key");
 
         param!(m, p = 2.0);
         variable!(m,0.0<=x<=5.0);
@@ -583,7 +618,7 @@ mod tests {
         assert_eq!(cache.change(), &PreparationChange::Full);
 
         cache.commit();
-        m.name = "renamed".into();
+        m.rename("renamed");
         drop(cache.prepare(&m).unwrap());
         assert_eq!(cache.change(), &PreparationChange::Full);
 

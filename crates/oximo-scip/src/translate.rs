@@ -1,5 +1,6 @@
+use oximo_core::ModelCore;
 use oximo_core::{
-    ConstraintId, Domain, IndicatorConstraint, Model, ModelKind, ObjectiveSense, SosType, VarId,
+    ConstraintId, Domain, IndicatorConstraint, ModelSignature, ObjectiveSense, SosType, VarId,
 };
 use oximo_expr::ExprId;
 use oximo_solver::{SolverError, prepare::LoweringContext};
@@ -167,21 +168,26 @@ pub(crate) struct Snapshot {
     indicators: Vec<Indicator>,
     pub objective: Body,
     pub sense: ObjectiveSense,
-    pub kind: ModelKind,
+    pub signature: ModelSignature,
 }
 
 impl Snapshot {
-    pub(crate) fn prepare(model: &Model) -> Result<Self, SolverError> {
+    /// Check `model` against the SCIP profile, then translate it.
+    pub(crate) fn prepare(model: &ModelCore) -> Result<Self, SolverError> {
         crate::check_name(&model.name)?;
-        if model.has_active_psd_constraints() {
-            return Err(SolverError::UnsupportedConstraint("PSD"));
-        }
+        let p = crate::Scip::static_profile().prepare_checked(model)?;
+        Self::prepare_view(model, &p)
+    }
+
+    /// Translate a model that already passed the profile check.
+    pub(crate) fn prepare_unchecked(model: &ModelCore) -> Result<Self, SolverError> {
+        crate::check_name(&model.name)?;
         let p = LoweringContext::new(model)?;
         Self::prepare_view(model, &p)
     }
 
     pub(crate) fn prepare_view(
-        model: &Model,
+        model: &ModelCore,
         p: &LoweringContext<'_>,
     ) -> Result<Self, SolverError> {
         let mut columns = Vec::new();
@@ -260,13 +266,13 @@ impl Snapshot {
                 .objective()
                 .map_or(Ok(Body::Linear(vec![], 0.0)), |o| Body::prepare(p, o.expr))?,
             sense: p.sense(),
-            kind: p.kind(),
+            signature: p.signature(),
         })
     }
 
     pub(crate) fn refresh(
         self: &std::sync::Arc<Self>,
-        model: &Model,
+        model: &ModelCore,
         p: &LoweringContext<'_>,
         change: &oximo_solver::resident::PreparationChange,
     ) -> Result<std::sync::Arc<Self>, SolverError> {
@@ -281,7 +287,7 @@ impl Snapshot {
             return Ok(std::sync::Arc::clone(self));
         }
         let mut fresh = self.as_ref().clone();
-        fresh.kind = p.kind();
+        fresh.signature = p.signature();
         if let PreparationChange::Selected(targets) = change {
             for target in targets {
                 match target {
@@ -683,4 +689,14 @@ fn add_row(
 
 pub(crate) fn id(i: usize) -> ConstraintId {
     ConstraintId(u32::try_from(i).expect("oximo constraint ID"))
+}
+
+/// Affine rows with a quadratic objective and no cones, possibly with discrete variables.
+pub(crate) fn is_quadratic_program(signature: ModelSignature) -> bool {
+    signature.is_quadratic_objective_only()
+}
+
+/// Affine rows and objective, no cones, and continuous variables.
+pub(crate) fn is_continuous_linear(signature: ModelSignature) -> bool {
+    signature.is_linear() && !signature.has_discrete_variables()
 }

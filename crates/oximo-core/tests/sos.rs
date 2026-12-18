@@ -3,7 +3,7 @@ use oximo_expr::extract_linear;
 
 #[test]
 fn sos_macros_register_and_promote_kind() {
-    let m = Model::new("sos");
+    let m = Model::untyped("sos");
     variable!(m, x);
     variable!(m, y);
     variable!(m, z);
@@ -11,7 +11,8 @@ fn sos_macros_register_and_promote_kind() {
     sos_constraint!(m, first, SOS1, [(x, 1.0), (y, 2.0)]);
     sos_constraint!(m, curve, SOS2, [(x, 1.0), (y, 2.0), (z, 3.0)]);
     sos_constraint!(m, inferred, SOS1, [x, y, z]);
-    assert_eq!(m.kind(), ModelKind::MILP);
+    assert!(m.signature().is_linear());
+    assert!(m.signature().has_discrete_variables());
     assert_eq!(m.num_sos_constraints(), 3);
     assert_eq!(m.sos_constraint_id("curve"), Some(SosConstraintId(1)));
     assert_eq!(m.sos_constraints()[1].sos_type, SosType::Sos2);
@@ -23,7 +24,7 @@ fn sos_macros_register_and_promote_kind() {
 
 #[test]
 fn sos_family_and_auto_name_work() {
-    let m = Model::new("sos_family");
+    let m = Model::untyped("sos_family");
     variable!(m, x[i in 0..2]);
     sos_constraint!(m, family[i in 0..2], SOS1, [(x[i], 1.0)]);
     sos_constraint!(m, SOS2, [(x[0], 1.0), (x[1], 2.0)]);
@@ -33,7 +34,7 @@ fn sos_family_and_auto_name_work() {
 
 #[test]
 fn sos_indexed_family_infers_weights() {
-    let m = Model::new("sos_indexed_family");
+    let m = Model::untyped("sos_indexed_family");
     variable!(m, x[i in 0..2]);
     variable!(m, y[i in 0..2]);
     variable!(m, z[i in 0..2]);
@@ -52,7 +53,7 @@ fn sos_indexed_family_infers_weights() {
 
 #[test]
 fn sos_auto_weight_method_accepts_dynamic_members() {
-    let m = Model::new("sos_dynamic");
+    let m = Model::untyped("sos_dynamic");
     variable!(m, x);
     variable!(m, y);
     variable!(m, z);
@@ -67,7 +68,7 @@ fn sos_auto_weight_method_accepts_dynamic_members() {
 
 #[test]
 fn sos_registry_and_display_are_complete() {
-    let m = Model::new("sos_display");
+    let m = Model::untyped("sos_display");
     variable!(m, x);
     variable!(m, y);
     let handle = m.add_sos_constraint("choice", SosType::Sos2, [(x, 10.0), (y, 20.0)]);
@@ -90,14 +91,14 @@ fn sos_registry_and_display_are_complete() {
 #[test]
 #[should_panic(expected = "has no members")]
 fn sos_rejects_empty_members() {
-    let m = Model::new("empty");
+    let m = Model::untyped("empty");
     m.add_sos_constraint("empty", SosType::Sos1, [] as [(Expr, f64); 0]);
 }
 
 #[test]
 #[should_panic(expected = "duplicate variable")]
 fn sos_rejects_duplicate_variables() {
-    let m = Model::new("duplicate_variable");
+    let m = Model::untyped("duplicate_variable");
     variable!(m, x);
     m.add_sos_constraint("duplicate", SosType::Sos1, [(x, 1.0), (x, 2.0)]);
 }
@@ -105,7 +106,7 @@ fn sos_rejects_duplicate_variables() {
 #[test]
 #[should_panic(expected = "non-finite weight")]
 fn sos_rejects_nonfinite_weights() {
-    let m = Model::new("nonfinite");
+    let m = Model::untyped("nonfinite");
     variable!(m, x);
     m.add_sos_constraint("nonfinite", SosType::Sos1, [(x, f64::NAN)]);
 }
@@ -113,7 +114,7 @@ fn sos_rejects_nonfinite_weights() {
 #[test]
 #[should_panic(expected = "must be bare variables")]
 fn sos_rejects_compound_members() {
-    let m = Model::new("compound");
+    let m = Model::untyped("compound");
     variable!(m, x);
     m.add_sos_constraint("compound", SosType::Sos1, [(x + 1.0, 1.0)]);
 }
@@ -121,8 +122,8 @@ fn sos_rejects_compound_members() {
 #[test]
 #[should_panic(expected = "belongs to another model")]
 fn sos_rejects_foreign_members() {
-    let m = Model::new("owner");
-    let other = Model::new("other");
+    let m = Model::untyped("owner");
+    let other = Model::untyped("other");
     variable!(other, x);
     m.add_sos_constraint("foreign", SosType::Sos1, [(x, 1.0)]);
 }
@@ -130,7 +131,7 @@ fn sos_rejects_foreign_members() {
 #[test]
 #[should_panic(expected = "already registered")]
 fn sos_rejects_duplicate_names() {
-    let m = Model::new("duplicate_name");
+    let m = Model::untyped("duplicate_name");
     variable!(m, x);
     m.add_sos_constraint("same", SosType::Sos1, [(x, 1.0)]);
     m.add_sos_constraint("same", SosType::Sos1, [(x, 2.0)]);
@@ -139,7 +140,7 @@ fn sos_rejects_duplicate_names() {
 #[test]
 #[should_panic(expected = "duplicate weights")]
 fn sos_rejects_duplicate_weights() {
-    let m = Model::new("bad");
+    let m = Model::untyped("bad");
     variable!(m, x);
     variable!(m, y);
     m.add_sos_constraint("bad", SosType::Sos2, [(x, 1.0), (y, 1.0)]);
@@ -148,7 +149,7 @@ fn sos_rejects_duplicate_weights() {
 #[test]
 #[should_panic(expected = "duplicate weights")]
 fn sos_rejects_signed_zero_duplicate_weights() {
-    let m = Model::new("signed_zero_weights");
+    let m = Model::untyped("signed_zero_weights");
     variable!(m, x);
     variable!(m, y);
     m.add_sos_constraint("signed_zero", SosType::Sos1, [(x, 0.0), (y, -0.0)]);
@@ -156,7 +157,7 @@ fn sos_rejects_signed_zero_duplicate_weights() {
 
 #[test]
 fn single_sos_reformulation_is_independent_and_tracks_artifacts() {
-    let m = Model::new("single_reformulation");
+    let m = Model::untyped("single_reformulation");
     variable!(m, -2.0 <= x <= 4.0);
     variable!(m, 0.0 <= y <= 5.0);
     objective!(m, Max, x + y);
@@ -178,7 +179,8 @@ fn single_sos_reformulation_is_independent_and_tracks_artifacts() {
     assert!(!transformed.sos_constraints()[choice.index()].active);
     assert!(transformed.has_sos_constraints());
     assert!(!transformed.has_active_sos_constraints());
-    assert_eq!(transformed.kind(), ModelKind::MILP);
+    assert!(transformed.signature().is_linear());
+    assert!(transformed.signature().has_discrete_variables());
     assert_eq!(transformed.sos_reformulations().len(), 1);
     let history = transformed.sos_reformulations();
     let artifacts = &history[0];
@@ -189,7 +191,7 @@ fn single_sos_reformulation_is_independent_and_tracks_artifacts() {
 
 #[test]
 fn sos_reformulation_requires_bounds_unless_fallback_is_explicit() {
-    let m = Model::new("fallback_big_m");
+    let m = Model::untyped("fallback_big_m");
     variable!(m, x <= 4.0);
     variable!(m, 0.0 <= y <= 5.0);
     let choice = sos_constraint!(m, choice, SOS1, [x, y]);
@@ -217,7 +219,7 @@ fn sos_reformulation_requires_bounds_unless_fallback_is_explicit() {
 
 #[test]
 fn sos2_reformulation_uses_weight_order_and_adjacent_intervals() {
-    let m = Model::new("sos2_order");
+    let m = Model::untyped("sos2_order");
     variable!(m, 0.0 <= x <= 10.0);
     variable!(m, 0.0 <= y <= 10.0);
     variable!(m, 0.0 <= z <= 10.0);
@@ -263,7 +265,7 @@ fn sos2_reformulation_uses_weight_order_and_adjacent_intervals() {
 
 #[test]
 fn whole_model_reformulation_skips_inactive_and_handles_degenerate_sets() {
-    let m = Model::new("all_sos");
+    let m = Model::untyped("all_sos");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     objective!(m, Max, x + y);
@@ -281,12 +283,13 @@ fn whole_model_reformulation_skips_inactive_and_handles_degenerate_sets() {
             .all(|entry| { entry.variables.is_empty() && entry.constraints.is_empty() })
     );
     assert!(!transformed.has_active_sos_constraints());
-    assert_eq!(transformed.kind(), ModelKind::LP);
+    assert!(transformed.signature().is_linear());
+    assert!(!transformed.signature().has_discrete_variables());
 }
 
 #[test]
 fn generated_names_avoid_user_collisions() {
-    let m = Model::new("name_collision");
+    let m = Model::untyped("name_collision");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     variable!(m, __oximo_sos0_member_0, Binary);
@@ -300,7 +303,7 @@ fn generated_names_avoid_user_collisions() {
 
 #[test]
 fn reformulation_omits_sign_redundant_big_m_rows() {
-    let m = Model::new("sign_redundant_rows");
+    let m = Model::untyped("sign_redundant_rows");
     variable!(m, -5.0 <= crossing <= 7.0);
     variable!(m, 2.0 <= nonnegative <= 8.0);
     variable!(m, -9.0 <= nonpositive <= -3.0);
@@ -329,7 +332,7 @@ fn reformulation_omits_sign_redundant_big_m_rows() {
 
 #[test]
 fn trivially_satisfied_sos_sets_need_no_bounds_or_artifacts() {
-    let m = Model::new("trivial_fixed_zero_members");
+    let m = Model::untyped("trivial_fixed_zero_members");
     variable!(m, unbounded);
     variable!(m, other_unbounded);
     variable!(m, zero_1, fix = 0.0);
@@ -359,7 +362,7 @@ fn trivially_satisfied_sos_sets_need_no_bounds_or_artifacts() {
 
 #[test]
 fn fixed_zero_member_still_separates_nonadjacent_sos2_members() {
-    let m = Model::new("fixed_zero_sos2_gap");
+    let m = Model::untyped("fixed_zero_sos2_gap");
     variable!(m, left);
     variable!(m, gap, fix = 0.0);
     variable!(m, right);
@@ -381,7 +384,7 @@ fn fixed_zero_member_still_separates_nonadjacent_sos2_members() {
 
 #[test]
 fn in_place_reformulation_preserves_handles_and_matches_independent_shape() {
-    let m = Model::new("in_place");
+    let m = Model::untyped("in_place");
     variable!(m, -2.0 <= x <= 4.0);
     variable!(m, 0.0 <= y <= 5.0);
     objective!(m, Max, x + y);
@@ -405,7 +408,7 @@ fn in_place_reformulation_preserves_handles_and_matches_independent_shape() {
 
 #[test]
 fn in_place_reformulation_validates_all_sets_before_mutating() {
-    let m = Model::new("in_place_atomic_error");
+    let m = Model::untyped("in_place_atomic_error");
     variable!(m, 0.0 <= bounded_x <= 1.0);
     variable!(m, 0.0 <= bounded_y <= 1.0);
     variable!(m, unbounded_x);
@@ -424,7 +427,7 @@ fn in_place_reformulation_validates_all_sets_before_mutating() {
 
 #[test]
 fn model_exposes_in_place_reformulation_history_after_artifacts_drop() {
-    let m = Model::new("in_place_history");
+    let m = Model::untyped("in_place_history");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     sos_constraint!(m, choice, SOS1, [x, y]);
@@ -441,7 +444,7 @@ fn model_exposes_in_place_reformulation_history_after_artifacts_drop() {
 
 #[test]
 fn preserving_reformulation_leaves_source_member_bounds_mutable() {
-    let m = Model::new("preserved_source_bounds");
+    let m = Model::untyped("preserved_source_bounds");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     let choice = sos_constraint!(m, choice, SOS1, [x, y]);
@@ -458,7 +461,7 @@ fn preserving_reformulation_leaves_source_member_bounds_mutable() {
 
 #[test]
 fn reformulated_clone_rejects_source_handles_even_when_numeric_ids_collide() {
-    let source = Model::new("forked_identity");
+    let source = Model::untyped("forked_identity");
     variable!(source, 0.0 <= x <= 1.0);
     variable!(source, 0.0 <= y <= 1.0);
     sos_constraint!(source, choice, SOS1, [x, y]);
@@ -484,7 +487,7 @@ fn reformulated_clone_rejects_source_handles_even_when_numeric_ids_collide() {
 
 #[test]
 fn reformulated_model_rejects_member_bound_changes() {
-    let m = Model::new("frozen_reformulated_bounds");
+    let m = Model::untyped("frozen_reformulated_bounds");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     let choice = sos_constraint!(m, choice, SOS1, [x, y]);
@@ -495,7 +498,7 @@ fn reformulated_model_rejects_member_bound_changes() {
 
 #[test]
 fn trivial_reformulation_also_freezes_member_bounds() {
-    let m = Model::new("frozen_trivial_reformulation");
+    let m = Model::untyped("frozen_trivial_reformulation");
     variable!(m, x);
     variable!(m, y, fix = 0.0);
     let choice = sos_constraint!(m, choice, SOS1, [x, y]);
@@ -506,7 +509,7 @@ fn trivial_reformulation_also_freezes_member_bounds() {
 
 #[test]
 fn chained_preserving_reformulations_retain_complete_provenance() {
-    let m = Model::new("chained_provenance");
+    let m = Model::untyped("chained_provenance");
     variable!(m, 0.0 <= x <= 1.0);
     variable!(m, 0.0 <= y <= 1.0);
     variable!(m, 0.0 <= z <= 1.0);

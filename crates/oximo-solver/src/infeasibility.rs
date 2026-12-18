@@ -1,6 +1,5 @@
-use oximo_core::{
-    ConstraintId, IndicatorConstraintId, Model, SocConstraintId, SosConstraintId, VarId,
-};
+use oximo_core::ModelCore;
+use oximo_core::{ConstraintId, IndicatorConstraintId, SocConstraintId, SosConstraintId, VarId};
 
 use crate::result::SolverResult;
 use crate::solver::Solver;
@@ -23,7 +22,7 @@ pub enum VarBoundKind {
 /// Backends that can diagnose infeasibility return one via
 /// [`InfeasibilityDiagnosis::compute_iis`]. The members are keyed by the same ids the
 /// model assigns ([`ConstraintId`], [`SocConstraintId`], [`VarId`]), so
-/// [`Iis::report`] can name them against the [`Model`].
+/// [`Iis::report`] can name them against the [`Model`](oximo_core::Model).
 #[derive(Clone, Debug, Default)]
 pub struct Iis {
     /// Algebraic constraints in the IIS.
@@ -63,7 +62,7 @@ impl Iis {
     /// It names every constraint and variable bound in the subsystem using the
     /// model's own names. Render with [`ToString::to_string`] or by printing.
     #[must_use]
-    pub fn report<'a>(&'a self, model: &'a Model) -> IisReport<'a> {
+    pub fn report<'a>(&'a self, model: &'a ModelCore) -> IisReport<'a> {
         IisReport { iis: self, model }
     }
 }
@@ -72,7 +71,7 @@ impl Iis {
 #[derive(Debug)]
 pub struct IisReport<'a> {
     iis: &'a Iis,
-    model: &'a Model,
+    model: &'a ModelCore,
 }
 
 impl std::fmt::Display for IisReport<'_> {
@@ -163,7 +162,7 @@ pub trait InfeasibilityDiagnosis: Solver {
     ///
     /// Returns a [`SolverError`] if the solve fails, the backend cannot represent the
     /// model, or the model is not actually infeasible.
-    fn compute_iis(&mut self, model: &Model, opts: &Self::Options) -> Result<Iis, SolverError>;
+    fn compute_iis(&mut self, model: &ModelCore, opts: &Self::Options) -> Result<Iis, SolverError>;
 }
 
 /// Helper for backends, whether a [`SolverResult`] indicates the model is infeasible.
@@ -175,13 +174,14 @@ pub fn is_infeasible(result: &SolverResult) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use oximo_core::Model;
     use oximo_core::{SosType, constraint, variable};
 
     use super::*;
 
     #[test]
     fn report_names_members() {
-        let m = Model::new("infeas");
+        let m = Model::untyped("infeas");
         variable!(m, x >= 0.0);
         let lo = constraint!(m, floor, x >= 2.0);
         let hi = constraint!(m, ceil, x <= 1.0);
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn report_handles_unknown_sos_ids() {
-        let m = Model::new("unknown");
+        let m = Model::untyped("unknown");
         let iis = Iis { sos_constraints: vec![SosConstraintId(9)], ..Iis::default() };
         let out = iis.report(&m).to_string();
         assert!(out.contains("<sos #9>"), "{out}");
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn empty_iis_reports_zero() {
-        let m = Model::new("ok");
+        let m = Model::untyped("ok");
         let iis = Iis::default();
         assert!(iis.is_empty());
         assert_eq!(iis.len(), 0);

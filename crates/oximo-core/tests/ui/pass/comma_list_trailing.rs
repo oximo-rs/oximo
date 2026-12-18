@@ -1,7 +1,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("trailing_commas");
+    let model = Model::untyped("trailing_commas");
     let weights = SymmetricMatrix::from_upper_triangle(2, [1.0, 2.0, 3.0]);
     let weights = &weights;
     variable!(model, x, lb = 0.0, ub = weights[1,1,], initial = weights[0,0,],);

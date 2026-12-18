@@ -421,7 +421,7 @@ mod tests {
 
     #[test]
     fn convex_equation_builders_preserve_order_and_deduplicate() {
-        let model = Model::new("convex_options");
+        let model = Model::untyped("convex_options");
         variable!(model, x);
         let c0 = constraint!(model, c0, x <= 0.0);
         let c1 = constraint!(model, c1, x <= 1.0);

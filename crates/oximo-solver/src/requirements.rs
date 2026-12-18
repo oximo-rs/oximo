@@ -1,52 +1,34 @@
 //! Solver-independent requirements at one model and parameter assignment.
 
+use oximo_core::ModelCore;
 use oximo_core::{
-    Domain, FunctionRepresentationRef, Model, ModelKind, ObjectiveSense, SemanticConstraintId,
-    SemanticType, SosType, VarId,
+    Domain, FunctionRepresentationRef, ModelSignature, ObjectiveSet, SemanticConstraintId,
+    SemanticType, SingleVariable, VarId,
 };
 use oximo_expr::{ExprArena, ExprClass, ExprId, ExprNode};
 
-use crate::capability::{ConstraintSignature, scalar_set, scalar_signature};
+use crate::capability::{PairSignature, scalar_set, scalar_signature};
 
-/// Variable domains, independently of their numeric thresholds and bounds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VariableDomain {
-    Real,
-    Integer,
-    Binary,
-    SemiContinuous,
-    SemiInteger,
-}
-
-impl From<Domain> for VariableDomain {
-    fn from(value: Domain) -> Self {
-        match value {
-            Domain::Real => Self::Real,
-            Domain::Integer => Self::Integer,
-            Domain::Binary => Self::Binary,
-            Domain::SemiContinuous { .. } => Self::SemiContinuous,
-            Domain::SemiInteger { .. } => Self::SemiInteger,
-        }
-    }
+/// The `SingleVariable`-in-set signature of a domain. Real variables have none.
+fn domain_signature(domain: Domain) -> Option<PairSignature> {
+    use oximo_core::{Binary, Integer, SemiContinuous, SemiInteger};
+    Some(match domain {
+        Domain::Real => return None,
+        Domain::Integer => PairSignature::of::<SingleVariable, Integer>(),
+        Domain::Binary => PairSignature::of::<SingleVariable, Binary>(),
+        Domain::SemiContinuous { .. } => PairSignature::of::<SingleVariable, SemiContinuous>(),
+        Domain::SemiInteger { .. } => PairSignature::of::<SingleVariable, SemiInteger>(),
+    })
 }
 
 pub use oximo_expr::ExpressionOperator;
 
-/// Facts retained in addition to the dominant model kind for combination checks.
+/// Whole-model facts checked by a profile's combination rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent mathematical facts can coexist in any combination"
-)]
 pub struct ModelFeatures {
-    pub kind: ModelKind,
-    pub objective_class: ExprClass,
-    pub has_psd: bool,
-    pub has_explicit_soc: bool,
-    pub has_indicators: bool,
-    pub has_sos: bool,
-    pub has_discrete_variables: bool,
-    pub has_non_affine_rows: bool,
+    /// The classified function-in-set pairs present in the model.
+    pub signature: ModelSignature,
+    /// Whether a nonsmooth operator applies to a variable-dependent argument.
     pub has_variable_nonsmooth: bool,
 }
 
@@ -55,17 +37,58 @@ pub struct ModelFeatures {
 pub enum Requirement {
     ObjectiveDeclared,
     GdpReformulated,
-    Domain(VariableDomain),
-    Constraint(ConstraintSignature),
-    Objective {
-        function: SemanticType,
-        sense: ObjectiveSense,
-    },
-    Sos(SosType),
+    /// A function-in-set pair. Variable domains are `SingleVariable`-in-set
+    /// pairs and objectives are function-in-`ObjectiveSet` pairs.
+    Pair(PairSignature),
     Operator(ExpressionOperator),
+    /// The combination of all pairs, checked by the profile's combination rules.
     Combination(ModelFeatures),
     /// A locally checked restriction that cannot be inferred from signatures alone.
     AdapterRestriction(&'static str),
+}
+
+impl Requirement {
+    /// The `F`-in-`S` pair requirement.
+    #[must_use]
+    pub fn pair<F: 'static, S: 'static>() -> Self {
+        Self::Pair(PairSignature::of::<F, S>())
+    }
+
+    /// The `VariableVector`-in-`Sos1`/`Sos2` requirement of one SOS kind.
+    #[must_use]
+    pub fn sos(kind: oximo_core::SosType) -> Self {
+        Self::Pair(crate::capability::sos_signature(kind))
+    }
+
+    /// The `F`-in-`ObjectiveSet` requirement of an objective function.
+    #[must_use]
+    pub fn objective<F: 'static>() -> Self {
+        Self::pair::<F, ObjectiveSet>()
+    }
+}
+
+/// The vocabulary name of a built-in function or set, otherwise its type name
+/// without module paths.
+pub(crate) fn display_name(ty: SemanticType) -> std::borrow::Cow<'static, str> {
+    oximo_core::target::vocabulary::short_name(ty)
+        .map_or_else(|| short_type_name(ty.name()).into(), std::borrow::Cow::Borrowed)
+}
+
+/// A type name without module paths, for diagnostics.
+pub(crate) fn short_type_name(name: &str) -> String {
+    let mut short = String::with_capacity(name.len());
+    let mut segment = String::new();
+    for ch in name.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == ':' {
+            segment.push(ch);
+        } else {
+            short.push_str(segment.rsplit("::").next().unwrap_or(&segment));
+            segment.clear();
+            short.push(ch);
+        }
+    }
+    short.push_str(segment.rsplit("::").next().unwrap_or(&segment));
+    short
 }
 
 impl std::fmt::Display for Requirement {
@@ -73,18 +96,18 @@ impl std::fmt::Display for Requirement {
         match self {
             Self::ObjectiveDeclared => f.write_str("objective or feasibility declaration"),
             Self::GdpReformulated => f.write_str("GDP reformulation"),
-            Self::Domain(domain) => write!(f, "{domain:?} variable domain"),
-            Self::Constraint(pair) => write!(f, "{} in {}", pair.function.name(), pair.set.name()),
-            Self::Objective { function, sense } => {
-                write!(f, "{sense:?} {} objective", function.name())
+            Self::Pair(pair) if pair.set.is::<ObjectiveSet>() => {
+                write!(f, "{} objective", display_name(pair.function))
             }
-            Self::Sos(kind) => write!(
-                f,
-                "native {kind:?}; explicitly use Model::reformulate_sos or Model::to_reformulated_sos_model"
-            ),
+            Self::Pair(pair) if pair.function.is::<SingleVariable>() => {
+                write!(f, "{} variable domain", display_name(pair.set))
+            }
+            Self::Pair(pair) => {
+                write!(f, "{} in {}", display_name(pair.function), display_name(pair.set))
+            }
             Self::Operator(op) => write!(f, "operator {op}"),
             Self::Combination(features) => {
-                write!(f, "combination of domains, objective and constraints ({})", features.kind)
+                write!(f, "combination of function-in-set pairs ({})", features.signature)
             }
             Self::AdapterRestriction(name) => f.write_str(name),
         }
@@ -105,7 +128,7 @@ pub struct RequirementOrigin {
     pub entity: RequirementEntity,
     pub location: String,
     /// Original function/set identity.
-    pub declared_constraint: Option<ConstraintSignature>,
+    pub declared_constraint: Option<PairSignature>,
 }
 
 /// Any alternative satisfies this entry.
@@ -125,12 +148,12 @@ pub struct ModelRequirements {
 
 impl ModelRequirements {
     /// Inspect current active native views.
-    pub fn infer(model: &Model) -> Self {
+    pub fn infer(model: &ModelCore) -> Self {
         Self::infer_with_details(model, true, None).0
     }
 
     fn infer_with_details(
-        model: &Model,
+        model: &ModelCore,
         details: bool,
         prepared: Option<&crate::prepare::LoweringContext<'_>>,
     ) -> (Self, RequirementFacts, OperatorSummaries) {
@@ -163,8 +186,11 @@ impl ModelRequirements {
         };
 
         for variable in variables {
+            let Some(signature) = domain_signature(variable.domain) else {
+                continue;
+            };
             result.add(
-                [Requirement::Domain(variable.domain.into())],
+                [Requirement::Pair(signature)],
                 RequirementOrigin {
                     entity: RequirementEntity::Variable(variable.id),
                     location: if details {
@@ -186,15 +212,15 @@ impl ModelRequirements {
                 declared_constraint: None,
             };
             let mut alternatives: smallvec::SmallVec<[Requirement; 2]> =
-                smallvec::smallvec![Requirement::Objective {
+                smallvec::smallvec![Requirement::Pair(PairSignature {
                     function: objective.function.signature(),
-                    sense: objective.sense,
-                }];
+                    set: SemanticType::of::<ObjectiveSet>(),
+                })];
             if let FunctionRepresentationRef::Scalar(root) = objective.function.representation() {
-                alternatives.push(Requirement::Objective {
+                alternatives.push(Requirement::Pair(PairSignature {
                     function: scalar_signature(oximo_expr::classify(arena, root)),
-                    sense: objective.sense,
-                });
+                    set: SemanticType::of::<ObjectiveSet>(),
+                }));
             }
             alternatives.dedup();
             result.add(alternatives, origin.clone());
@@ -205,24 +231,10 @@ impl ModelRequirements {
         }
 
         let features = ModelFeatures {
-            kind: prepared.map_or_else(
-                || model.__kind_at(arena, variables),
-                crate::prepare::LoweringContext::kind,
+            signature: prepared.map_or_else(
+                || model.__signature_at(arena, variables),
+                crate::prepare::LoweringContext::signature,
             ),
-            objective_class: model
-                .objective()
-                .as_ref()
-                .map_or(ExprClass::Linear, |o| oximo_expr::classify(arena, o.expr)),
-            has_psd: model.has_active_psd_constraints(),
-            has_explicit_soc: model.has_active_soc_constraints(),
-            has_indicators: model.has_active_indicator_constraints(),
-            has_sos: model.has_active_sos_constraints(),
-            has_discrete_variables: variables.iter().any(|v| v.domain.requires_discrete_choice()),
-            has_non_affine_rows: model
-                .constraints()
-                .algebraic()
-                .iter()
-                .any(|r| r.active && oximo_expr::classify(arena, r.lhs) != ExprClass::Linear),
             has_variable_nonsmooth: expressions.nonsmooth,
         };
         result.add([Requirement::Combination(features)], model_origin);
@@ -232,7 +244,7 @@ impl ModelRequirements {
 
     fn infer_constraints(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         arena: &ExprArena,
         variables: &[oximo_core::ResolvedVariable],
         expressions: &mut ExpressionRequirements,
@@ -261,18 +273,18 @@ impl ModelRequirements {
 
     fn infer_constraint(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         record: &oximo_core::SemanticConstraintRef<'_>,
         arena: &ExprArena,
         variables: &[oximo_core::ResolvedVariable],
         expressions: &mut ExpressionRequirements,
         details: bool,
     ) {
-        let declared = ConstraintSignature {
+        let declared = PairSignature {
             function: record.pair.function.signature(),
             set: record.pair.set.signature(),
         };
-        let selected = model.alternative_lowering_view(record.id);
+        let selected = selected_lowering(model, record.id, arena);
         let representation = selected.is_none().then(|| record.pair.function.representation());
         if !details && expressions.repeated_flat_pair(arena, representation, declared) {
             return;
@@ -286,45 +298,34 @@ impl ModelRequirements {
         };
 
         let mut alternatives: smallvec::SmallVec<[Requirement; 3]> =
-            smallvec::smallvec![Requirement::Constraint(declared)];
+            smallvec::smallvec![Requirement::Pair(declared)];
         let mut roots = smallvec::SmallVec::<[ExprId; 4]>::new();
         let mut native_class = None;
-        if let Some(view) = selected {
+        if let Some(lowering) = selected {
             // A selected lowering replaces, rather than adds to, source semantics.
-            let signature = if matches!(record.id, SemanticConstraintId::Indicator(_)) {
-                ConstraintSignature::of::<oximo_core::IndicatorFunctionData, oximo_core::IndicatorSet>(
-                )
-            } else {
-                let class = oximo_expr::classify(arena, view.lhs);
-                native_class = Some(class);
-
-                ConstraintSignature {
-                    function: scalar_signature(class),
-                    set: native_scalar_set(view),
-                }
-            };
-            alternatives = smallvec::smallvec![Requirement::Constraint(signature)];
-            roots.push(view.lhs);
+            native_class = lowering.class;
+            alternatives = smallvec::smallvec![Requirement::Pair(lowering.pair)];
+            roots.push(lowering.view.lhs);
         } else {
             match representation.expect("unselected source representation") {
                 FunctionRepresentationRef::Scalar(root) => {
                     let class = oximo_expr::classify(arena, root);
                     native_class = Some(class);
-                    alternatives.push(Requirement::Constraint(ConstraintSignature {
+                    alternatives.push(Requirement::Pair(PairSignature {
                         function: scalar_signature(class),
                         set: declared.set,
                     }));
                     roots.push(root);
                 }
                 FunctionRepresentationRef::VectorAffine(components) => {
-                    alternatives.push(Requirement::Constraint(ConstraintSignature {
+                    alternatives.push(Requirement::Pair(PairSignature {
                         function: SemanticType::of::<oximo_core::VectorAffineData>(),
                         set: declared.set,
                     }));
                     roots.extend_from_slice(components);
                 }
                 FunctionRepresentationRef::SymmetricAffine(matrix) => {
-                    alternatives.push(Requirement::Constraint(ConstraintSignature {
+                    alternatives.push(Requirement::Pair(PairSignature {
                         function: SemanticType::of::<oximo_core::SymmetricAffineData>(),
                         set: declared.set,
                     }));
@@ -334,11 +335,13 @@ impl ModelRequirements {
                     if let Some(kind) = record.pair.set.sos_kind() {
                         // The concrete kind is mandatory: a generic SOS pair
                         // must not bypass a kind-specific denial or condition.
-                        alternatives = smallvec::smallvec![Requirement::Sos(kind)];
+                        alternatives = smallvec::smallvec![Requirement::Pair(
+                            crate::capability::sos_signature(kind)
+                        )];
                     }
                 }
                 FunctionRepresentationRef::Indicator { consequent, .. } => {
-                    alternatives.push(Requirement::Constraint(ConstraintSignature::of::<
+                    alternatives.push(Requirement::Pair(PairSignature::of::<
                         oximo_core::IndicatorFunctionData,
                         oximo_core::IndicatorSet,
                     >()));
@@ -361,7 +364,7 @@ impl ModelRequirements {
                 |p| p.quadratic(row.lhs),
             ) && oximo_core::__is_detected_soc_from_quadratic(variables, row, &quadratic)
             {
-                alternatives.push(Requirement::Constraint(ConstraintSignature::of::<
+                alternatives.push(Requirement::Pair(PairSignature::of::<
                     oximo_core::VectorAffineData,
                     oximo_core::SecondOrderCone,
                 >()));
@@ -375,7 +378,7 @@ impl ModelRequirements {
 
     fn infer_flat_scalar(
         &mut self,
-        model: &Model,
+        model: &ModelCore,
         arena: &ExprArena,
         scalar: oximo_core::ScalarConstraintMetadata<'_>,
         expressions: &mut ExpressionRequirements,
@@ -392,26 +395,21 @@ impl ModelRequirements {
             return false;
         }
 
-        let declared = ConstraintSignature { function: scalar.function, set: scalar.set };
+        let declared = PairSignature { function: scalar.function, set: scalar.set };
         if expressions.last_flat_pair != Some(declared) {
             expressions.last_flat_pair = Some(declared);
             expressions.facts.uncacheable |= !builtin_pair(declared);
-            let native = ConstraintSignature {
-                function: scalar_signature(ExprClass::Linear),
-                set: scalar.set,
-            };
+            let native =
+                PairSignature { function: scalar_signature(ExprClass::Linear), set: scalar.set };
             let origin = RequirementOrigin {
                 entity: RequirementEntity::Constraint(scalar.id.into()),
                 location: String::new(),
                 declared_constraint: Some(declared),
             };
             if declared == native {
-                self.add([Requirement::Constraint(declared)], origin);
+                self.add([Requirement::Pair(declared)], origin);
             } else {
-                self.add(
-                    [Requirement::Constraint(declared), Requirement::Constraint(native)],
-                    origin,
-                );
+                self.add([Requirement::Pair(declared), Requirement::Pair(native)], origin);
             }
         }
         true
@@ -432,6 +430,40 @@ impl ModelRequirements {
             });
         }
     }
+}
+
+/// The alternative pair used to solve and re-enable a constraint, replacing
+/// its declared pair.
+pub(crate) struct SelectedLowering {
+    pub(crate) pair: PairSignature,
+    pub(crate) view: oximo_core::ScalarConstraintView,
+    pub(crate) class: Option<ExprClass>,
+}
+
+/// The selected alternative lowering, if any. Both solving and re-enabling
+/// use this lowering, so checks apply to its pair rather than the declared pair.
+pub(crate) fn selected_lowering(
+    model: &ModelCore,
+    id: SemanticConstraintId,
+    arena: &ExprArena,
+) -> Option<SelectedLowering> {
+    let view = model.alternative_lowering_view(id)?;
+    if matches!(id, SemanticConstraintId::Indicator(_)) {
+        return Some(SelectedLowering {
+            pair: PairSignature::of::<oximo_core::IndicatorFunctionData, oximo_core::IndicatorSet>(
+            ),
+            view,
+            class: None,
+        });
+    }
+
+    let class = oximo_expr::classify(arena, view.lhs);
+
+    Some(SelectedLowering {
+        pair: PairSignature { function: scalar_signature(class), set: native_scalar_set(view) },
+        view,
+        class: Some(class),
+    })
 }
 
 #[expect(clippy::float_cmp, reason = "native equality rows use exact matching bound values")]
@@ -457,7 +489,7 @@ struct ExpressionRequirements<'a> {
     operators: OperatorSummaries,
     nonsmooth: bool,
     facts: RequirementFacts,
-    last_flat_pair: Option<ConstraintSignature>,
+    last_flat_pair: Option<PairSignature>,
     numeric_parameters: rustc_hash::FxHashSet<oximo_expr::ParamId>,
     numeric_visited: rustc_hash::FxHashSet<ExprId>,
     numeric_stack: Vec<ExprId>,
@@ -545,7 +577,7 @@ impl ExpressionRequirements<'_> {
         }
     }
 
-    fn capture_numeric_parameters(&mut self, model: &Model, arena: &ExprArena) {
+    fn capture_numeric_parameters(&mut self, model: &ModelCore, arena: &ExprArena) {
         if self.facts.parameter_sensitive {
             // Cone recognition can depend on a variable's bound sign even when
             // its quadratic row contains no parameters.
@@ -573,7 +605,7 @@ impl ExpressionRequirements<'_> {
         &mut self,
         arena: &ExprArena,
         representation: Option<FunctionRepresentationRef<'_>>,
-        declared: ConstraintSignature,
+        declared: PairSignature,
     ) -> bool {
         if let Some(FunctionRepresentationRef::Scalar(root)) = representation
             && matches!(
@@ -645,6 +677,8 @@ struct CachedRequirements {
     detailed: bool,
     bytes: usize,
     requirements: std::rc::Rc<ModelRequirements>,
+    /// first compact lookup so compact callers never hold origin strings.
+    compact: Option<std::rc::Rc<ModelRequirements>>,
     operators: std::sync::Arc<OperatorSummaries>,
 }
 
@@ -654,24 +688,57 @@ thread_local! {
 
 /// Model mutations invalidate the summary; only proven parameter-independent
 /// built-in interfaces may reuse it across parameter changes.
-pub(crate) fn for_validation(model: &Model) -> std::rc::Rc<ModelRequirements> {
+pub(crate) fn for_validation(model: &ModelCore) -> std::rc::Rc<ModelRequirements> {
     cached(model, true, None)
 }
 
-pub(crate) fn for_matching(model: &Model) -> std::rc::Rc<ModelRequirements> {
+pub(crate) fn for_matching(model: &ModelCore) -> std::rc::Rc<ModelRequirements> {
     cached(model, false, None)
 }
 
 pub(crate) fn for_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &crate::prepare::LoweringContext<'_>,
     detailed: bool,
 ) -> std::rc::Rc<ModelRequirements> {
     cached(model, detailed, Some(prepared))
 }
 
+/// The origin-free requirements of a detailed `entry`, kept on it when the
+/// cache, holding `cached` bytes besides `entry`, stays within its budget.
+fn compact_of(entry: &mut CachedRequirements, cached: usize) -> std::rc::Rc<ModelRequirements> {
+    if let Some(compact) = &entry.compact {
+        return std::rc::Rc::clone(compact);
+    }
+
+    let compact = std::rc::Rc::new(ModelRequirements {
+        entries: entry
+            .requirements
+            .entries
+            .iter()
+            .map(|requirement| RequirementEntry {
+                alternatives: requirement.alternatives.clone(),
+                origins: Vec::new(),
+            })
+            .collect(),
+    });
+    let bytes = std::mem::size_of::<ModelRequirements>()
+        + compact.entries.capacity() * std::mem::size_of::<RequirementEntry>()
+        + compact
+            .entries
+            .iter()
+            .map(|e| e.alternatives.capacity() * std::mem::size_of::<Requirement>())
+            .sum::<usize>();
+    if cached + entry.bytes + bytes <= CACHE_BYTES {
+        entry.bytes += bytes;
+        entry.compact = Some(std::rc::Rc::clone(&compact));
+    }
+
+    compact
+}
+
 fn cached(
-    model: &Model,
+    model: &ModelCore,
     detailed: bool,
     prepared: Option<&crate::prepare::LoweringContext<'_>>,
 ) -> std::rc::Rc<ModelRequirements> {
@@ -694,7 +761,11 @@ fn cached(
         })?;
         let mut entry = cache.remove(index)?;
         entry.parameters = parameters;
-        let requirements = std::rc::Rc::clone(&entry.requirements);
+        let requirements = if entry.detailed && !detailed {
+            compact_of(&mut entry, cache.iter().map(|other| other.bytes).sum())
+        } else {
+            std::rc::Rc::clone(&entry.requirements)
+        };
         let operators = std::sync::Arc::clone(&entry.operators);
         cache.push_front(entry);
         Some((requirements, operators))
@@ -754,6 +825,7 @@ fn cached(
                 detailed,
                 bytes,
                 requirements: std::rc::Rc::clone(&requirements),
+                compact: None,
                 operators,
             });
         });
@@ -771,7 +843,7 @@ fn builtin_scalar(function: SemanticType) -> bool {
         || function.is::<oximo_core::AnyScalarFunctionData>()
 }
 
-fn builtin_pair(pair: ConstraintSignature) -> bool {
+fn builtin_pair(pair: PairSignature) -> bool {
     use oximo_core::{
         IndicatorFunctionData, IndicatorSet, PositiveSemidefiniteCone, RotatedSecondOrderCone,
         SecondOrderCone, SpecialOrderedSet, SymmetricAffineData, VariableVectorData,
@@ -803,7 +875,7 @@ mod cache_tests {
 
     #[test]
     fn prepared_and_local_summaries_preserve_operators_and_numeric_dependencies() {
-        let model = Model::new("summary scratch");
+        let model = Model::untyped("summary scratch");
         variable!(model, x);
         param!(model, p = 2.0);
 
@@ -824,7 +896,7 @@ mod cache_tests {
 
     #[test]
     fn numeric_parameters_reuse_summaries_and_skip_parameter_free_dags() {
-        let model = Model::new("shared numeric analysis");
+        let model = Model::untyped("shared numeric analysis");
         variable!(model, x);
         param!(model, p = 2.0);
         param!(model, q = 3.0);
@@ -847,7 +919,7 @@ mod cache_tests {
 
     #[test]
     fn prepared_operator_proofs_are_snapshot_local_and_keep_hidden_operators() {
-        let model = Model::new("operator proof");
+        let model = Model::untyped("operator proof");
         variable!(model, x);
         param!(model, p = 1.0);
         let root = p * x * x;
@@ -873,8 +945,27 @@ mod cache_tests {
     }
 
     #[test]
+    fn compact_lookups_after_a_detailed_one_hold_no_origins() {
+        let model = Model::untyped("compact after detailed");
+        variable!(model, x, Int);
+        constraint!(model, cap, x <= 2.0);
+        objective!(model, Min, x);
+
+        let detailed = for_validation(&model);
+        assert!(detailed.entries.iter().any(|entry| !entry.origins.is_empty()));
+        let compact = for_matching(&model);
+        assert!(compact.entries.iter().all(|entry| entry.origins.is_empty()));
+        let alternatives = |requirements: &ModelRequirements| {
+            requirements.entries.iter().map(|entry| entry.alternatives.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(alternatives(&compact), alternatives(&detailed));
+        assert!(Rc::ptr_eq(&compact, &for_matching(&model)));
+        assert!(Rc::ptr_eq(&detailed, &for_validation(&model)));
+    }
+
+    #[test]
     fn standalone_cache_hits_restore_operator_proofs_and_keep_numeric_validation() {
-        let model = Model::new("standalone operator cache");
+        let model = Model::untyped("standalone operator cache");
         variable!(model, x);
         param!(model, p = 1.0);
         let polynomial = p * x * x;
@@ -909,7 +1000,7 @@ mod cache_tests {
     fn runtime_classified_builtin_functions_reuse_and_invalidate_the_summary() {
         use oximo_core::AnyScalarFunction;
         for class in [ExprClass::Linear, ExprClass::Quadratic, ExprClass::Nonlinear] {
-            let model = Model::new("runtime-classified builtin");
+            let model = Model::untyped("runtime-classified builtin");
 
             variable!(model, x);
             param!(model, p = 1.0);
@@ -944,6 +1035,14 @@ mod cache_tests {
         }
     }
 
+    crate::profile! {
+        /// Affine rows and objectives only.
+        struct LpOnly;
+        name = "LP only";
+        ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+        operators = all;
+    }
+
     #[test]
     fn full_validation_keeps_a_large_supported_model_on_the_compact_cache_path() {
         use crate::{Solver, SolverProfile};
@@ -955,19 +1054,12 @@ mod cache_tests {
             }
 
             fn profile(&self, (): &()) -> std::borrow::Cow<'_, SolverProfile> {
-                std::borrow::Cow::Owned({
-                    SolverProfile::new(self.name())
-                        .with_kinds([ModelKind::LP])
-                        .with_scalar_constraints([ExprClass::Linear])
-                        .with_scalar_objectives([ExprClass::Linear])
-                        .with_domains([VariableDomain::Real])
-                        .with_operators(ExpressionOperator::ALL.iter().copied())
-                })
+                std::borrow::Cow::Borrowed(LpOnly::static_profile())
             }
 
             fn validate_requirements(
                 &self,
-                _: &Model,
+                _: &ModelCore,
                 (): &(),
                 requirements: &ModelRequirements,
             ) -> Vec<crate::RequirementDiagnostic> {
@@ -976,16 +1068,16 @@ mod cache_tests {
                 Vec::new()
             }
 
-            fn solve(
+            fn solve_core(
                 &mut self,
-                _: &Model,
+                _: &ModelCore,
                 (): &(),
             ) -> Result<crate::SolverResult, crate::SolverError> {
                 unreachable!()
             }
         }
 
-        let model = Model::new("large supported model");
+        let model = Model::untyped("large supported model");
 
         variable!(model, x);
         objective!(model, Min, x);
@@ -1013,7 +1105,7 @@ mod cache_tests {
 
     #[test]
     fn compact_clauses_match_full_inference_for_repeated_and_mixed_scalar_roots() {
-        let model = Model::new("compact scalar clauses");
+        let model = Model::untyped("compact scalar clauses");
 
         variable!(model, x);
         variable!(model, y);
@@ -1042,7 +1134,7 @@ mod cache_tests {
 
     #[test]
     fn affine_updates_and_unused_nodes_reuse_the_same_summary() {
-        let model = Model::new("parameter-independent requirements");
+        let model = Model::untyped("parameter-independent requirements");
 
         variable!(model, x);
         param!(model, p = 1.0);
@@ -1062,7 +1154,7 @@ mod cache_tests {
 
     #[test]
     fn quadratic_parameters_and_soc_bound_signs_refresh_the_summary() {
-        let model = Model::new("numeric cone requirements");
+        let model = Model::untyped("numeric cone requirements");
 
         param!(model, p = 1.0);
         param!(model, lower = 0.0);
@@ -1092,7 +1184,7 @@ mod cache_tests {
 
     #[test]
     fn constant_quadratics_reuse_requirements_after_objective_and_affine_updates() {
-        let model = Model::new("independent quadratic requirements");
+        let model = Model::untyped("independent quadratic requirements");
 
         param!(model, cost = 1.0);
         param!(model, demand = 1.0);
@@ -1111,7 +1203,7 @@ mod cache_tests {
 
     #[test]
     fn parameterized_bounds_invalidate_constant_quadratic_cone_requirements() {
-        let model = Model::new("bound-dependent cone requirements");
+        let model = Model::untyped("bound-dependent cone requirements");
 
         param!(model, lower = 0.0);
         variable!(model, -1.0 <= x <= 1.0);
@@ -1129,7 +1221,7 @@ mod cache_tests {
 
     #[test]
     fn quadratic_constant_terms_invalidate_cone_requirements() {
-        let model = Model::new("parameterized quadratic right side");
+        let model = Model::untyped("parameterized quadratic right side");
 
         param!(model, cap = 0.0);
         variable!(model, -1.0 <= x <= 1.0);
@@ -1150,7 +1242,7 @@ mod cache_tests {
 
     #[test]
     fn edits_forks_and_activity_changes_invalidate_diagnostic_metadata() {
-        let model = Model::new("structural cache");
+        let model = Model::untyped("structural cache");
 
         variable!(model, x);
         let row = constraint!(model, active, x.sin() <= 2.0);
@@ -1179,7 +1271,7 @@ mod cache_tests {
     fn cache_retention_is_bounded() {
         VALIDATION_REQUIREMENTS.with(|cache| cache.borrow_mut().clear());
         for i in 0..12 {
-            let model = Model::new(format!("model {i}"));
+            let model = Model::untyped(format!("model {i}"));
             variable!(model, x);
             objective!(model, Min, x);
             for_validation(&model);
@@ -1193,7 +1285,7 @@ mod cache_tests {
 
     #[test]
     fn shared_subgraphs_are_summarized_once_for_all_origins() {
-        let model = Model::new("shared operators");
+        let model = Model::untyped("shared operators");
 
         variable!(model, x);
         let mut shared = x.as_dynamic();
@@ -1260,7 +1352,7 @@ mod cache_tests {
             }
         }
 
-        let model = Model::new("custom declaration");
+        let model = Model::untyped("custom declaration");
 
         variable!(model, x);
         objective!(model, Min, x);
@@ -1269,5 +1361,19 @@ mod cache_tests {
         let second = for_validation(&model);
         assert!(!Rc::ptr_eq(&first, &second));
         assert_eq!(first.entries, second.entries);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_type_name as short;
+
+    #[test]
+    fn short_names_keep_generics() {
+        assert_eq!(
+            short("oximo_core::function_set::ScalarFunctionData<oximo_core::function_set::Affine>"),
+            "ScalarFunctionData<Affine>"
+        );
+        assert_eq!(short("oximo_core::LessThan"), "LessThan");
     }
 }

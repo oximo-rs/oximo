@@ -7,7 +7,7 @@ use oximo_solver::{
 };
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     let result = SolverResult::for_model(&model);
     let row = model.add_sos_constraint("sos", SosType::Sos1, [(x, 1.0)]);

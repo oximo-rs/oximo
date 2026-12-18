@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("missing_components");
+    let model = Model::untyped("missing_components");
     variable!(model, pair[i in 0..2, j in 0..2]);
     variable!(model, binary[i in 0..2, j in 0..2], Bin);
     let weights = &SymmetricMatrix::from_upper_triangle(2, [1.0, 2.0, 3.0]);

@@ -3,13 +3,14 @@
 //! both the exact-derivative path ([`crate::exact`], enzyme) and the
 //! stable hybrid path ([`crate::stable`]).
 
+use oximo_core::ModelCore;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result};
 
 use std::time::{Duration, Instant};
 
-use oximo_core::{Model, ModelKind, ObjectiveSense};
+use oximo_core::{ModelSignature, ObjectiveSense};
 use oximo_solver::{
     DualStatus, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
 };
@@ -73,53 +74,62 @@ pub(crate) struct Outcome {
     pub raw_log: Option<String>,
 }
 
-pub(crate) fn reject_semi_domains(model: &Model) -> Result<(), SolverError> {
-    let vars = model.variables();
-    if let Some(v) = vars.iter().find(|v| v.domain.semi_threshold().is_some()) {
-        return Err(SolverError::Backend(format!(
-            "variable {} has a semicontinuous/semi-integer domain, \
-                which POUNCE does not support",
-            v.name
-        )));
-    }
-    Ok(())
-}
-
 /// Translate `model`, solve with POUNCE (cold), and map the outcome.
 ///
 /// # Errors
 ///
-/// [`SolverError::UnsupportedKind`] for integer/cone model kinds,
-/// [`SolverError::Backend`] for a model with semi-continuous/semi-integer variables and
+/// [`SolverError::IncompatibleModel`] for discrete or semi-continuous variables, SOS,
+/// indicators, PSD cones or a route the model does not fit, and
 /// [`SolverError::Core`] for a model with neither an objective nor a declared
 /// feasibility problem.
-pub fn solve(model: &Model, opts: &PounceOptions) -> Result<SolverResult, SolverError> {
-    oximo_solver::Solver::validate_model(&crate::Pounce, model, opts).into_result()?;
+pub fn solve(model: &ModelCore, opts: &PounceOptions) -> Result<SolverResult, SolverError> {
+    let profile = oximo_solver::Solver::profile(&crate::Pounce, opts);
+    let prepared = profile.prepare_checked(model)?;
+    drop(profile);
+    let route = checked_route(&prepared, opts)?;
+    solve_routed(model, &prepared, route, opts)
+}
 
+/// The route for a model that passed the profile check with `prepared`
+/// captured.
+pub(crate) fn checked_route(
+    prepared: &LoweringContext<'_>,
+    opts: &PounceOptions,
+) -> Result<crate::convex::Route, SolverError> {
+    validate_algorithm(prepared.signature(), opts)
+        .and_then(|_| crate::convex::route(prepared, opts))
+        .map_err(|error| {
+            let profile = oximo_solver::Solver::profile(&crate::Pounce, opts);
+            SolverError::IncompatibleModel(Box::new(oximo_solver::CompatibilityReport {
+                solver: profile.name.to_string(),
+                errors: vec![oximo_solver::RequirementDiagnostic::adapter(
+                    "POUNCE route",
+                    error.to_string(),
+                )],
+                conditions: Vec::new(),
+            }))
+        })
+}
+
+/// [`solve`] for a model that passed the profile check with `prepared`
+/// captured and the route checks with `route`.
+pub(crate) fn solve_routed(
+    model: &ModelCore,
+    prepared: &LoweringContext<'_>,
+    route: crate::convex::Route,
+    opts: &PounceOptions,
+) -> Result<SolverResult, SolverError> {
     if let Some(search) = &opts.minima {
-        return crate::minima::solve(model, opts, search);
+        return crate::minima::solve(model, prepared, opts, search);
     }
-
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-    reject_semi_domains(model)?;
-    let prepared = LoweringContext::new(model)?;
-    let route = crate::convex::route(&prepared, opts)?;
     if route != crate::convex::Route::Nlp {
-        return crate::convex::solve(model, &prepared, opts, route);
+        return crate::convex::solve(model, prepared, opts, route);
     }
-    solve_nlp_prepared(model, &prepared, opts)
+    solve_nlp_prepared(model, prepared, opts)
 }
 
 fn solve_nlp_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
 ) -> Result<SolverResult, SolverError> {
@@ -129,7 +139,7 @@ fn solve_nlp_prepared(
 /// Solve through the NLP route while charging time already spent by an
 /// automatic convex attempt to the reported solve duration.
 pub(crate) fn solve_nlp_since_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
     started: Instant,
@@ -149,7 +159,7 @@ pub(crate) fn solve_nlp_since_prepared(
 /// Apply local-infeasibility second opinions after a resident TNLP session.
 /// POUNCE's session API does not expose the application needed by its ladder.
 pub(crate) fn run_nlp_retries_after(
-    model: &Model,
+    model: &ModelCore,
     oracle: &backend::Oracle,
     prep: &Prepared,
     opts: &PounceOptions,
@@ -289,22 +299,14 @@ fn effective_string(opts: &PounceOptions, name: &str) -> Option<String> {
     opts.effective_string(name)
 }
 
-/// Kind gate, objective declaration check, sign, and bound snapshot.
+/// Algorithm check, sign, and bound snapshot for a model that passed the
+/// profile and route checks, which reject PSD cones and explicit cones outside
+/// the convex SOCP route.
 pub(crate) fn setup_prepared(
     prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
 ) -> Result<Prepared, SolverError> {
-    if prepared.constraints().positive_semidefinite().iter().any(|c| c.active) {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    let kind = prepared.kind();
-    if !matches!(
-        kind,
-        ModelKind::LP | ModelKind::QP | ModelKind::QCP | ModelKind::SOCP | ModelKind::NLP
-    ) {
-        return Err(SolverError::UnsupportedKind(kind));
-    }
-    validate_algorithm(kind, opts)?;
+    validate_algorithm(prepared.signature(), opts)?;
     let sign = match prepared.objective().map(|o| o.sense) {
         Some(ObjectiveSense::Maximize) => -1.0,
         _ => 1.0,
@@ -321,9 +323,6 @@ pub(crate) fn setup_prepared(
     }
 
     let model_constraints = prepared.constraints();
-    if model_constraints.second_order_cones().iter().any(|c| c.active) {
-        return Err(SolverError::UnsupportedKind(ModelKind::SOCP));
-    }
     let constraints = model_constraints.algebraic();
     let mut g_l = Vec::with_capacity(constraints.len());
     let mut g_u = Vec::with_capacity(constraints.len());
@@ -383,11 +382,19 @@ pub(crate) fn selected_solver(opts: &PounceOptions) -> Result<PounceSolverSelect
 }
 
 pub(crate) fn validate_algorithm(
-    kind: ModelKind,
+    signature: ModelSignature,
     opts: &PounceOptions,
 ) -> Result<PounceAlgorithm, SolverError> {
     let algorithm = selected_algorithm(opts)?;
-    if algorithm.supports(kind) { Ok(algorithm) } else { Err(SolverError::UnsupportedKind(kind)) }
+    // Both algorithms solve every continuous structure POUNCE distinguishes.
+    if crate::options::Structure::of(signature).is_some() {
+        Ok(algorithm)
+    } else {
+        Err(SolverError::Backend(format!(
+            "pounce {} cannot solve this structure: {signature}",
+            algorithm.as_str()
+        )))
+    }
 }
 
 /// Midpoint of finite bounds, otherwise zero clipped into the bounds.
@@ -443,7 +450,7 @@ pub(crate) fn assemble(
     sign: f64,
     mut o: Outcome,
     elapsed: Duration,
-    model: &Model,
+    model: &ModelCore,
     parameters: oximo_solver::ParameterSnapshot,
 ) -> SolverResult {
     let model_id = model.id();
@@ -499,7 +506,7 @@ pub(crate) fn assemble(
             node_count: None,
             raw_status: Some(o.raw_status.into()),
             raw_log: o.raw_log,
-            solver_name: Some("pounce".into()),
+            solver_name: Some(crate::Pounce::NAME.into()),
             solver_version: None,
             parameters,
         },
@@ -626,6 +633,7 @@ pub(crate) fn apply_options(
 mod retry_tests {
     use super::*;
     use crate::options::MuStrategy;
+    use oximo_core::Model;
 
     #[test]
     fn second_opinion_off_disables_only_unset_retries() {
@@ -914,7 +922,7 @@ mod retry_tests {
 
     #[test]
     fn assemble_preserves_explicit_dual_status_for_partial_and_limit_points() {
-        let model = Model::new("result assembly");
+        let model = Model::untyped("result assembly");
         model.__var("value").build();
         for (termination, raw_status) in [
             (TerminationStatus::Feasible, "OptimalInaccurate"),

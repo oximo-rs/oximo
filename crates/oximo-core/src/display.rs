@@ -11,7 +11,7 @@ use oximo_expr::{Expr, ExprId, render_expr};
 use crate::constraint::{ConstraintId, Sense};
 use crate::domain::Domain;
 use crate::indicator::IndicatorConstraintId;
-use crate::model::Model;
+use crate::model::ModelCore;
 use crate::soc::SocConstraintId;
 use crate::sos::SosConstraintId;
 use crate::var::{ResolvedVariable as Variable, var_name};
@@ -30,10 +30,10 @@ fn fmt_num(v: f64) -> String {
 }
 
 /// Displays one expression as infix algebra, e.g. `3 x + 4 y - z`.
-/// Built by [`Model::display_expr`]/[`Model::display_expr_id`].
+/// Built by [`Model::display_expr`](crate::ModelCore::display_expr)/[`Model::display_expr_id`](crate::ModelCore::display_expr_id).
 #[derive(Debug)]
 pub struct ExprDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: ExprId,
 }
 
@@ -46,10 +46,10 @@ impl fmt::Display for ExprDisplay<'_> {
 }
 
 /// Displays one constraint as `name: lhs <= rhs` (or a range / equality).
-/// Built by [`Model::display_row`].
+/// Built by [`Model::display_row`](crate::ModelCore::display_row).
 #[derive(Debug)]
 pub struct ConstraintDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: ConstraintId,
 }
 
@@ -84,10 +84,10 @@ impl fmt::Display for ConstraintDisplay<'_> {
 }
 
 /// Displays the objective as `minimize <expr>`/`maximize <expr>`/`feasibility`.
-/// Built by [`Model::display_objective`].
+/// Built by [`Model::display_objective`](crate::ModelCore::display_objective).
 #[derive(Debug)]
 pub struct ObjectiveDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
 }
 
 impl fmt::Display for ObjectiveDisplay<'_> {
@@ -106,22 +106,22 @@ impl fmt::Display for ObjectiveDisplay<'_> {
 }
 
 /// Displays one second-order cone constraint as `name: ||t1, t2|| <= bound`.
-/// Built by [`Model::display_soc`].
+/// Built by [`Model::display_soc`](crate::ModelCore::display_soc).
 #[derive(Debug)]
 pub struct SocDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: SocConstraintId,
 }
 
 #[derive(Debug)]
 pub struct SosDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: SosConstraintId,
 }
 
 #[derive(Debug)]
 pub struct IndicatorDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     id: IndicatorConstraintId,
 }
 
@@ -224,7 +224,7 @@ fn write_var_line(f: &mut fmt::Formatter<'_>, v: &Variable) -> fmt::Result {
     if v.domain == Domain::Real { Ok(()) } else { write!(f, ", {}", v.domain) }
 }
 
-impl Model {
+impl ModelCore {
     /// Display adapter for an expression handle, resolving variable names
     /// against this model.
     #[must_use]
@@ -272,7 +272,7 @@ impl Model {
 /// Pretty-print the whole model as readable algebra:
 ///
 /// ```text
-/// Model 'diet' (LP)
+/// Model 'diet'
 /// minimize 3 x + 4 y
 /// s.t.
 ///   c1: x + 2 y <= 14
@@ -284,9 +284,9 @@ impl Model {
 ///
 /// Sections (`s.t.`, `vars`, `params`) are omitted when empty. The objective
 /// line is omitted when no objective was declared.
-impl fmt::Display for Model {
+impl fmt::Display for ModelCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "Model '{}' ({})", self.name, self.kind())?;
+        writeln!(f, "Model '{}'", self.name)?;
         #[cfg(feature = "gdp")]
         {
             let data = self.gdp.borrow();
@@ -382,20 +382,19 @@ impl fmt::Display for Model {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::constraint::Relate;
     use crate::sos::SosType;
 
     #[test]
     fn full_model_snapshot() {
-        let m = Model::new("diet");
-        let x = m.__var("x").lb(0.0).build();
-        let y = m.__var("y").lb(0.0).build();
-        m.__add_constraint("c1", (x + 2.0 * y).le(14.0));
-        m.__add_constraint("c2", (3.0 * x - y).ge(0.0));
-        m.__minimize(3.0 * x + 4.0 * y);
+        let m = crate::Model::untyped("diet");
+        let x = m.__untyped_var("x").lb(0.0).build();
+        let y = m.__untyped_var("y").lb(0.0).build();
+        m.__core_add_constraint("c1", (x + 2.0 * y).le(14.0));
+        m.__core_add_constraint("c2", (3.0 * x - y).ge(0.0));
+        m.__core_minimize(3.0 * x + 4.0 * y);
 
-        let expected = "Model 'diet' (LP)\n\
+        let expected = "Model 'diet'\n\
                         minimize 3 x + 4 y\n\
                         s.t.\n\
                         \x20 c1: x + 2 y <= 14\n\
@@ -408,29 +407,29 @@ mod tests {
 
     #[test]
     fn constraint_variants_render() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
-        let eq = m.__add_constraint("e", x.eq(5.0));
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
+        let eq = m.__core_add_constraint("e", x.eq(5.0));
         assert_eq!(m.display_row(eq.row_id()).to_string(), "e: x = 5");
 
-        m.__add_range("r", x, 2.0, 10.0);
+        m.__untyped_add_range("r", x, 2.0, 10.0);
         let r = m.constraint_id("r").unwrap();
         assert_eq!(m.display_row(r).to_string(), "r: 2 <= x <= 10");
 
-        let ge = m.__add_constraint("g", x.ge(1.0));
+        let ge = m.__core_add_constraint("g", x.ge(1.0));
         m.constraints.borrow_mut()[ge.index()].active = false;
         assert_eq!(m.display_row(ge.row_id()).to_string(), "g: x >= 1 (inactive)");
     }
 
     #[test]
     fn objective_and_feasibility() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
         assert_eq!(m.display_objective().to_string(), "(no objective)");
-        m.__maximize(x);
+        m.__core_maximize(x);
         assert_eq!(m.display_objective().to_string(), "maximize x");
 
-        let f = Model::new("f");
+        let f = crate::Model::untyped("f");
         f.__feasibility();
         assert_eq!(f.display_objective().to_string(), "feasibility");
         assert!(format!("{f}").contains("feasibility\n"));
@@ -438,15 +437,18 @@ mod tests {
 
     #[test]
     fn var_lines_cover_domains_and_bounds() {
-        let m = Model::new("t");
-        m.__var("a").bounds(0.0, 5.0).build();
-        m.__var("b").binary().build();
-        m.__var("c").integer().build();
-        m.__var("d").build();
-        m.__var("e").ub(3.0).build();
-        m.__var("g").fix(2.0).build();
-        m.__var("h").lb(0.0).domain(crate::Domain::SemiContinuous { threshold: 2.0 }).build();
-        m.__var("i").domain(crate::Domain::SemiInteger { threshold: 3.0 }).build();
+        let m = crate::Model::untyped("t");
+        m.__untyped_var("a").bounds(0.0, 5.0).build();
+        m.__untyped_var("b").binary().build();
+        m.__untyped_var("c").integer().build();
+        m.__untyped_var("d").build();
+        m.__untyped_var("e").ub(3.0).build();
+        m.__untyped_var("g").fix(2.0).build();
+        m.__untyped_var("h")
+            .lb(0.0)
+            .domain(crate::Domain::SemiContinuous { threshold: 2.0 })
+            .build();
+        m.__untyped_var("i").domain(crate::Domain::SemiInteger { threshold: 3.0 }).build();
 
         let out = format!("{m}");
         assert!(out.contains("  0 <= a <= 5\n"), "{out}");
@@ -461,10 +463,10 @@ mod tests {
 
     #[test]
     fn params_section_shows_current_values() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
         let price = m.__param("price", 4.0);
-        m.__minimize(price * x);
+        m.__core_minimize(price * x);
         let out = format!("{m}");
         assert!(out.contains("minimize 4 x\n"), "{out}");
         assert!(out.contains("params\n  price = 4\n"), "{out}");
@@ -477,10 +479,10 @@ mod tests {
 
     #[test]
     fn soc_row_renders_in_model_display() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
-        let y = m.__var("y").build();
-        let t = m.__var("t").lb(0.0).build();
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
+        let y = m.__untyped_var("y").build();
+        let t = m.__untyped_var("t").lb(0.0).build();
         let id = m.add_soc_constraint("q1", [x, y], t);
         assert_eq!(m.display_soc(id.soc_id()).to_string(), "q1: ||x, y|| <= t");
         assert!(format!("{m}").contains("  q1: ||x, y|| <= t\n"));
@@ -488,13 +490,13 @@ mod tests {
 
     #[test]
     fn sos_row_renders_after_soc_in_model_display() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
-        let y = m.__var("y").build();
-        let t = m.__var("t").lb(0.0).build();
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
+        let y = m.__untyped_var("y").build();
+        let t = m.__untyped_var("t").lb(0.0).build();
         m.add_soc_constraint("q1", [x, y], t);
         let id = m.add_sos_constraint("choice", SosType::Sos1, [(x, 1.0), (y, 2.5)]);
-        m.__minimize(x + y);
+        m.__core_minimize(x + y);
 
         assert_eq!(m.display_sos(id.sos_id()).to_string(), "choice: SOS1 [x: 1, y: 2.5]");
         let out = format!("{m}");
@@ -505,9 +507,9 @@ mod tests {
 
     #[test]
     fn display_expr_renders_nonlinear() {
-        let m = Model::new("t");
-        let x = m.__var("x").build();
-        let y = m.__var("y").build();
+        let m = crate::Model::untyped("t");
+        let x = m.__untyped_var("x").build();
+        let y = m.__untyped_var("y").build();
         let e = x * y - y;
         assert_eq!(m.display_expr(e).to_string(), "-y + x * y");
     }
@@ -516,11 +518,11 @@ mod tests {
 /// Render a source constraint with its original function and set.
 #[derive(Debug)]
 pub struct SemanticConstraintDisplay<'a> {
-    model: &'a Model,
+    model: &'a ModelCore,
     handle: crate::ConstraintHandle,
 }
 
-impl Model {
+impl ModelCore {
     /// Render the semantic source, independently of its lowered rows.
     ///
     /// # Errors

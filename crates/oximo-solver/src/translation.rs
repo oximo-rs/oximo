@@ -1,8 +1,9 @@
 //! Typed, solver-independent constraint translation.
 
+use oximo_core::ModelCore;
 use oximo_core::function_set::Set;
 use oximo_core::{
-    Affine, EqualTo, GreaterThan, ImmutableSemanticFunction, Interval, LessThan, Model, ModelId,
+    Affine, EqualTo, GreaterThan, ImmutableSemanticFunction, Interval, LessThan, ModelId,
     ScalarFunctionData, SemanticFunction,
 };
 
@@ -22,7 +23,7 @@ impl TranslationContext {
     ///
     /// # Errors
     /// Returns an error for unresolved conditional modeling.
-    pub fn new(model: &Model) -> Result<Self, SolverError> {
+    pub fn new(model: &ModelCore) -> Result<Self, SolverError> {
         model.ensure_gdp_reformulated()?;
         Ok(Self {
             model_id: model.id(),

@@ -3,7 +3,7 @@
 use oximo_gdp::prelude::*;
 
 fn main() {
-    let model = Model::new("missing_gdp_entries");
+    let model = Model::untyped("missing_gdp_entries");
     boolean_variable!(model, selected[i in 0..2, j in 0..2]);
     variable!(model, x[i in 0..2, j in 0..2]);
 

@@ -1038,7 +1038,7 @@ mod tests {
             (1.0, -2.0, 3.0),
         ] {
             for diagonal in [false, true] {
-                let model = oximo_core::Model::new("scaled quadratic enclosure");
+                let model = oximo_core::Model::untyped("scaled quadratic enclosure");
                 let x = model.__var("x").bounds(lower, upper).build();
                 let y = model.__var("y").bounds(lower, upper).build();
                 let mut builder = model.quadratic_builder();
@@ -1179,7 +1179,7 @@ mod tests {
 
     #[test]
     fn compound_dag_enclosures_and_shared_square() {
-        let m = oximo_core::Model::new("bounds");
+        let m = oximo_core::Model::untyped("bounds");
         let x = m.__var("x").bounds(-3.0, 2.0).build();
         let y = m.__var("y").bounds(1.0, 4.0).build();
         let expressions = [
@@ -1214,7 +1214,7 @@ mod tests {
 
     #[test]
     fn deep_expression_traversal_is_iterative() {
-        let m = oximo_core::Model::new("deep");
+        let m = oximo_core::Model::untyped("deep");
         let x = m.__var("x").bounds(-1.0, 2.0).build();
         let mut arena = m.__sum_context().borrow_mut();
         let mut id = x.id();
@@ -1232,7 +1232,7 @@ mod tests {
 
     #[test]
     fn cached_affine_refinements_do_not_change_domain_validation() {
-        let m = oximo_core::Model::new("cache domains");
+        let m = oximo_core::Model::untyped("cache domains");
         let x = m.__var("x").bounds(-1.0, 1.0).build();
         let p = m.__param("p", 1.0);
         let cancelled = p * x - p * x + 1.0;
@@ -1256,7 +1256,7 @@ mod tests {
 
     #[test]
     fn reused_affine_subexpressions_keep_each_rows_parameter_value() {
-        let m = oximo_core::Model::new("shared affine");
+        let m = oximo_core::Model::untyped("shared affine");
         let x = m.__var("x").bounds(-1.0, 1.0).build();
         let p = m.__param("p", 2.0);
         let q = m.__param("q", 5.0);
@@ -1314,7 +1314,7 @@ mod tests {
     #[test]
     fn global_propagation_skips_inactive_rows_and_encloses_feasible_points() {
         use oximo_core::prelude::*;
-        let model = Model::new("propagation enclosure");
+        let model = Model::untyped("propagation enclosure");
         variable!(model, -10.0 <= x <= 10.0);
         variable!(model, -10.0 <= y <= 10.0);
         constraint!(model, 1.0 <= x + 2.0 * y <= 5.0);

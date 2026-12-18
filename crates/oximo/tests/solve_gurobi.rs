@@ -14,7 +14,7 @@ fn gurobi_multi_optima_returns_pool() {
     // A MILP with many feasible/optimal assignments (pick any 2 of 4). Gurobi's
     // solution pool is requested with PoolSearchMode = 2 (find the n best) and
     // surfaced through the multi-solution API, best first.
-    let m = Model::new("multi");
+    let m = Model::<Gurobi>::new("multi");
     let items = Set::range(0..4usize);
     variable!(m, x[i in items], Bin);
     constraint!(m, cap, sum!(x[i] for i in items) <= 2.0);
@@ -41,7 +41,7 @@ fn gurobi_qp_duals_linear_constraint() {
     // min x^2 + y^2  s.t.  x + y >= 2
     // Optimum: (1, 1), obj 2. KKT: 2x = lambda => dual of cap = 2,
     // reduced costs 0 (both variables interior to their bounds).
-    let m = Model::new("qp_dual");
+    let m = Model::<Gurobi>::new("qp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     let cap = constraint!(m, cap, x + y >= 2.0);
@@ -64,7 +64,7 @@ fn gurobi_qcp_duals_quadratic_constraint() {
     // Optimum: (-1, -1), obj -2. KKT: 1 + lambda*2x = 0 at x = -1
     // => dual of ball = 1/2 (QCPi). Gurobi computes QCP duals only when the
     // we set .qcp_dual(1).
-    let m = Model::new("qcp_dual");
+    let m = Model::<Gurobi>::new("qcp_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     let ball = constraint!(m, ball, x * x + y * y <= 2.0);
@@ -86,7 +86,7 @@ fn gurobi_semicontinuous_respects_threshold_gap() {
     // s is semicontinuous (0 or [5, 10]), t is semi-integer (0 or int in [5, 10]).
     // The >= 3 constraints forbid 0, and the gap forbids (0, 5), so both jump to
     // 5 -> obj 10. If the threshold were dropped, the solver would settle at 3.
-    let m = Model::new("semi");
+    let m = Model::<Gurobi>::new("semi");
     variable!(m, s <= 10.0, SemiCont(5.0));
     variable!(m, t <= 10.0, SemiInt(5.0));
     constraint!(m, cs, s >= 3.0);
@@ -112,7 +112,7 @@ fn gurobi_semicontinuous_respects_threshold_gap() {
 fn gurobi_qcp_duals_skipped_by_default() {
     // Same convex QCP without .qcp_dual(1): the backend leaves Gurobi's
     // QCPDual default (0) untouched, so no duals are computed.
-    let m = Model::new("qcp_no_dual");
+    let m = Model::<Gurobi>::new("qcp_no_dual");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     constraint!(m, ball, x * x + y * y <= 2.0);
@@ -128,7 +128,7 @@ fn gurobi_qcp_duals_skipped_by_default() {
 fn gurobi_iis_pinpoints_conflicting_constraints() {
     // Infeasible: x >= 2 and x <= 1 cannot both hold. The unique minimal IIS is the
     // two conflicting constraints (the x >= 0 bound is not needed).
-    let m = Model::new("iis");
+    let m = Model::<Gurobi>::new("iis");
     variable!(m, x >= 0.0);
     let floor = constraint!(m, floor, x >= 2.0);
     let ceil = constraint!(m, ceil, x <= 1.0);
@@ -145,7 +145,7 @@ fn gurobi_iis_pinpoints_conflicting_constraints() {
 
 #[test]
 fn gurobi_iis_errors_on_feasible_model() {
-    let m = Model::new("feasible");
+    let m = Model::<Gurobi>::new("feasible");
     variable!(m, 0.0 <= x <= 10.0);
     constraint!(m, c, x <= 5.0);
     objective!(m, Min, x);
@@ -159,7 +159,7 @@ fn gurobi_iis_errors_on_feasible_model() {
 
 #[test]
 fn gurobi_persistent_iis_reuses_resident_model() {
-    let m = Model::new("iis_persist");
+    let m = Model::<Gurobi>::new("iis_persist");
     variable!(m, x >= 0.0);
     let floor = constraint!(m, floor, x >= 2.0);
     let ceil = constraint!(m, ceil, x <= 1.0);
@@ -187,7 +187,7 @@ fn gurobi_persistent_iis_without_solve_errors() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn gurobi_soc_dual_includes_affine_head_sign_multiplier_at_the_origin() {
-    let m = Model::new("soc_origin_dual");
+    let m = Model::<Gurobi>::new("soc_origin_dual");
     variable!(m, x);
     variable!(m, y);
     let cone = soc_constraint!(m, cone, [x] <= y - 1.0);
@@ -203,7 +203,7 @@ fn gurobi_soc_dual_includes_affine_head_sign_multiplier_at_the_origin() {
 #[test]
 fn gurobi_rotated_soc_dual_with_affine_heads() {
     for lb in [2.0, -1.0] {
-        let m = Model::new("rotated_dual");
+        let m = Model::<Gurobi>::new("rotated_dual");
         variable!(m, x >= lb);
         variable!(m, y1);
         variable!(m, y2);

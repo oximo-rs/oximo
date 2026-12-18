@@ -1,0 +1,27 @@
+error[E0277]: the model's target does not include this solver
+  --> tests/ui/fail/tuple_untyped_member.rs:12:28
+   |
+12 |     let _ = Clarabel.solve(&model, &ClarabelOptions::default());
+   |                      ----- ^^^^^^ an `Untyped` tuple member covers no backend
+   |                      |
+   |                      required by a bound introduced by this call
+   |
+   = help: the trait `target::private::MemberIndex` is not implemented for `oximo::oximo_core::target::index::Any`
+   = note: add the solver to the target tuple, or use `Model::into_untyped` to check when solving
+   = help: the following other types implement trait `target::private::MemberIndex`:
+             First<I>
+             Fourth<I>
+             Handle
+             Itself
+             Second<I>
+             Third<I>
+   = note: required for `(Highs, Untyped)` to implement `Covers<Clarabel, Second<oximo::oximo_core::target::index::Any>>`
+note: required by a bound in `solve`
+  --> $WORKSPACE/crates/oximo-solver/src/solver.rs
+   |
+   | pub trait Solver {
+...
+   |     fn solve<T, I>(
+...
+   |         T: Target + Covers<Self, I>,
+   |                     ^^^^^^^^^^^^^^^ required by this bound in `Solver::solve`

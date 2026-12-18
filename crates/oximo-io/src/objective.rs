@@ -1,6 +1,7 @@
 //! Objective handling shared by the LP and MPS writers.
 
-use oximo_core::{Model, ObjectiveSense, ResolvedVariable, var_name};
+use oximo_core::ModelCore;
+use oximo_core::{ObjectiveSense, ResolvedVariable, var_name};
 use oximo_expr::{ExprArena, QuadraticTerms, describe_nonlinear_term, extract_quadratic};
 
 use crate::error::IoError;
@@ -18,7 +19,7 @@ use crate::error::IoError;
 /// objective nor feasibility, and [`IoError::Nonlinear`] when the objective is
 /// not linear or quadratic.
 pub(crate) fn export_terms(
-    model: &Model,
+    model: &ModelCore,
     arena: &ExprArena,
     vars: &[ResolvedVariable],
 ) -> Result<(ObjectiveSense, QuadraticTerms), IoError> {

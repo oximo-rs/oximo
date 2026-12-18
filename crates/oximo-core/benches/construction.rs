@@ -49,7 +49,7 @@ fn main() {
             println!("scalar,{rows},{threads},{ns}");
 
             let ns = measure(|| {
-                let model = Model::new("sum_bench");
+                let model = Model::untyped("sum_bench");
                 let keys = Set::range(0..rows);
                 let x = model.__indexed_var("x", &keys).build();
                 let start = Instant::now();

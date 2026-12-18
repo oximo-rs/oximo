@@ -29,13 +29,13 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         .next()
         .ok_or_else(|| syn::Error::new_spanned(&model, "variable! needs a `name`/bounds spec"))?;
 
-    let root = oximo_root();
+    let root = oximo_root()?;
 
     let Trailing { domain: domain_ts, lb: kw_lb, ub: kw_ub, initial: kw_initial, fix: kw_fix } =
         parse_trailing(parts)?;
     let domain_method = match domain_ts {
         None => quote!(),
-        Some(ts) => domain_method(ts, &root)?,
+        Some(ts) => domain_method(ts)?,
     };
 
     // Split the bound spec on relational operators and identify the core name.
@@ -266,7 +266,7 @@ fn merge_bound(
 /// forms (`Bin`/`Int`/`Real` and aliases) and the call forms `SemiCont(thr)`/
 /// `SemiContinuous(thr)`/`SemiInt(thr)`/`SemiInteger(thr)`, where `thr` is the
 /// semicontinuous threshold (`f64`).
-fn domain_method(ts: TokenStream2, root: &TokenStream2) -> syn::Result<TokenStream2> {
+fn domain_method(ts: TokenStream2) -> syn::Result<TokenStream2> {
     const HELP: &str = "domain must be `Bin`, `Int`, `Real`, `SemiCont(thr)`, or `SemiInt(thr)`";
     match syn::parse2::<syn::Expr>(ts)? {
         syn::Expr::Path(p) => {
@@ -289,9 +289,9 @@ fn domain_method(ts: TokenStream2, root: &TokenStream2) -> syn::Result<TokenStre
                 return Err(syn::Error::new_spanned(&call.func, HELP));
             };
             let func = fp.path.get_ident().ok_or_else(|| syn::Error::new_spanned(fp, HELP))?;
-            let variant = match func.to_string().as_str() {
-                "SemiCont" | "SemiContinuous" => quote!(SemiContinuous),
-                "SemiInt" | "SemiInteger" => quote!(SemiInteger),
+            let method = match func.to_string().as_str() {
+                "SemiCont" | "SemiContinuous" => quote!(semi_continuous),
+                "SemiInt" | "SemiInteger" => quote!(semi_integer),
                 _ => return Err(syn::Error::new_spanned(func, HELP)),
             };
             let [thr] = call.args.iter().collect::<Vec<_>>()[..] else {
@@ -300,9 +300,7 @@ fn domain_method(ts: TokenStream2, root: &TokenStream2) -> syn::Result<TokenStre
                     format!("`{func}` takes exactly one threshold argument, e.g. `{func}(1.0)`"),
                 ));
             };
-            Ok(quote! {
-                .domain(#root::__macro_support::Domain::#variant { threshold: f64::from(#thr) })
-            })
+            Ok(quote!(.#method(f64::from(#thr))))
         }
         other => Err(syn::Error::new_spanned(other, HELP)),
     }

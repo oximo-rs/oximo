@@ -5,7 +5,7 @@ fn index<A, B>() -> usize {
 }
 
 fn main() {
-    let model = Model::new("generic_index_expressions");
+    let model = Model::untyped("generic_index_expressions");
     let weights = [2.0];
     param!(model, weight = weights[index::<u8, u16>()]);
     variable!(model, x);

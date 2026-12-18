@@ -3,7 +3,7 @@
 use oximo_core::prelude::*;
 
 fn main() {
-    let model = Model::new("contract");
+    let model = Model::untyped("contract");
     variable!(model, x);
     variable!(model, b, Bin);
     let affine = x.as_dynamic().as_affine().unwrap();

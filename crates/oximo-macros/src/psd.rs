@@ -41,7 +41,7 @@ pub(crate) fn constraint(input: TokenStream) -> syn::Result<TokenStream> {
     let mut sums =
         crate::sum::ModelSums::new(syn::parse2(parts.next().expect("validated model argument"))?);
     let model = sums.receiver();
-    let root = oximo_root();
+    let root = oximo_root()?;
     let name_or_matrix = parts.next().expect("validated constraint argument");
     let Some(matrix_input) = parts.next() else {
         let matrix = sums.rewrite(crate::index::parse_value_expr(name_or_matrix)?)?;

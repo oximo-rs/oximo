@@ -4,7 +4,7 @@ use oximo_solver::TerminationStatus;
 
 #[test]
 fn checked_affine_powers_solve_as_soc_and_keep_parameters_live() {
-    let m = Model::new("affine powers in SOC");
+    let m = Model::untyped("affine powers in SOC");
     variable!(m, x);
     variable!(m, t);
     param!(m, p = 2.0);
@@ -26,7 +26,7 @@ fn checked_affine_powers_solve_as_soc_and_keep_parameters_live() {
 
 #[test]
 fn inverted_finite_intervals_remain_infeasible() {
-    let m = Model::new("inverted interval");
+    let m = Model::untyped("inverted interval");
     variable!(m, x);
     objective!(m, Min, x);
     constraint!(m, impossible, 2.0 <= x <= 1.0);

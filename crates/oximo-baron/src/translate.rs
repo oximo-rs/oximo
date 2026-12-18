@@ -1,3 +1,4 @@
+use oximo_core::ModelCore;
 use oximo_solver::SolutionValues;
 use oximo_solver::prepare::{LoweringContext, PreparedExpressions};
 use oximo_solver::reconstruct::{finalize_result, require_active_dual_evidence};
@@ -9,7 +10,7 @@ use std::time::Instant;
 use std::{fs, io};
 
 use oximo_core::{
-    AlgebraicConstraint, ConstraintId, Domain, Model, ModelId, ModelMismatchError, Objective,
+    AlgebraicConstraint, ConstraintId, Domain, ModelId, ModelMismatchError, Objective,
     ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId, SocForm, VarId,
 };
 use oximo_expr::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
@@ -45,13 +46,12 @@ const BAR_NAME: &str = "problem.bar";
 ///
 /// Panics if variable indices overflow `u32`.
 pub fn solve(
-    model: &Model,
+    model: &ModelCore,
     opts: &BaronOptions,
     exec: Option<&str>,
 ) -> Result<SolverResult, SolverError> {
     let prepared =
         oximo_solver::Solver::profile(&crate::Baron::default(), opts).prepare_checked(model)?;
-    reject_unsupported(model)?;
     let sense = model.objective().as_ref().map_or(ObjectiveSense::Minimize, |o| o.sense);
     let parameters = prepared.arena().parameter_snapshot();
     let (bar, var_order, con_order, soc_order, soc_forms) =
@@ -99,13 +99,12 @@ pub fn solve(
 ///
 /// Panics if variable indices overflow `u32`.
 pub fn compute_iis(
-    model: &Model,
+    model: &ModelCore,
     opts: &BaronOptions,
     exec: Option<&str>,
 ) -> Result<Iis, SolverError> {
     let prepared =
         oximo_solver::Solver::profile(&crate::Baron::default(), opts).prepare_checked(model)?;
-    reject_unsupported(model).map_err(translation_rejection)?;
 
     let iis_opts = if opts.has_comp_iis() { opts.clone() } else { opts.clone().comp_iis(1) };
     let (bar, _var_order, _con_order, _soc_order, _soc_bounds) =
@@ -244,33 +243,19 @@ type BarParts =
     (String, Vec<VarId>, Vec<ConstraintId>, Vec<SocRowKey>, Vec<(SocConstraintId, SocForm)>);
 
 /// Check the complete translation, including operator restrictions, without running BARON.
-pub(crate) fn validate_model(model: &Model, opts: &BaronOptions) -> Result<(), SolverError> {
+pub(crate) fn validate_model(model: &ModelCore, opts: &BaronOptions) -> Result<(), SolverError> {
     build_bar(model, opts).map(|_| ())
 }
 
-fn build_bar(model: &Model, opts: &BaronOptions) -> Result<BarParts, SolverError> {
-    reject_unsupported(model)?;
+/// Build the `.bar` input. Constraint families BARON lacks (PSD, SOS,
+/// indicators) are rejected by the profile before this runs.
+fn build_bar(model: &ModelCore, opts: &BaronOptions) -> Result<BarParts, SolverError> {
     let prepared = LoweringContext::new(model)?;
     build_bar_prepared(model, &prepared, opts)
 }
 
-/// Reject the constraint families BARON cannot represent.
-fn reject_unsupported(model: &Model) -> Result<(), SolverError> {
-    if model.has_active_psd_constraints() {
-        return Err(SolverError::UnsupportedConstraint("PSD"));
-    }
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-
-    Ok(())
-}
-
 fn build_bar_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
     opts: &BaronOptions,
 ) -> Result<BarParts, SolverError> {
@@ -1036,7 +1021,7 @@ fn parse_solution(
         node_count,
         raw_status: Some(raw_status.into()),
         raw_log,
-        solver_name: Some(crate::NAME.into()),
+        solver_name: Some(crate::Baron::NAME.into()),
         solver_version: baron_version(res),
         parameters: parameters.clone(),
     }
@@ -1535,6 +1520,7 @@ fn parse_baron_float(s: &str) -> Option<f64> {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
     use rayon::prelude::*;
 
@@ -1544,7 +1530,7 @@ pub mod benchmark_support {
     pub const THRESHOLD: usize = 1_024;
 
     pub fn model(rows: usize, degree: usize) -> Model {
-        let model = Model::new("baron_render_bench");
+        let model = Model::untyped("baron_render_bench");
         let x = model.__var("x").lb(-5.0).ub(5.0).build();
         let y = model.__var("y").lb(-5.0).ub(5.0).build();
         let z = model.__var("z").lb(-5.0).ub(5.0).build();
@@ -1560,7 +1546,7 @@ pub mod benchmark_support {
         model
     }
 
-    pub fn render_equations(model: &Model, parallel: bool) -> Result<String, SolverError> {
+    pub fn render_equations(model: &ModelCore, parallel: bool) -> Result<String, SolverError> {
         let arena = PreparedExpressions::new((*model.arena()).clone());
         let constraints = model.constraints().algebraic().to_vec();
         let socs = explicit_soc_forms(&arena, &model.soc_constraints())?;
@@ -1637,7 +1623,7 @@ pub mod benchmark_support {
 
 fn translation_rejection(error: SolverError) -> SolverError {
     SolverError::IncompatibleModel(Box::new(oximo_solver::CompatibilityReport {
-        solver: crate::NAME.into(),
+        solver: crate::Baron::NAME.into(),
         errors: vec![oximo_solver::RequirementDiagnostic::adapter(
             "BARON translation",
             error.to_string(),
@@ -1648,13 +1634,14 @@ fn translation_rejection(error: SolverError) -> SolverError {
 
 #[cfg(test)]
 mod tests {
+
     use oximo_core::prelude::*;
 
     use super::*;
 
     fn finalize_parsed(mut result: SolverResult, num_variables: usize) -> SolverResult {
         assert_eq!(result.model_id, ModelId::UNASSIGNED);
-        let model = Model::new("parsed result fixture");
+        let model = Model::untyped("parsed result fixture");
         let variables: Vec<_> =
             (0..num_variables).map(|index| model.__var(format!("x{index}")).build()).collect();
         if let Some(x) = variables.first() {
@@ -1677,7 +1664,7 @@ mod tests {
 
     #[test]
     fn inactive_soc_is_absent_from_equation_declarations_and_bodies() {
-        let model = Model::new("disabled SOC");
+        let model = Model::untyped("disabled SOC");
         variable!(model, x);
         variable!(model, t >= 0.0);
         let disabled = model.add_soc_constraint("disabled", [x], t);
@@ -1691,7 +1678,7 @@ mod tests {
 
     #[test]
     fn deferred_affine_sum_in_nonlinear_row_renders_without_stack_overflow() {
-        let m = Model::new("deep affine row");
+        let m = Model::untyped("deep affine row");
         variable!(m, x[i in 0..20_000]);
         let sum = (0..20_000)
             .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))
@@ -1706,7 +1693,7 @@ mod tests {
 
     #[test]
     fn deeply_nested_nonlinear_objective_and_row_render_without_stack_overflow() {
-        let m = Model::new("deep nonlinear row");
+        let m = Model::untyped("deep nonlinear row");
         variable!(m, x);
         let mut expression = x.exp();
         for _ in 0..20_000 {
@@ -1720,7 +1707,7 @@ mod tests {
 
     #[test]
     fn variable_detection_handles_deep_and_shared_constant_subtrees() {
-        let m = Model::new("deep constant");
+        let m = Model::untyped("deep constant");
         variable!(m, x);
         let mut constant = m.__constant(1.0).exp();
         for _ in 0..20_000 {
@@ -1738,7 +1725,7 @@ mod tests {
 
     #[test]
     fn lp_emits_minimize_and_positive_vars() {
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 10.0);
         variable!(m, 0.0 <= y <= 10.0);
         constraint!(m, c, x + y <= 5.0);
@@ -1753,7 +1740,7 @@ mod tests {
 
     #[test]
     fn convex_equation_hint_names_selected_rows_before_their_definitions() {
-        let m = Model::new("convex_rows");
+        let m = Model::untyped("convex_rows");
         variable!(m, -1.0 <= x <= 1.0);
         variable!(m, -1.0 <= y <= 1.0);
         let disk = constraint!(m, disk, x.powi(2) + y.powi(2) <= 1.0);
@@ -1771,7 +1758,7 @@ mod tests {
 
     #[test]
     fn convex_equation_hint_rejects_unknown_id() {
-        let m = Model::new("unknown_convex_row");
+        let m = Model::untyped("unknown_convex_row");
         variable!(m, 0.0 <= x <= 1.0);
         constraint!(m, cap, x <= 1.0);
         objective!(m, Min, x);
@@ -1783,12 +1770,12 @@ mod tests {
 
     #[test]
     fn convex_equation_hint_rejects_foreign_handle_with_colliding_id() {
-        let target = Model::new("target");
+        let target = Model::untyped("target");
         variable!(target, x);
         constraint!(target, target_row, x <= 1.0);
         objective!(target, Min, x);
 
-        let foreign = Model::new("foreign");
+        let foreign = Model::untyped("foreign");
         variable!(foreign, y);
         let foreign_row = constraint!(foreign, foreign_row, y <= 2.0);
 
@@ -1800,7 +1787,7 @@ mod tests {
 
     #[test]
     fn convex_equation_hint_rejects_free_and_two_sided_rows() {
-        let m = Model::new("invalid_convex_rows");
+        let m = Model::untyped("invalid_convex_rows");
         variable!(m, -1.0 <= x <= 1.0);
         let free = m.__add_constraint_interval("free", x, f64::NEG_INFINITY, f64::INFINITY);
         let range = m.__add_constraint_interval("range", x, -0.5, 0.5);
@@ -1819,7 +1806,7 @@ mod tests {
 
     #[test]
     fn convex_equation_hint_rejects_inactive_row() {
-        let m = Model::new("inactive_convex_row");
+        let m = Model::untyped("inactive_convex_row");
         variable!(m, 0.0 <= x <= 1.0);
         constraint!(m, cap, x <= 1.0);
         let mut constraints = m.constraints().algebraic().to_vec();
@@ -1831,7 +1818,7 @@ mod tests {
 
     #[test]
     fn free_variable_emits_lower_and_upper_bounds() {
-        let m = Model::new("free");
+        let m = Model::untyped("free");
         variable!(m, -5.0 <= x <= 5.0);
         objective!(m, Min, x * x);
         let bar = render(&m);
@@ -1843,7 +1830,7 @@ mod tests {
 
     #[test]
     fn nlp_emits_exp_and_log() {
-        let m = Model::new("nlp");
+        let m = Model::untyped("nlp");
         variable!(m, 0.1 <= x <= 10.0);
         objective!(m, Min, (1.0 + x).log() + x.exp());
         let bar = render(&m);
@@ -1853,7 +1840,7 @@ mod tests {
 
     #[test]
     fn minlp_partitions_binary_integer_and_continuous() {
-        let m = Model::new("minlp");
+        let m = Model::untyped("minlp");
         variable!(m, b, Bin);
         variable!(m, 0.0 <= n <= 5.0, Int);
         variable!(m, 0.0 <= y <= 10.0);
@@ -1868,14 +1855,15 @@ mod tests {
 
     #[test]
     fn explicit_soc_emits_squared_rows_and_sign_row() {
-        let m = Model::new("socp");
+        let m = Model::untyped("socp");
         variable!(m, -10.0 <= x <= 10.0);
         variable!(m, -10.0 <= y <= 10.0);
         variable!(m, t >= 0.0);
         m.add_soc_constraint("cone", [x, y], t);
         constraint!(m, c, x + y >= 1.0);
         objective!(m, Min, t);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let bar = render(&m);
         assert!(bar.contains("EQUATIONS c0, soc0, soc0_sign;"), "declares SOC rows last:\n{bar}");
@@ -1888,7 +1876,7 @@ mod tests {
 
     #[test]
     fn abs_reformulated_as_square_root() {
-        let m = Model::new("absbar");
+        let m = Model::untyped("absbar");
         variable!(m, -10.0 <= x <= 10.0);
         objective!(m, Min, x.abs());
         let bar = render(&m);
@@ -1899,7 +1887,7 @@ mod tests {
 
     #[test]
     fn integer_power_uses_caret() {
-        let m = Model::new("pow");
+        let m = Model::untyped("pow");
         variable!(m, -10.0 <= x <= 10.0);
         objective!(m, Min, x.powi(3));
         let bar = render(&m);
@@ -1908,7 +1896,7 @@ mod tests {
 
     #[test]
     fn constant_base_uses_native_caret() {
-        let m = Model::new("cbpow");
+        let m = Model::untyped("cbpow");
         variable!(m, 0.0 <= x <= 5.0);
         let two = Expr::constant(x.arena(), 2.0);
         objective!(m, Min, two.pow(x));
@@ -1919,7 +1907,7 @@ mod tests {
 
     #[test]
     fn variable_exponent_rewrites_to_exp_log() {
-        let m = Model::new("vpow");
+        let m = Model::untyped("vpow");
         variable!(m, 0.1 <= x <= 10.0);
         variable!(m, 0.1 <= y <= 10.0);
         objective!(m, Min, x.pow(y));
@@ -1931,7 +1919,7 @@ mod tests {
 
     #[test]
     fn added_functions_use_supported_powers_and_documented_log10_mapping() {
-        let m = Model::new("added_functions");
+        let m = Model::untyped("added_functions");
         variable!(m, 0.1 <= x <= 10.0);
         objective!(m, Min, x.sqrt() + x.exp2() + x.log10());
         let bar = render(&m);
@@ -1942,7 +1930,7 @@ mod tests {
 
     #[test]
     fn quadratic_constraint_keeps_rhs() {
-        let m = Model::new("qcp");
+        let m = Model::untyped("qcp");
         variable!(m, 0.0 <= x <= 5.0);
         variable!(m, 0.0 <= y <= 5.0);
         constraint!(m, xy, x * y <= 4.0);
@@ -1954,7 +1942,7 @@ mod tests {
 
     #[test]
     fn feasibility_problem_minimizes_zero() {
-        let m = Model::new("feas");
+        let m = Model::untyped("feas");
         variable!(m, 0.0 <= x <= 1.0);
         constraint!(m, c, x <= 1.0);
         objective!(m, Feasibility);
@@ -1963,8 +1951,57 @@ mod tests {
     }
 
     #[test]
+    fn the_renderer_accepts_exactly_the_profile_operators() {
+        use oximo_solver::ExpressionOperator as Op;
+        type Build = for<'a> fn(&Expr<'a>, &Expr<'a>) -> Expr<'a>;
+        let unary: [(UnaryOp, Build); 22] = [
+            (UnaryOp::Abs, |x, _| x.abs().into()),
+            (UnaryOp::Sqrt, |x, _| x.sqrt().into()),
+            (UnaryOp::Cbrt, |x, _| x.cbrt().into()),
+            (UnaryOp::Exp, |x, _| x.exp().into()),
+            (UnaryOp::Exp2, |x, _| x.exp2().into()),
+            (UnaryOp::Expm1, |x, _| x.expm1().into()),
+            (UnaryOp::Log, |x, _| x.log().into()),
+            (UnaryOp::Log2, |x, _| x.log2().into()),
+            (UnaryOp::Log10, |x, _| x.log10().into()),
+            (UnaryOp::Log1p, |x, _| x.log1p().into()),
+            (UnaryOp::Sin, |x, _| x.sin().into()),
+            (UnaryOp::Cos, |x, _| x.cos().into()),
+            (UnaryOp::Tan, |x, _| x.tan().into()),
+            (UnaryOp::Asin, |x, _| x.asin().into()),
+            (UnaryOp::Acos, |x, _| x.acos().into()),
+            (UnaryOp::Atan, |x, _| x.atan().into()),
+            (UnaryOp::Sinh, |x, _| x.sinh().into()),
+            (UnaryOp::Cosh, |x, _| x.cosh().into()),
+            (UnaryOp::Tanh, |x, _| x.tanh().into()),
+            (UnaryOp::Asinh, |x, _| x.asinh().into()),
+            (UnaryOp::Acosh, |x, _| x.acosh().into()),
+            (UnaryOp::Atanh, |x, _| x.atanh().into()),
+        ];
+        let binary: [(Op, Build); 3] = [
+            (Op::Atan2, |x, y| x.atan2(y).into()),
+            (Op::Min, |x, y| x.min(y).into()),
+            (Op::Max, |x, y| x.max(y).into()),
+        ];
+        let cases = unary.into_iter().map(|(op, build)| (Op::Unary(op), build)).chain(binary);
+        let profile = crate::Baron::static_profile();
+        for (operator, build) in cases {
+            let m = Model::untyped("operator");
+            variable!(m, 0.5 <= x <= 0.9);
+            variable!(m, 0.5 <= y <= 0.9);
+            let (x, y): (Expr, Expr) = (x.into(), y.into());
+            objective!(m, Min, build(&x, &y));
+            assert_eq!(
+                build_bar(&m, &BaronOptions::default()).is_ok(),
+                profile.supports_operator(operator),
+                "renderer and profile disagree on {operator}"
+            );
+        }
+    }
+
+    #[test]
     fn sin_is_rejected() {
-        let m = Model::new("trig");
+        let m = Model::untyped("trig");
         variable!(m, -1.0 <= x <= 1.0);
         objective!(m, Min, x.sin());
         let err = build_bar(&m, &BaronOptions::default()).unwrap_err();
@@ -1976,7 +2013,7 @@ mod tests {
 
     #[test]
     fn structural_extrema_are_rejected_without_automatic_reformulation() {
-        let m = Model::new("extrema");
+        let m = Model::untyped("extrema");
         variable!(m, -1.0 <= x <= 1.0);
         objective!(m, Min, x.min(-x));
         assert!(matches!(
@@ -1987,7 +2024,7 @@ mod tests {
 
     #[test]
     fn semicontinuous_is_rejected() {
-        let m = Model::new("semi");
+        let m = Model::untyped("semi");
         variable!(m, x <= 10.0, SemiCont(1.0));
         objective!(m, Min, x);
         let err = build_bar(&m, &BaronOptions::default()).unwrap_err();
@@ -1996,7 +2033,7 @@ mod tests {
 
     #[test]
     fn constant_constraint_is_rejected() {
-        let m = Model::new("constc");
+        let m = Model::untyped("constc");
         variable!(m, 0.0 <= x <= 5.0);
         // x - x folds to a constant left-hand side, which BARON would reject.
         constraint!(m, trivial, x - x <= 1.0);
@@ -2010,7 +2047,7 @@ mod tests {
 
     #[test]
     fn binary_fixed_to_one_emits_lower_bound() {
-        let m = Model::new("fix1");
+        let m = Model::untyped("fix1");
         variable!(m, b, Bin);
         m.fix(b, 1.0).unwrap();
         objective!(m, Min, b);
@@ -2023,7 +2060,7 @@ mod tests {
 
     #[test]
     fn binary_fixed_to_zero_emits_upper_bound() {
-        let m = Model::new("fix0");
+        let m = Model::untyped("fix0");
         variable!(m, b, Bin);
         m.fix(b, 0.0).unwrap();
         objective!(m, Min, b);
@@ -2035,7 +2072,7 @@ mod tests {
 
     #[test]
     fn starting_point_emitted_when_initial_set() {
-        let m = Model::new("start");
+        let m = Model::untyped("start");
         variable!(m, 0.0 <= x <= 10.0);
         m.set_initial(x, 3.5).unwrap();
         objective!(m, Min, x * x);
@@ -2245,7 +2282,7 @@ mod tests {
 
     #[test]
     fn active_native_groups_require_their_own_multiplier_evidence() {
-        let model = Model::new("native evidence groups");
+        let model = Model::untyped("native evidence groups");
         variable!(model, x);
 
         let row = constraint!(model, row, x >= 0.0);
@@ -2528,7 +2565,7 @@ The best solution found is:
 
     #[test]
     fn soc_duals_follow_emitted_ids_across_inactive_cones() {
-        let model = Model::new("sparse active SOCs");
+        let model = Model::untyped("sparse active SOCs");
 
         variable!(model, 0.0 <= x <= 10.0);
         objective!(model, Feasibility);
@@ -2598,7 +2635,7 @@ The best solution found is:
     #[test]
     fn free_row_from_infinite_bound_emits_no_equation() {
         let capacity = [f64::INFINITY, 10.0];
-        let m = Model::new("freerow");
+        let m = Model::untyped("freerow");
         variable!(m, 0.0 <= x[i in 0..2] <= 10.0);
         constraint!(m, cap[i in 0..2], x[i] <= capacity[i]);
         objective!(m, Max, x[0] + x[1]);
@@ -2614,7 +2651,7 @@ The best solution found is:
     #[cfg(feature = "benchmark-support")]
     #[test]
     fn benchmark_render_uses_equation_rows_for_ranges() {
-        let m = Model::new("benchmark-range");
+        let m = Model::untyped("benchmark-range");
         let x = m.__var("x").lb(-5.0).ub(5.0).build();
         m.__add_constraint_interval("free", x, f64::NEG_INFINITY, f64::INFINITY);
         m.__add_constraint_interval("range", x, 1.0, 3.0);

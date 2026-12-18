@@ -9,7 +9,7 @@ macro_rules! with_syntax {
 }
 
 fn main() {
-    let model = Model::new("macro_input_subscripts");
+    let model = Model::untyped("macro_input_subscripts");
     variable!(model, pair[i in 0..2, j in 0..2]);
 
     objective!(model, Min, coefficient!(data[0,,1]) * pair[0,1]);

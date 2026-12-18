@@ -66,7 +66,7 @@ fn dense_hessian(ev: &NlpEvaluator, x: &[f64], sigma: f64, lambda: &[f64]) -> Ve
 
 #[test]
 fn objective_gradient_matches_fd() {
-    let m = Model::new("grad");
+    let m = Model::untyped("grad");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     objective!(m, Min, x.sin() * y + x.powi(3) / y + 2.0 * x - 0.5 * y);
@@ -84,7 +84,7 @@ fn objective_gradient_matches_fd() {
 
 #[test]
 fn shifted_square_nonlinear_values_and_derivatives_survive_cancellation() {
-    let model = Model::new("shifted square derivatives");
+    let model = Model::untyped("shifted square derivatives");
     let shift = 100_000_000.0;
     variable!(model, shift - 2.0 <= x <= shift + 2.0);
     objective!(model, Min, (x - shift).square().ln());
@@ -121,7 +121,7 @@ fn shifted_square_nonlinear_values_and_derivatives_survive_cancellation() {
 
 #[test]
 fn constraint_jacobian_matches_fd() {
-    let m = Model::new("jac");
+    let m = Model::untyped("jac");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     objective!(m, Min, x + y);
@@ -152,7 +152,7 @@ fn constraint_jacobian_matches_fd() {
 
 #[test]
 fn zero_powers_drop_inactive_jacobian_entries_without_changing_derivatives() {
-    let m = Model::new("zero_power_support");
+    let m = Model::untyped("zero_power_support");
     variable!(m, 0.1 <= x <= 2.0);
     variable!(m, 0.1 <= y <= 2.0);
     objective!(m, Min, x.sin().powi(0) + y.sin());
@@ -193,7 +193,7 @@ fn zero_powers_drop_inactive_jacobian_entries_without_changing_derivatives() {
 #[test]
 fn hessian_exact_on_quadratic() {
     // f = 3x^2 + xy + y^2 + 2x - y, Hessian [[6, 1], [1, 2]].
-    let m = Model::new("qp");
+    let m = Model::untyped("qp");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     objective!(m, Min, 3.0 * x.powi(2) + x * y + y.powi(2) + 2.0 * x - y);
@@ -209,7 +209,7 @@ fn hessian_exact_on_quadratic() {
 
 #[test]
 fn quadratic_hessian_scatter_scales_extreme_diagonals_before_doubling() {
-    let m = Model::new("extreme quadratic Hessian scatter");
+    let m = Model::untyped("extreme quadratic Hessian scatter");
     variable!(m, -1.0 <= x <= 1.0);
     variable!(m, -1.0 <= y <= 1.0);
 
@@ -246,7 +246,7 @@ fn quadratic_hessian_scatter_scales_extreme_diagonals_before_doubling() {
 
 #[test]
 fn quadratic_hessian_scatter_matches_fd_of_lagrangian_gradient() {
-    let m = Model::new("mixed quadratic Hessian scatter");
+    let m = Model::untyped("mixed quadratic Hessian scatter");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     variable!(m, -5.0 <= z <= 5.0);
@@ -320,7 +320,7 @@ fn quadratic_hessian_scatter_matches_fd_of_lagrangian_gradient() {
 }
 
 fn lagrangian_test_model() -> Model {
-    let m = Model::new("lagr");
+    let m = Model::untyped("lagr");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     objective!(m, Min, x.sin() * y + x.powi(3));
@@ -407,7 +407,7 @@ fn repeated_evaluations_are_deterministic() {
 
 #[test]
 fn params_refresh_without_retaping() {
-    let m = Model::new("params");
+    let m = Model::untyped("params");
     variable!(m, -5.0 <= x <= 5.0);
     param!(m, p = 2.0);
     objective!(m, Min, p * x.sin());
@@ -426,7 +426,7 @@ fn params_refresh_without_retaping() {
 
 #[test]
 fn gradient_at_matches_fd() {
-    let m = Model::new("gat");
+    let m = Model::untyped("gat");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     let g = x.powi(2) * y + y.exp();
@@ -439,7 +439,7 @@ fn gradient_at_matches_fd() {
 
 #[test]
 fn feasibility_model_has_zero_objective() {
-    let m = Model::new("feas");
+    let m = Model::untyped("feas");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     constraint!(m, c, x.sin() + y.powi(2) <= 4.0);
@@ -463,7 +463,7 @@ fn feasibility_model_has_zero_objective() {
 /// Mostly-separable objective.
 #[test]
 fn separable_hessian_is_sparse_and_compressed() {
-    let m = Model::new("separable");
+    let m = Model::untyped("separable");
     variable!(m, -5.0 <= x0 <= 5.0);
     variable!(m, -5.0 <= x1 <= 5.0);
     variable!(m, -5.0 <= x2 <= 5.0);
@@ -506,7 +506,7 @@ fn separable_hessian_is_sparse_and_compressed() {
 
 #[test]
 fn try_refresh_reuses_tapes_when_structure_preserved() {
-    let m = Model::new("refresh_ok");
+    let m = Model::untyped("refresh_ok");
     variable!(m, -5.0 <= x <= 5.0);
     param!(m, p = 2.0);
     objective!(m, Min, p * x.sin());
@@ -525,7 +525,7 @@ fn try_refresh_reuses_tapes_when_structure_preserved() {
 
 #[test]
 fn selected_refresh_matches_fresh_derivatives_across_zero_crossings() {
-    let m = Model::new("selected refresh derivatives");
+    let m = Model::untyped("selected refresh derivatives");
     param!(m, p = 1.0);
     variable!(m, x);
     variable!(m, y);
@@ -576,7 +576,7 @@ fn selected_refresh_matches_fresh_derivatives_across_zero_crossings() {
 
 #[test]
 fn declined_selected_refresh_preserves_values_and_derivatives() {
-    let m = Model::new("transactional derivative refresh");
+    let m = Model::untyped("transactional derivative refresh");
     param!(m, p = 1.0);
     variable!(m, x);
     objective!(m, Min, p * x * x);
@@ -602,7 +602,7 @@ fn declined_selected_refresh_preserves_values_and_derivatives() {
 
 #[test]
 fn selected_refresh_rejects_new_hessian_entries_with_unchanged_jacobian() {
-    let m = Model::new("changed Hessian support");
+    let m = Model::untyped("changed Hessian support");
     param!(m, p = 0.0);
     variable!(m, x);
     variable!(m, y);
@@ -620,7 +620,7 @@ fn selected_refresh_rejects_new_hessian_entries_with_unchanged_jacobian() {
 
 #[test]
 fn try_refresh_declines_when_model_structure_differs() {
-    let base = Model::new("base");
+    let base = Model::untyped("base");
     variable!(base, -5.0 <= x <= 5.0);
     variable!(base, -5.0 <= y <= 5.0);
     objective!(base, Min, x.sin() * y);
@@ -629,7 +629,7 @@ fn try_refresh_declines_when_model_structure_differs() {
     let mut ev = NlpEvaluator::new(&base).unwrap();
     let jac_before = ev.jacobian_structure().to_vec();
 
-    let other = Model::new("other");
+    let other = Model::untyped("other");
     variable!(other, -5.0 <= x <= 5.0);
     variable!(other, -5.0 <= y <= 5.0);
     objective!(other, Min, x.sin() * y);
@@ -643,7 +643,7 @@ fn try_refresh_declines_when_model_structure_differs() {
 
 #[test]
 fn gradient_at_rejects_wrong_dimension() {
-    let m = Model::new("gat_dim");
+    let m = Model::untyped("gat_dim");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     let g = x.powi(2) + y.exp();
@@ -659,7 +659,7 @@ fn gradient_at_rejects_wrong_dimension() {
 /// forward-over-reverse Hessian entry points.
 #[test]
 fn smooth_unary_gradients_and_hessians_match_analytic() {
-    let m = Model::new("smooth_unary");
+    let m = Model::untyped("smooth_unary");
     variable!(m, -5.0 <= x <= 5.0);
     let point: f64 = 0.5;
 
@@ -788,7 +788,7 @@ fn smooth_unary_gradients_and_hessians_match_analytic() {
 
 #[test]
 fn atan2_and_branch_derivatives_match_away_from_kinks() {
-    let m = Model::new("branches");
+    let m = Model::untyped("branches");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
 
@@ -833,7 +833,7 @@ fn atan2_and_branch_derivatives_match_away_from_kinks() {
 #[test]
 fn parallel_hessian_matches_fd() {
     let n = 20usize;
-    let m = Model::new("par_hess");
+    let m = Model::untyped("par_hess");
     variable!(m, -1.0 <= x[i in 0..n] <= 1.0);
     objective!(m, Min, sum!(x[i] for i in 0..n).sin());
 
@@ -865,7 +865,7 @@ fn parallel_constraints_and_jacobian_match_analytic() {
     let run = || {
         let n = 70usize;
         let depth = 128;
-        let m = Model::new("par_con");
+        let m = Model::untyped("par_con");
         variable!(m, -2.0 <= x[i in 0..n] <= 2.0);
         for i in 0..n {
             let mut expr = x[i].sin();
@@ -926,7 +926,7 @@ fn parallel_constraints_and_jacobian_match_analytic() {
 #[test]
 fn hub_objective_star_compresses_seeds() {
     let n = 7usize;
-    let m = Model::new("hub");
+    let m = Model::untyped("hub");
     variable!(m, -1.0 <= x[i in 0..n] <= 1.0);
     objective!(m, Min, x[0] * sum!(x[i].sin() for i in 1..n));
 

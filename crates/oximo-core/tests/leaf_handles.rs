@@ -7,7 +7,7 @@ fn copies<T: Copy>(value: T) -> (T, T) {
 
 #[test]
 fn scalar_and_indexed_leaves_copy_without_allocating_nodes() {
-    let m = Model::new("copy leaves");
+    let m = Model::untyped("copy leaves");
     variable!(m, x);
     param!(m, p = 2.0);
     variable!(m, z[i in 0..3, j in 0..2]);
@@ -37,7 +37,7 @@ fn scalar_and_indexed_leaves_copy_without_allocating_nodes() {
 
 #[test]
 fn sparse_filtered_and_named_entries_are_copy_handles() {
-    let m = Model::new("sparse leaves");
+    let m = Model::untyped("sparse leaves");
     let names = Set::strings(["a", "b"]);
     variable!(m, named[k in names]);
     variable!(m, filtered[i in 0..4 if i % 2 == 0]);
@@ -65,7 +65,7 @@ fn sparse_filtered_and_named_entries_are_copy_handles() {
 
 #[test]
 fn arithmetic_and_sums_return_computed_degrees() {
-    let m = Model::new("computed expressions");
+    let m = Model::untyped("computed expressions");
     variable!(m, x[i in 0..3]);
     param!(m, p = 2.0);
     let _: Expr<'_, Affine> = x[0] + 1.0;
@@ -86,7 +86,7 @@ fn arithmetic_and_sums_return_computed_degrees() {
 
 #[test]
 fn copied_leaves_preserve_unique_quadratic_accumulation_and_model_checks() {
-    let m = Model::new("unique quadratic");
+    let m = Model::untyped("unique quadratic");
     variable!(m, x);
     let (first, second) = copies(x);
     let quadratic = first * second;
@@ -101,13 +101,13 @@ fn copied_leaves_preserve_unique_quadratic_accumulation_and_model_checks() {
     assert!(matches!(m.arena().get(alias.id()), ExprNode::Quadratic(_)));
     assert_eq!(extract_quadratic(&m.arena(), alias.id()).unwrap().linear().len(), 1);
 
-    let other = Model::new("foreign");
+    let other = Model::untyped("foreign");
     assert!(other.fix(x, 1.0).is_err());
 }
 
 #[test]
 fn matrix_leaves_copy_and_trace_produces_an_affine_expression() {
-    let m = Model::new("matrix leaves");
+    let m = Model::untyped("matrix leaves");
     let matrix = m.add_symmetric_variable("X", 2);
     let entry = matrix[(0, 1)];
     let _ = copies(entry);

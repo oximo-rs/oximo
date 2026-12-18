@@ -1,0 +1,34 @@
+error[E0277]: `AffineOnly` cannot solve the rows of this range constraint
+  --> tests/ui/target_fail/typed_range_quadratic_bound.rs:11:5
+   |
+11 |     constraint!(m, band, 0.0 <= x <= y * y);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ a row this range registers has no route on the target
+   |
+help: the trait `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Quadratic>, oximo_core::LessThan>` is not implemented for `AffineOnly`
+  --> tests/ui/target_fail/../common/affine_only.rs
+   |
+   | pub enum AffineOnly {}
+   | ^^^^^^^^^^^^^^^^^^^
+   = note: constant bounds on an affine middle register one `Interval` row; other ranges register `GreaterThan` and `LessThan` rows
+help: `AffineOnly` implements trait `oximo_core::Supports<F, S>`
+  --> tests/ui/target_fail/../common/affine_only.rs
+   |
+   | impl Supports<ScalarFunctionData<Affine>, LessThan> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::LessThan>`
+...
+   | impl Supports<ScalarFunctionData<Affine>, GreaterThan> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::GreaterThan>`
+...
+   | impl Supports<ScalarFunctionData<Affine>, Interval> for AffineOnly {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `oximo_core::Supports<oximo_core::ScalarFunctionData<oximo_core::Affine>, oximo_core::Interval>`
+   = note: required for `AffineOnly` to implement `SupportsRange<'_, oximo_expr::degree::VariableDegree, f64, Expr<'_, oximo_core::Quadratic>, ModelRange, (ConstantRhs, ExpressionRhs)>`
+note: required by a bound in `oximo_core::Model::<T>::__add_range`
+  --> src/model/typed.rs
+   |
+   | impl<T: Target> Model<T> {
+...
+   |     pub fn __add_range<'a, B1, B2, D: FunctionDegree, E: ExprInput<'a, Degree = D>>(
+...
+   |         T: crate::target::SupportsRange<'a, D, B1, B2>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_range`
+   = note: this error originates in the macro `constraint` (in Nightly builds, run with -Z macro-backtrace for more info)

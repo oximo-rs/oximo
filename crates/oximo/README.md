@@ -34,7 +34,7 @@ use oximo::solvers::Highs;
 
 let demand = [4.0, 6.0, 5.0];
 
-let m = Model::new("production");
+let m = Model::<Highs>::new("production");
 variable!(m, production[p in 0..2, t in 0..3] >= 0.0);
 constraint!(m, meet[t in 0..3],
     sum!(production[p, t] for p in 0..2) >= demand[t]);

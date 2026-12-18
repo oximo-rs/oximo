@@ -11,7 +11,7 @@ use oximo::solvers::Clarabel;
 #[test]
 fn lp_round_trip() {
     // max 3x + 2y  s.t.  x + y <= 4, 0 <= x, y <= 3. Optimum 11 at (3, 1).
-    let m = Model::new("lp");
+    let m = Model::<Clarabel>::new("lp");
     variable!(m, 0.0 <= x <= 3.0);
     variable!(m, 0.0 <= y <= 3.0);
     constraint!(m, cap, x + y <= 4.0);
@@ -25,14 +25,15 @@ fn lp_round_trip() {
 #[test]
 fn socp_round_trip() {
     // min x + y  s.t.  ||(x, y)||_2 <= 1. Optimum -sqrt(2).
-    let m = Model::new("socp");
+    let m = Model::<Clarabel>::new("socp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
     m.fix(t, 1.0).unwrap();
     soc_constraint!(m, disk, [x, y] <= t);
     objective!(m, Min, x + y);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let res = Clarabel.solve(&m, &ClarabelOptions::default()).expect("solve");
     assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -40,16 +41,17 @@ fn socp_round_trip() {
 }
 
 #[test]
-fn milp_is_rejected_with_kind() {
-    let m = Model::new("milp");
+fn milp_is_rejected_by_integer_pair() {
+    // Untyped on purpose: a `Model<Clarabel>` would reject `Int` at compile time.
+    let m = Model::untyped("milp");
     variable!(m, 0.0 <= x <= 5.0, Int);
     objective!(m, Min, x);
     let err = Clarabel.solve(&m, &ClarabelOptions::default()).unwrap_err();
     assert!(
         matches!(&err, SolverError::IncompatibleModel(report)
         if report.errors.iter().any(|diagnostic|
-            matches!(diagnostic.requirement, Requirement::Combination(features)
-                if features.kind == ModelKind::MILP))),
+            diagnostic.requirement
+                == Requirement::pair::<oximo::core::SingleVariable, oximo::core::Integer>())),
         "{err}"
     );
 }
@@ -57,10 +59,10 @@ fn milp_is_rejected_with_kind() {
 // Rotated second-order cones: `||w||^2 <= 2 u v`, `u, v >= 0`.
 
 #[expect(clippy::many_single_char_names)]
-fn rotated_model(explicit: bool) -> (Model, Option<RotatedSocConstraintHandle>) {
+fn rotated_model(explicit: bool) -> (Model<Clarabel>, Option<RotatedSocConstraintHandle>) {
     // min u + v  s.t.  x^2 + y^2 <= 2 u v, x = y = 1.
     // Optimum 2 at u = v = 1.
-    let m = Model::new("rsocp");
+    let m = Model::<Clarabel>::new("rsocp");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -80,7 +82,8 @@ fn rotated_model(explicit: bool) -> (Model, Option<RotatedSocConstraintHandle>) 
 #[test]
 fn rotated_soc_explicit_round_trip_with_vector_dual() {
     let (m, handle) = rotated_model(true);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
     let res = Clarabel.solve(&m, &ClarabelOptions::default()).expect("solve");
     assert_eq!(res.termination, TerminationStatus::Optimal);
     assert!((res.objective().unwrap() - 2.0).abs() < 1e-6);
@@ -94,7 +97,8 @@ fn rotated_soc_explicit_round_trip_with_vector_dual() {
 #[test]
 fn rotated_soc_detected_from_quadratic_matches_explicit() {
     let (m, _) = rotated_model(false);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
     let res = Clarabel.solve(&m, &ClarabelOptions::default()).expect("solve");
     assert_eq!(res.termination, TerminationStatus::Optimal);
     assert!((res.objective().unwrap() - 2.0).abs() < 1e-6);
@@ -103,7 +107,7 @@ fn rotated_soc_detected_from_quadratic_matches_explicit() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn ge_rotated_soc_detected_matches_le_form() {
-    let m = Model::new("rsocp ge");
+    let m = Model::<Clarabel>::new("rsocp ge");
     variable!(m, x);
     variable!(m, y);
     variable!(m, u >= 0.0);
@@ -112,7 +116,8 @@ fn ge_rotated_soc_detected_matches_le_form() {
     m.fix(y, 1.0).unwrap();
     constraint!(m, r, 2.0 * u * v >= x * x + y * y);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let res = Clarabel.solve(&m, &ClarabelOptions::default()).expect("solve");
     assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -121,7 +126,7 @@ fn ge_rotated_soc_detected_matches_le_form() {
 
 #[test]
 fn ge_standard_soc_detected_matches_le_form() {
-    let m = Model::new("socp ge");
+    let m = Model::<Clarabel>::new("socp ge");
     variable!(m, x);
     variable!(m, y);
     variable!(m, t >= 0.0);
@@ -129,7 +134,8 @@ fn ge_standard_soc_detected_matches_le_form() {
     m.fix(y, 4.0).unwrap();
     constraint!(m, c, t * t >= x * x + y * y);
     objective!(m, Min, t);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let res = Clarabel.solve(&m, &ClarabelOptions::default()).expect("solve");
     assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -139,7 +145,7 @@ fn ge_standard_soc_detected_matches_le_form() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_soc_persistent_resolve_after_parameter_change() {
-    let m = Model::new("rsocp param");
+    let m = Model::<Clarabel>::new("rsocp param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -159,7 +165,7 @@ fn rotated_soc_persistent_resolve_after_parameter_change() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_detected_persistent_after_parameter_change() {
-    let m = Model::new("rsocp detected param");
+    let m = Model::<Clarabel>::new("rsocp detected param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -167,7 +173,8 @@ fn rotated_detected_persistent_after_parameter_change() {
     m.fix(x, 1.0).unwrap();
     constraint!(m, r, p * x * x <= 2.0 * u * v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let mut solver = Clarabel.persistent();
     let first = solver.solve(&m, &ClarabelOptions::default()).expect("solve");
@@ -180,7 +187,7 @@ fn rotated_detected_persistent_after_parameter_change() {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn ge_rotated_detected_persistent_after_parameter_change() {
-    let m = Model::new("rsocp detected ge param");
+    let m = Model::<Clarabel>::new("rsocp detected ge param");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -188,7 +195,8 @@ fn ge_rotated_detected_persistent_after_parameter_change() {
     m.fix(x, 1.0).unwrap();
     constraint!(m, r, 2.0 * u * v >= p * x * x);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let mut solver = Clarabel.persistent();
     let first = solver.solve(&m, &ClarabelOptions::default()).expect("solve");
@@ -200,14 +208,15 @@ fn ge_rotated_detected_persistent_after_parameter_change() {
 
 #[test]
 fn rotated_detected_persistent_after_bound_change() {
-    let m = Model::new("rsocp detected bound");
+    let m = Model::<Clarabel>::new("rsocp detected bound");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
     m.fix(x, 1.0).unwrap();
     constraint!(m, r, 2.0 * x * x <= 2.0 * u * v);
     objective!(m, Min, u + v);
-    assert_eq!(m.kind(), ModelKind::SOCP);
+    assert!(m.signature().is_second_order_conic());
+    assert!(!m.signature().has_discrete_variables());
 
     let mut solver = Clarabel.persistent();
     let first = solver.solve(&m, &ClarabelOptions::default()).expect("solve");
@@ -224,7 +233,7 @@ fn close_to(a: f64, b: f64) {
 #[test]
 #[expect(clippy::many_single_char_names)]
 fn rotated_explicit_cone_with_affine_heads_and_mixed_storage() {
-    let m = Model::new("rsocp affine heads");
+    let m = Model::<Clarabel>::new("rsocp affine heads");
     variable!(m, x);
     variable!(m, u >= 0.0);
     variable!(m, v >= 0.0);
@@ -248,7 +257,7 @@ fn rotated_explicit_cone_with_affine_heads_and_mixed_storage() {
 #[test]
 fn rotated_soc_with_constant_head() {
     // min t  s.t.  x^2 <= 2 t * 1, x = 3  =>  t = 4.5.
-    let m = Model::new("rsoc_constant_head");
+    let m = Model::<Clarabel>::new("rsoc_constant_head");
     variable!(m, x);
     variable!(m, t);
     m.fix(x, 3.0).unwrap();

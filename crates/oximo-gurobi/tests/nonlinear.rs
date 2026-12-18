@@ -12,7 +12,7 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 fn general_constraints_and_smooth_terms_solve_in_both_operand_orders() {
     for kind in 0..3 {
         for reversed in [false, true] {
-            let m = Model::new("general_argument_order");
+            let m = Model::untyped("general_argument_order");
             variable!(m, x, lb = 1.0, ub = 1.0);
             let zero = 0.0 * x;
             let general = match kind {
@@ -38,7 +38,7 @@ fn assert_solved(r: &oximo_solver::SolverResult) {
 fn qp_min_sum_of_squares() {
     // min x^2 + y^2 s.t. x + y >= 1.
     // Optimum at x = y = 0.5, objective = 0.5.
-    let m = Model::new("qp");
+    let m = Model::untyped("qp");
     variable!(m, -10.0 <= x <= 10.0);
     variable!(m, -10.0 <= y <= 10.0);
     constraint!(m, c, x + y >= 1.0);
@@ -54,7 +54,7 @@ fn qp_min_sum_of_squares() {
 fn nlp_with_sin_objective() {
     // min (x - 1)^2 + 0.1 * sin(x)^2 over x in [-3, 3].
     // Local minimum near x = 1, objective near 0.
-    let m = Model::new("nlp_sin");
+    let m = Model::untyped("nlp_sin");
     variable!(m, -3.0 <= x <= 3.0);
     m.set_initial(x, 0.5).unwrap();
     objective!(m, Min, (x - 1.0).powi(2) + 0.1 * x.sin().powi(2));
@@ -68,7 +68,7 @@ fn nlp_with_sin_objective() {
 #[test]
 fn nlp_with_abs_objective() {
     // min |x - 2| over x in [-10, 10]. Optimum at x = 2, objective = 0.
-    let m = Model::new("nlp_abs");
+    let m = Model::untyped("nlp_abs");
     variable!(m, -10.0 <= x <= 10.0);
     m.set_initial(x, 0.5).unwrap();
     objective!(m, Min, (x - 2.0).abs());
@@ -85,7 +85,7 @@ fn nlp_with_abs_objective() {
 fn minlp_binary_with_log() {
     // Binary b, continuous x in [0.1, 10]. Min (x - 1)^2 + b * log(1 + x).
     // Optimal: b = 0, x = 1, objective = 0.
-    let m = Model::new("minlp_log");
+    let m = Model::untyped("minlp_log");
     variable!(m, b, Bin);
     variable!(m, 0.1 <= x <= 10.0);
     m.set_initial(x, 0.5).unwrap();
@@ -102,7 +102,7 @@ fn minlp_binary_with_log() {
 #[test]
 fn div_by_linear_denominator() {
     // x / (y + z) == 3, with x = 12 and z = 1 fixed -> y + 1 = 4 -> y = 3.
-    let m = Model::new("div_linear");
+    let m = Model::untyped("div_linear");
     variable!(m, x);
     m.fix(x, 12.0).unwrap();
     variable!(m, 0.1 <= y <= 100.0);
@@ -122,7 +122,7 @@ fn div_by_negative_denominator() {
     // x / d == -3, with x = 12 fixed and d in [-100, -0.1] -> d = -4.
     // A `pow(den, -1)` lowering could not represent a negative denominator,
     // the bilinear `d * recip == 1` pin can.
-    let m = Model::new("div_negative");
+    let m = Model::untyped("div_negative");
     variable!(m, x);
     m.fix(x, 12.0).unwrap();
     variable!(m, -100.0 <= d <= -0.1);
@@ -139,7 +139,7 @@ fn div_by_negative_denominator() {
 fn div_constant_numerator() {
     // 6 / d == 2 -> d = 3. Exercises the constant-numerator fold (`6 * recip`,
     // which stays linear in `recip` rather than materializing a product).
-    let m = Model::new("div_const_num");
+    let m = Model::untyped("div_const_num");
     variable!(m, 0.1 <= d <= 100.0);
     constraint!(m, c, 6.0 / d == 2.0);
     objective!(m, Min, d);
@@ -155,7 +155,7 @@ fn div_by_quadratic_denominator() {
     // x / (x * y) == 0.5 reduces to 1 / y == 0.5 -> y = 2 for any nonzero x.
     // The quadratic denominator is first materialized into an aux variable so
     // the reciprocal pin stays bilinear rather than cubic.
-    let m = Model::new("div_quadratic");
+    let m = Model::untyped("div_quadratic");
     variable!(m, 1.0 <= x <= 10.0);
     variable!(m, 0.1 <= y <= 10.0);
     constraint!(m, c, x / (x * y) == 0.5);
@@ -171,7 +171,7 @@ fn div_by_quadratic_denominator() {
 fn div_by_zero_constant_errors() {
     // An expression denominator can be zero at runtime. Keep this backend
     // regression separate from the scalar operator's construction-time check.
-    let m = Model::new("div_zero");
+    let m = Model::untyped("div_zero");
     variable!(m, 0.0 <= x <= 10.0);
     objective!(m, Min, x / m.__constant(0.0));
 
@@ -181,7 +181,7 @@ fn div_by_zero_constant_errors() {
 
 #[test]
 fn nonlinear_iis_maps_generated_abs_definition() {
-    let m = Model::new("nl_iis_abs");
+    let m = Model::untyped("nl_iis_abs");
     variable!(m, x);
     let conflict = constraint!(m, impossible, x.abs() <= -1.0);
     objective!(m, Min, x);
@@ -192,7 +192,7 @@ fn nonlinear_iis_maps_generated_abs_definition() {
 
 #[test]
 fn unsupported_operator_errors_before_environment_or_optimize() {
-    let m = Model::new("unsupported_asin");
+    let m = Model::untyped("unsupported_asin");
     variable!(m, -0.5 <= x <= 0.5);
     objective!(m, Min, x.asin());
     let error = Gurobi.solve(&m, &GurobiOptions::default()).unwrap_err();
@@ -207,7 +207,7 @@ fn newly_supported_native_unary_operators_solve_at_fixed_point() {
 
     macro_rules! check_unary {
         ($method:ident, $expected:expr) => {{
-            let m = Model::new(concat!("native_", stringify!($method)));
+            let m = Model::untyped(concat!("native_", stringify!($method)));
             variable!(m, -5.0 <= x <= 5.0);
             m.fix(x, point).unwrap();
             objective!(m, Min, x.$method());
@@ -236,7 +236,7 @@ fn newly_supported_native_unary_operators_solve_at_fixed_point() {
 
 #[test]
 fn nested_min_max_use_native_general_constraints() {
-    let m = Model::new("nested_extrema");
+    let m = Model::untyped("nested_extrema");
     variable!(m, -5.0 <= x <= 5.0);
     variable!(m, -5.0 <= y <= 5.0);
     m.fix(x, -2.0).unwrap();
@@ -253,7 +253,7 @@ fn deep_deferred_sum_inside_exp_translates_on_small_stack() {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let m = Model::new("deep_deferred_sum");
+            let m = Model::untyped("deep_deferred_sum");
             variable!(m, x[i in 0..4096], lb = 0.0, ub = 0.0);
             let sum = (0..4096)
                 .map(|i| oximo_expr::Expr::<oximo_expr::Affine>::from(x[i]))

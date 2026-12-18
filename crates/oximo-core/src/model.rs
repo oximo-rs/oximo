@@ -1,12 +1,12 @@
-mod classify;
 mod constraints;
 mod dependencies;
 mod indexed;
 mod lineage;
 mod semantic;
+mod signature;
+mod typed;
 mod variables;
 
-pub use classify::ModelKind;
 #[cfg(feature = "gdp")]
 pub(crate) use constraints::PendingSoc;
 pub use constraints::{ConstraintRef, ModelConstraints};
@@ -14,6 +14,8 @@ pub use dependencies::{ModelParameterSnapshot, ParameterDependencies, ParameterT
 pub use indexed::{IndexedVarBuilder, display_index_key};
 pub use lineage::ModelPrefix;
 pub use semantic::SemanticConstraints;
+pub use signature::ModelSignature;
+pub use typed::{Model, RetargetError};
 
 #[cfg(feature = "benchmark-support")]
 #[doc(hidden)]
@@ -100,16 +102,20 @@ fn validate_batch_names<'a>(
     }
 }
 
-/// The optimization model. Owns the expression arena, variable/parameter
-/// registries, constraints, and (optional) objective.
+/// The untyped contents of a [`Model`]: the expression arena, variable and
+/// parameter registries, constraints, and optional objective.
 ///
-/// `Model` uses interior mutability so the builder API can take `&self`
-/// references.
+/// Exists only inside `Model<T>`, which dereferences to it. Provides read,
+/// query, parameter-setting, and activity methods. Methods that add or rewrite
+/// function-in-set pairs, including modeling macros, require `Model<T>` to
+/// prevent adding pairs unsupported by its target through `Deref`.
+/// Backends operate on `&ModelCore`.
 ///
-/// Registries use `RefCell`s. The expression arena uses synchronized interior
-/// mutability and isolated worker forks while large indexed families are
-/// prepared in parallel.
-pub struct Model {
+/// Uses interior mutability to support builder methods taking `&self`.
+/// Registries use `RefCell`, while the expression arena supports synchronized
+/// access and isolated worker forks for parallel preparation of large indexed
+/// families.
+pub struct ModelCore {
     #[cfg(feature = "gdp")]
     pub(crate) gdp: RefCell<crate::gdp::GdpData>,
     pub name: SmolStr,
@@ -135,18 +141,19 @@ pub struct Model {
     pub(crate) indicator_constraints: SharedCell<Vec<IndicatorConstraint>>,
     pub(crate) sos_reformulations: LazySharedCell<Vec<SosReformulationArtifacts>>,
     pub(crate) indicator_reformulations: LazySharedCell<Vec<IndicatorReformulationArtifacts>>,
+    pub(crate) reformulated_sources: LazySharedCell<FxHashSet<crate::SemanticConstraintId>>,
     pub(crate) semantic_objective: LazySharedCell<Option<crate::objective::SemanticObjective>>,
     pub(crate) objective: SharedCell<Option<Objective>>,
     objective_declared: Cell<bool>,
     objective_signature: Cell<Option<semantic::storage::ScalarKind>>,
-    cached_kind: Cell<Option<ModelKind>>,
-    cached_kind_parameter_revision: Cell<u64>,
+    cached_signature: Cell<Option<ModelSignature>>,
+    cached_signature_parameter_revision: Cell<u64>,
     /// Monotonic counter for auto-naming anonymous constraints registered via
     /// the `constraint!` macro.
     auto_seq: Cell<u32>,
 }
 
-impl std::fmt::Debug for Model {
+impl std::fmt::Debug for ModelCore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Model");
         debug
@@ -177,7 +184,7 @@ impl std::fmt::Debug for Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Capture mutations relevant to persistent solver preparation.
     #[doc(hidden)]
     pub fn __update_key(&self) -> ModelUpdateKey {
@@ -290,12 +297,15 @@ impl Model {
             indicator_constraints: self.indicator_constraints.clone(),
             sos_reformulations: self.sos_reformulations.clone(),
             indicator_reformulations: self.indicator_reformulations.clone(),
+            reformulated_sources: self.reformulated_sources.clone(),
             semantic_objective: LazySharedCell::default(),
             objective: SharedCell::new(self.objective.borrow().clone()),
             objective_declared: Cell::new(self.objective_declared.get()),
             objective_signature: Cell::new(self.objective_signature.get()),
-            cached_kind: Cell::new(self.cached_kind.get()),
-            cached_kind_parameter_revision: Cell::new(self.cached_kind_parameter_revision.get()),
+            cached_signature: Cell::new(self.cached_signature.get()),
+            cached_signature_parameter_revision: Cell::new(
+                self.cached_signature_parameter_revision.get(),
+            ),
             auto_seq: Cell::new(self.auto_seq.get()),
         };
 
@@ -327,7 +337,7 @@ impl Model {
         cloned
     }
 
-    pub fn new(name: impl Into<SmolStr>) -> Self {
+    pub(crate) fn new(name: impl Into<SmolStr>) -> Self {
         Self {
             name: name.into(),
             #[cfg(feature = "gdp")]
@@ -351,12 +361,13 @@ impl Model {
             indicator_constraints: SharedCell::new(Vec::new()),
             sos_reformulations: LazySharedCell::default(),
             indicator_reformulations: LazySharedCell::default(),
+            reformulated_sources: LazySharedCell::default(),
             semantic_objective: LazySharedCell::default(),
             objective: SharedCell::new(None),
             objective_declared: Cell::new(false),
             objective_signature: Cell::new(None),
-            cached_kind: Cell::new(None),
-            cached_kind_parameter_revision: Cell::new(0),
+            cached_signature: Cell::new(None),
+            cached_signature_parameter_revision: Cell::new(0),
             auto_seq: Cell::new(0),
         }
     }
@@ -434,28 +445,32 @@ impl Model {
     /// Macro-facing entry point backing `objective!(m, Min, ..)`. Not part of the
     /// stable public API.
     #[doc(hidden)]
-    pub fn __minimize<'a>(&'a self, expr: impl crate::objective::IntoObjectiveExpression<'a>) {
+    pub(crate) fn __core_minimize<'a>(
+        &'a self,
+        expr: impl crate::objective::IntoObjectiveExpression<'a>,
+    ) {
         self.set_objective(expr, ObjectiveSense::Minimize);
     }
 
     /// Macro-facing entry point backing `objective!(m, Max, ..)`. Not part of the
     /// stable public API.
     #[doc(hidden)]
-    pub fn __maximize<'a>(&'a self, expr: impl crate::objective::IntoObjectiveExpression<'a>) {
+    pub(crate) fn __core_maximize<'a>(
+        &'a self,
+        expr: impl crate::objective::IntoObjectiveExpression<'a>,
+    ) {
         self.set_objective(expr, ObjectiveSense::Maximize);
     }
 
-    /// Macro-facing entry point backing `objective!(m, Feasibility)`. Declares
-    /// the model a feasibility problem (no objective to optimize), clearing any
-    /// previously set objective. Not part of the stable public API.
-    #[doc(hidden)]
-    pub fn __feasibility(&self) {
+    /// Declare the model a feasibility problem (no objective to optimize),
+    /// clearing any previously set objective. Backs `Model::__feasibility`.
+    pub(crate) fn __core_feasibility(&self) {
         self.objective.assert_mutable();
         self.semantic_objective.clear();
         self.objective_signature.set(None);
         *self.objective.borrow_mut() = None;
         self.objective_declared.set(true);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
     }
 
     fn set_objective<'a, E: crate::objective::IntoObjectiveExpression<'a>>(
@@ -475,7 +490,7 @@ impl Model {
         self.objective_signature.set(semantic::storage::ScalarKind::of(&function));
         *self.objective.borrow_mut() = Some(Objective { expr: expr_id, sense });
         self.objective_declared.set(true);
-        self.cached_kind.set(None);
+        self.invalidate_signature();
     }
 
     /// Whether feasibility was declared explicitly via `objective!(m, Feasibility)`,
@@ -509,7 +524,7 @@ impl Model {
     }
 }
 
-impl Model {
+impl ModelCore {
     /// Inspect the original objective function and direction.
     pub fn semantic_objective(&self) -> Ref<'_, Option<crate::objective::SemanticObjective>> {
         self.semantic_objective.borrow_or_init(|| {
@@ -521,11 +536,13 @@ impl Model {
         })
     }
 
-    pub fn minimize<F: crate::objective::ObjectiveFunction>(&self, function: F) {
+    #[doc(hidden)]
+    pub(crate) fn __untyped_minimize<F: crate::objective::ObjectiveFunction>(&self, function: F) {
         self.set_semantic_objective(function, ObjectiveSense::Minimize);
     }
 
-    pub fn maximize<F: crate::objective::ObjectiveFunction>(&self, function: F) {
+    #[doc(hidden)]
+    pub(crate) fn __untyped_maximize<F: crate::objective::ObjectiveFunction>(&self, function: F) {
         self.set_semantic_objective(function, ObjectiveSense::Maximize);
     }
 
@@ -560,11 +577,11 @@ impl Model {
         self.objective_signature.set(kind);
         *self.objective.borrow_mut() = Some(view);
         self.objective_declared.set(true);
-        self.invalidate_kind();
+        self.invalidate_signature();
     }
 }
 
-impl Model {
+impl ModelCore {
     pub(crate) fn constraint_names(&self) -> semantic::NamesRef<'_, ConstraintId> {
         semantic::NamesRef::new(self.semantic_names.borrow())
     }

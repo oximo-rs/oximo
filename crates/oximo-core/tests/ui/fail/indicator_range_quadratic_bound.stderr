@@ -1,0 +1,17 @@
+error[E0271]: type mismatch resolving `<Expr<'_, Quadratic> as IntoRhs<'_, Affine>>::Degree == Affine`
+ --> tests/ui/fail/indicator_range_quadratic_bound.rs:7:57
+  |
+7 |     indicator_constraint!(m, bad, b == 1 => 0.0 <= x <= y.square());
+  |     ----------------------------------------------------^^^^^^^^^^-
+  |     |                                                   |
+  |     |                                                   expected `Affine`, found `Quadratic`
+  |     required by a bound introduced by this call
+  |
+  = note: required for `Expr<'_, oximo_core::Quadratic>` to implement `AffineRhs<'_>`
+note: required by a bound in `oximo_core::Model::<T>::__add_indicator_range`
+ --> src/model/typed.rs
+  |
+  | impl<T: Target> Model<T> {
+...
+  |     pub fn __add_indicator_range<'a, B1: AffineRhs<'a>, B2: AffineRhs<'a>>(
+  |                                                             ^^^^^^^^^^^^^ required by this bound in `Model::<T>::__add_indicator_range`

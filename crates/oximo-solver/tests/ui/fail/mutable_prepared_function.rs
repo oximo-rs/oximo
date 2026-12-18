@@ -30,7 +30,7 @@ impl SemanticFunction for MutableFunction {
 impl FunctionInSet<LessThan> for MutableFunction {}
 
 fn main() {
-    let model = Model::new("mutable root");
+    let model = Model::untyped("mutable root");
     variable!(model, x);
     let function = MutableFunction { model: model.id(), root: Arc::new(AtomicU32::new(x.id().0)) };
     let context = TranslationContext::new(&model).unwrap();

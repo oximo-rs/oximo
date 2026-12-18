@@ -6,7 +6,7 @@ use oximo_gdp::prelude::*;
 use std::hint::black_box;
 
 fn build(groups: usize, depth: usize) -> Model {
-    let model = Model::new("hierarchy benchmark");
+    let model = Model::untyped("hierarchy benchmark");
     for group in 0..groups {
         let x = model.__var(format!("x{group}")).bounds(0.0, 10.0).build();
         let root = model.add_boolean(format!("root{group}"));

@@ -1,0 +1,7 @@
+error[E0271]: type mismatch resolving `<Sos2 as SosKind>::Set == Sos1`
+  --> tests/ui/target_fail/typed_sos2_on_sos1_target.rs:15:5
+   |
+15 |     sos_constraint!(m, pair, SOS2, [(a, 1.0), (b, 2.0)]);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Sos1`, found `Sos2`
+   |
+   = note: this error originates in the macro `sos_constraint` (in Nightly builds, run with -Z macro-backtrace for more info)

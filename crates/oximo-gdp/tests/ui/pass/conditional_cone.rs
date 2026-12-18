@@ -1,7 +1,7 @@
 use oximo_gdp::prelude::*;
 
 fn main() {
-    let m = Model::new("conditional cone");
+    let m = Model::untyped("conditional cone");
     variable!(m, x);
     variable!(m, t);
     variable!(m, y[i in 0..2]);

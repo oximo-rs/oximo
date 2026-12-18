@@ -1,7 +1,7 @@
 use oximo_gdp::prelude::*;
 
 fn main() {
-    let m = Model::new("indexed parents");
+    let m = Model::untyped("indexed parents");
     boolean_variable!(m, p[i in 0..2, j in 0..2]);
     boolean_variable!(m, a[i in 0..2, j in 0..2]);
     boolean_variable!(m, b[i in 0..2, j in 0..2]);
@@ -22,7 +22,7 @@ fn main() {
     assert_eq!(m.gdp().disjunctions[2].name, "p[0,1]::_gdp0");
     m.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
 
-    let m = Model::new("single index parents");
+    let m = Model::untyped("single index parents");
     boolean_variable!(m, p[i in 0..2]);
     boolean_variable!(m, a[i in 0..2]);
     boolean_variable!(m, b[i in 0..2]);

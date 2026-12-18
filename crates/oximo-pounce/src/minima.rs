@@ -1,11 +1,11 @@
 //! Multiple local optima through POUNCE's shared search driver.
 
+use oximo_core::ModelCore;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use oximo_core::Model;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::reconstruct::{ObjectiveTransform, finalize_result, project_owned_primal};
 use oximo_solver::{DualStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus};
@@ -61,29 +61,18 @@ struct SearchResult {
     raw_log: Option<String>,
 }
 
+/// Search a model that passed the profile and route checks with `prepared`.
 pub(crate) fn solve(
-    model: &Model,
+    model: &ModelCore,
+    prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
     search: &PounceMinimaOptions,
 ) -> Result<SolverResult, SolverError> {
     let started = Instant::now();
-
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-
-    translate::reject_semi_domains(model)?;
-    validate_route(opts)?;
-
-    let prepared = LoweringContext::new(model)?;
-    let prep = translate::setup_prepared(&prepared, opts)?;
+    let prep = translate::setup_prepared(prepared, opts)?;
     let empty = SolverResult {
         parameters: prepared.arena().parameter_snapshot(),
-        solver_name: Some("pounce".into()),
+        solver_name: Some(crate::Pounce::NAME.into()),
         ..SolverResult::for_model(model)
     };
 
@@ -96,9 +85,9 @@ pub(crate) fn solve(
     }
 
     #[cfg(feature = "enzyme")]
-    let oracle = backend::build_prepared(model, &prepared)?;
+    let oracle = backend::build_prepared(model, prepared)?;
     #[cfg(not(feature = "enzyme"))]
-    let oracle = backend::build_prepared(model, &prepared);
+    let oracle = backend::build_prepared(model, prepared);
 
     let exact_hessian = oracle.borrow().has_exact_hessian();
     let local_exact_hessian = exact_hessian
@@ -219,7 +208,7 @@ impl SearchResult {
     fn into_solver_result(
         self,
         prep: &translate::Prepared,
-        model: &Model,
+        model: &ModelCore,
         empty: SolverResult,
     ) -> SolverResult {
         let mut minima = self.minima.into_iter();
@@ -354,7 +343,7 @@ fn has_recovered_duals(minimum: &Minimum, prep: &translate::Prepared) -> bool {
 fn assemble_minimum(
     minimum: Minimum,
     prep: &translate::Prepared,
-    model: &Model,
+    model: &ModelCore,
     parameters: oximo_solver::ParameterSnapshot,
 ) -> SolverResult {
     let recovered = has_recovered_duals(&minimum, prep);
@@ -575,6 +564,7 @@ fn validate_options(options: &PounceMinimaOptions, n: usize) -> Result<(), Solve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oximo_core::Model;
     use std::cell::Cell;
 
     use oximo_core::{constraint, objective, param, variable};
@@ -783,7 +773,7 @@ mod tests {
     #[test]
     fn deadlines_expired_during_setup_preserve_search_scales() {
         for upper in [4.0, f64::INFINITY, 1e19] {
-            let model = Model::new("expired search scales");
+            let model = Model::untyped("expired search scales");
 
             variable!(model, -2.0 <= x <= 2.0);
             variable!(model, 0.0 <= y <= upper);
@@ -809,7 +799,7 @@ mod tests {
 
     #[test]
     fn failed_dual_recovery_preserves_minima_and_hides_all_multipliers() {
-        let model = Model::new("unavailable recovered duals");
+        let model = Model::untyped("unavailable recovered duals");
 
         param!(model, p = 2.0);
         variable!(model, 0.0 <= x <= 3.0);
@@ -845,7 +835,7 @@ mod tests {
 
     #[test]
     fn timed_out_search_preserves_ranked_points_snapshots_and_best_duals() {
-        let model = Model::new("partial search result");
+        let model = Model::untyped("partial search result");
 
         param!(model, p = 2.0);
         variable!(model, -2.0 <= x <= 2.0);

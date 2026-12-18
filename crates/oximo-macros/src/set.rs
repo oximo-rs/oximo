@@ -39,7 +39,7 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         return Err(syn::Error::new(name.span(), "expected a set expression after `=`"));
     }
 
-    let root = oximo_root();
+    let root = oximo_root()?;
 
     let set = if has_top_level_in(&rhs) {
         let binds: Binds = syn::parse2(rhs)?;

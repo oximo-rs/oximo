@@ -1,9 +1,9 @@
 use oximo_core::prelude::*;
 use oximo_highs::{Highs, HighsOptions};
-use oximo_solver::{ConstraintSignature, PersistentSolver, Requirement, Solver, SolverError};
+use oximo_solver::{PairSignature, PersistentSolver, Requirement, Solver, SolverError};
 
 fn sos_model() -> (Model, SosConstraintHandle) {
-    let m = Model::new("highs_sos");
+    let m = Model::untyped("highs_sos");
     variable!(m, x);
     variable!(m, y);
     objective!(m, Feasibility);
@@ -20,7 +20,7 @@ fn highs_rejects_sos_constraints() {
         matches!(
             &error,
             SolverError::IncompatibleModel(report) if report.errors.iter().any(|diagnostic|
-                diagnostic.requirement == Requirement::Sos(SosType::Sos1)
+                diagnostic.requirement == Requirement::sos(SosType::Sos1)
                     && diagnostic.constraint() == Some(choice.id()))
         ),
         "{error}"
@@ -36,7 +36,7 @@ fn highs_persistent_rejects_sos_constraints() {
         matches!(
             &error,
             SolverError::IncompatibleModel(report) if report.errors.iter().any(|diagnostic|
-                diagnostic.requirement == Requirement::Sos(SosType::Sos1)
+                diagnostic.requirement == Requirement::sos(SosType::Sos1)
                     && diagnostic.constraint() == Some(choice.id()))
         ),
         "{error}"
@@ -45,12 +45,12 @@ fn highs_persistent_rejects_sos_constraints() {
 
 #[test]
 fn highs_rejects_native_indicators() {
-    let model = Model::new("highs_native_indicator");
+    let model = Model::untyped("highs_native_indicator");
     variable!(model, b, Binary);
     variable!(model, 0.0 <= x <= 10.0);
     objective!(model, Feasibility);
     let cap = indicator_constraint!(model, cap, b == 1 => x <= 4.0);
-    let expected = Requirement::Constraint(ConstraintSignature::of::<
+    let expected = Requirement::Pair(PairSignature::of::<
         oximo_core::IndicatorFunctionData,
         oximo_core::IndicatorSet,
     >());
@@ -74,7 +74,7 @@ fn highs_rejects_native_indicators() {
 #[test]
 fn highs_solves_reformulated_indicator_sides() {
     fn solve_case(active_value: f64, row_kind: usize, expected: f64) {
-        let model = Model::new("highs_indicator_reformulation");
+        let model = Model::untyped("highs_indicator_reformulation");
         variable!(model, b, Binary);
         variable!(model, 0.0 <= x <= 10.0);
         model.fix_var(b.var_id().unwrap(), active_value).unwrap();
@@ -107,7 +107,7 @@ fn highs_solves_reformulated_indicator_sides() {
 
 #[test]
 fn highs_solves_explicit_sos1_reformulation() {
-    let model = Model::new("highs_reformulated_sos1");
+    let model = Model::untyped("highs_reformulated_sos1");
     variable!(model, 0.0 <= x <= 1.0);
     variable!(model, 0.0 <= y <= 1.0);
     objective!(model, Max, x + y);
@@ -126,7 +126,7 @@ fn highs_solves_explicit_sos1_reformulation() {
 
 #[test]
 fn highs_solves_weight_ordered_sos2_reformulation() {
-    let model = Model::new("highs_reformulated_sos2");
+    let model = Model::untyped("highs_reformulated_sos2");
     variable!(model, 0.0 <= x <= 1.0);
     variable!(model, 0.0 <= y <= 1.0);
     variable!(model, 0.0 <= z <= 1.0);

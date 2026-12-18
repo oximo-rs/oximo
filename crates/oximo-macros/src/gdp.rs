@@ -115,7 +115,7 @@ impl ConditionalDeclaration {
 pub(crate) fn conditional(input: TokenStream) -> syn::Result<TokenStream> {
     let ConditionalDeclaration { receiver, indicator, name, relation } =
         ConditionalDeclaration::parse(input)?;
-    let root = oximo_root();
+    let root = oximo_root()?;
     let mut sums = crate::sum::ModelSums::new(receiver);
 
     if let Some(binds) = name.bindings() {
@@ -280,7 +280,7 @@ impl Declaration {
 
 pub(crate) fn expand(input: TokenStream, kind: Kind) -> syn::Result<TokenStream> {
     let Declaration { receiver, name, body, options } = Declaration::parse(input, kind)?;
-    let root = oximo_root();
+    let root = oximo_root()?;
     let mut sums = crate::sum::ModelSums::new(receiver);
 
     if let Some(binds) = name.bindings() {

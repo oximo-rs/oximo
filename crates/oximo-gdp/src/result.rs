@@ -1,7 +1,7 @@
 //! Read Boolean decisions and Hull activations from algebraic solver results.
 
 use oximo_core::{
-    ModelMismatchError,
+    ModelMismatchError, Target,
     gdp::{BooleanHandle, GdpHullActivationHandle},
 };
 use oximo_solver::{SolutionPoint, SolverResult};
@@ -45,9 +45,9 @@ pub trait GdpResultExt {
     /// when no solution is available. Returns [`BooleanValueError::NonBooleanValue`]
     /// for fractional values outside the tolerance or non-finite values.
     /// Use the binary expression's numeric `value_of` when inspecting relaxations.
-    fn boolean_value_of(
+    fn boolean_value_of<T: Target>(
         &self,
-        boolean: BooleanHandle<'_>,
+        boolean: BooleanHandle<'_, T>,
     ) -> Result<Option<bool>, BooleanValueError>;
 }
 
@@ -61,9 +61,9 @@ impl GdpResultExt for SolutionPoint {
         Ok(activation.kind().value_with(|id| self.value(id)))
     }
 
-    fn boolean_value_of(
+    fn boolean_value_of<T: Target>(
         &self,
-        boolean: BooleanHandle<'_>,
+        boolean: BooleanHandle<'_, T>,
     ) -> Result<Option<bool>, BooleanValueError> {
         boolean_value(self.value_of(boolean.binary())?)
     }
@@ -79,9 +79,9 @@ impl GdpResultExt for SolverResult {
         self.solutions.first().map_or(Ok(None), |point| point.hull_activation_value_of(activation))
     }
 
-    fn boolean_value_of(
+    fn boolean_value_of<T: Target>(
         &self,
-        boolean: BooleanHandle<'_>,
+        boolean: BooleanHandle<'_, T>,
     ) -> Result<Option<bool>, BooleanValueError> {
         boolean_value(self.value_of(boolean.binary())?)
     }

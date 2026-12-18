@@ -60,9 +60,9 @@
 //! All ordinary registration APIs, including macros, bulk and indexed families,
 //! use the declared function's representation. They never invoke [`LowerConstraint`].
 //! To request an alternative transformation, call [`Constraint::into_ir`] and
-//! register the result with [`Model::add_lowered_constraint`] or a scalar bulk API.
+//! register the result with [`Model::add_lowered_constraint`](crate::Model::add_lowered_constraint) or a scalar bulk API.
 
-use crate::{Model, SocConstraintHandle};
+use crate::{ModelCore, SocConstraintHandle};
 use oximo_expr::{
     Affine, Constant, Degree, Dynamic, Expr, ExprClass, ExprId, Nonlinear, Quadratic,
 };
@@ -177,6 +177,57 @@ pub struct RotatedSecondOrderCone {
     pub dimension: usize,
 }
 impl Set for RotatedSecondOrderCone {}
+
+/// Marker for a single decision variable in a function-in-set pair.
+///
+/// Variable domains are represented as pairs, e.g. an integer variable is
+/// `SingleVariable`-in-[`Integer`]. Solver profiles declare support for these
+/// pairs.
+#[derive(Clone, Copy, Debug)]
+pub enum SingleVariable {}
+
+/// The set of integers, for `SingleVariable`-in-`Integer` variables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Integer;
+impl Set for Integer {}
+
+/// The set `{0, 1}`, for `SingleVariable`-in-`Binary` variables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Binary;
+impl Set for Binary {}
+
+/// The set `{0} U [threshold, upper]` of a semicontinuous variable.
+///
+/// Used as a type key for [`Supports`](crate::Supports); the threshold is
+/// stored in [`Domain::SemiContinuous`](crate::Domain::SemiContinuous).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SemiContinuous;
+impl Set for SemiContinuous {}
+
+/// The integers in `{0} U [threshold, upper]` of a semi-integer variable.
+///
+/// Used as a type key for [`Supports`](crate::Supports); the threshold is
+/// stored in [`Domain::SemiInteger`](crate::Domain::SemiInteger).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SemiInteger;
+impl Set for SemiInteger {}
+
+/// Special ordered sets of type 1, where at most one member is nonzero.
+/// Pairs with the variable vector of an SOS constraint.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sos1;
+impl Set for Sos1 {}
+
+/// Special ordered sets of type 2, where at most two adjacent members are nonzero.
+/// Pairs with the variable vector of an SOS constraint.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sos2;
+impl Set for Sos2 {}
+
+/// The objective slot, represented as a pseudo-set.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ObjectiveSet;
+impl Set for ObjectiveSet {}
 
 /// The explicit second-order cone sets:
 /// - [`SecondOrderCone`] and
@@ -374,8 +425,10 @@ pub trait SocHeadInput<'a> {
     /// Typed handle returned when the cone is registered.
     type Handle;
 
-    /// The cone kind this head denotes.
-    const KIND: crate::SocKind;
+    /// The cone set this head denotes, checked against typed model targets.
+    /// Its [`SocSet::KIND`] is the registered cone kind, so the two cannot
+    /// disagree.
+    type Set: SocSet;
 
     /// Append the head's affine roots in declared order, checking ownership.
     fn push_roots(self, arena: &'a oximo_expr::ExprArenaCell, out: &mut Vec<ExprId>);
@@ -393,7 +446,7 @@ pub struct RotatedHead<U, V>(pub U, pub V);
 
 impl<'a, B: SocMember<'a>> SocHeadInput<'a> for B {
     type Handle = SocConstraintHandle;
-    const KIND: crate::SocKind = crate::SocKind::Standard;
+    type Set = SecondOrderCone;
 
     fn push_roots(self, arena: &'a oximo_expr::ExprArenaCell, out: &mut Vec<ExprId>) {
         out.push(self.soc_root(arena));
@@ -406,7 +459,7 @@ impl<'a, B: SocMember<'a>> SocHeadInput<'a> for B {
 
 impl<'a, U: SocMember<'a>, V: SocMember<'a>> SocHeadInput<'a> for RotatedHead<U, V> {
     type Handle = crate::RotatedSocConstraintHandle;
-    const KIND: crate::SocKind = crate::SocKind::Rotated;
+    type Set = RotatedSecondOrderCone;
 
     fn push_roots(self, arena: &'a oximo_expr::ExprArenaCell, out: &mut Vec<ExprId>) {
         out.push(self.0.soc_root(arena));
@@ -507,6 +560,10 @@ pub trait ScalarFunction<'a>:
 /// Maps a sealed expression degree onto its canonical function representation.
 pub trait FunctionDegree: Degree {
     type Function<'a>: ScalarFunction<'a>;
+    /// The owned form of [`Self::Function`], used as a typed target's function key.
+    type OwnedFunction: 'static;
+    /// The owned form of [`Self::RelationFunction`].
+    type OwnedRelation: 'static;
     /// Function used by scalar relations, which need no degree restriction.
     type RelationFunction<'a>: ScalarFunction<'a>;
     fn canonicalize(expr: Expr<'_, Self>) -> Self::Function<'_>;
@@ -518,6 +575,8 @@ macro_rules! degree_function {
         impl FunctionDegree for $degree {
             type Function<'a> = $function<'a>;
             type RelationFunction<'a> = $function<'a>;
+            type OwnedFunction = <$function<'static> as Function>::Owned;
+            type OwnedRelation = <$function<'static> as Function>::Owned;
             #[inline]
             fn canonicalize(expr: Expr<'_, Self>) -> Self::Function<'_> {
                 expr.into()
@@ -538,6 +597,8 @@ degree_function!(Nonlinear, ScalarNonlinearFunction);
 impl FunctionDegree for Dynamic {
     type Function<'a> = AnyScalarFunction<'a>;
     type RelationFunction<'a> = ScalarDynamicFunction<'a>;
+    type OwnedFunction = <AnyScalarFunction<'static> as Function>::Owned;
+    type OwnedRelation = <ScalarDynamicFunction<'static> as Function>::Owned;
     #[inline]
     fn relation_function(expr: Expr<'_, Self>) -> Self::RelationFunction<'_> {
         expr.into()
@@ -583,7 +644,7 @@ pub trait ConstraintIr: sealed::Sealed {
     }
 
     #[doc(hidden)]
-    fn register(self, model: &Model, name: SmolStr) -> Self::Handle;
+    fn register(self, model: &ModelCore, name: SmolStr) -> Self::Handle;
 }
 
 /// Optional algebraic conversion for compatible pairs.
@@ -635,7 +696,7 @@ impl ConstraintIr for AlgebraicConstraintIr<'_> {
         ir
     }
 
-    fn register(self, model: &Model, name: SmolStr) -> Self::Handle {
+    fn register(self, model: &ModelCore, name: SmolStr) -> Self::Handle {
         model.register_algebraic_ir(name, self)
     }
 }
@@ -947,7 +1008,7 @@ pub struct SocConstraintIr<'a>(pub(crate) VectorAffineFunction<'a>);
 impl sealed::Sealed for SocConstraintIr<'_> {}
 impl ConstraintIr for SocConstraintIr<'_> {
     type Handle = SocConstraintHandle;
-    fn register(self, model: &Model, name: SmolStr) -> Self::Handle {
+    fn register(self, model: &ModelCore, name: SmolStr) -> Self::Handle {
         model.register_soc_ir(name, self)
     }
 }
@@ -966,7 +1027,7 @@ pub struct RotatedSocConstraintIr<'a>(pub(crate) VectorAffineFunction<'a>);
 impl sealed::Sealed for RotatedSocConstraintIr<'_> {}
 impl ConstraintIr for RotatedSocConstraintIr<'_> {
     type Handle = crate::RotatedSocConstraintHandle;
-    fn register(self, model: &Model, name: SmolStr) -> Self::Handle {
+    fn register(self, model: &ModelCore, name: SmolStr) -> Self::Handle {
         model.register_rotated_soc_ir(name, self)
     }
 }
@@ -984,16 +1045,9 @@ impl<'a> LowerConstraint<RotatedSecondOrderCone> for VectorAffineFunction<'a> {
 }
 
 /// Built-in scalar bound sets accepted by scalar registration APIs.
-/// Other sets need an explicitly lowered IR.
+/// Other sets need an explicitly lowered IR. Implemented for the comparison
+/// sets of [`target::vocabulary`](crate::target::vocabulary).
 pub trait ScalarConstraintSet: Set + sealed::ScalarSet {}
-
-macro_rules! scalar_registration_sets {
-    ($($set:ty),* $(,)?) => { $(
-        impl sealed::ScalarSet for $set {}
-        impl ScalarConstraintSet for $set {}
-    )* };
-}
-scalar_registration_sets!(LessThan, GreaterThan, EqualTo, Interval);
 
 /// Scalar row and its original declaration, prepared without changing coordinates.
 #[doc(hidden)]

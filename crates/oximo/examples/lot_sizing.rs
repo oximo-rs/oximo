@@ -51,6 +51,12 @@ use oximo::{GurobiOptions, solvers::Gurobi};
 #[cfg(all(feature = "highs", not(feature = "gurobi")))]
 use oximo::{HighsOptions, solvers::Highs};
 
+/// The backend the model targets: its pairs are checked against it at compile time.
+#[cfg(feature = "gurobi")]
+type Backend = Gurobi;
+#[cfg(all(feature = "highs", not(feature = "gurobi")))]
+type Backend = Highs;
+
 #[cfg(any(feature = "gurobi", feature = "highs"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const T: usize = 12;
@@ -64,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let initial_inventory = 50.0;
     let safety_stock = 30.0;
 
-    let m = Model::new("lot_sizing");
+    let m = Model::<Backend>::new("lot_sizing");
     let periods = Set::range(0..T);
 
     variable!(m, 0.0 <= x[t in periods] <= capacity);

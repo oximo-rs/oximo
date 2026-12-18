@@ -18,6 +18,7 @@
 //! readback metadata. SOC blocks and variable-bound rows carry no
 //! [`ConstraintId`]. Reduced costs are not reported.
 
+use oximo_core::ModelCore;
 use oximo_solver::SolutionValues;
 // TODO: Add convex-QCP-to-SOC reformulation?
 
@@ -33,8 +34,7 @@ use std::time::{Duration, Instant};
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::{DefaultSettings, DefaultSolver, IPSolver, SolverStatus, SupportedConeT};
 use oximo_core::{
-    ConstraintId, Model, ObjectiveSense, ResolvedVariable, Sense, SocConstraintId, SocForm,
-    var_name,
+    ConstraintId, ObjectiveSense, ResolvedVariable, Sense, SocConstraintId, SocForm, var_name,
 };
 use oximo_expr::{ExprArena, ExprId, ExprNode, LinearTerms, describe_nonlinear_term};
 use oximo_solver::{
@@ -452,11 +452,11 @@ impl Problem {
 ///
 /// # Errors
 ///
-/// Returns [`SolverError::UnsupportedKind`] for anything but continuous
+/// Returns [`SolverError::IncompatibleModel`] for anything but continuous
 /// LP/QP/SOCP/SDP, [`SolverError::Backend`] for semicontinuous/semi-integer
 /// domains or a Clarabel setup failure, and [`SolverError::Nonlinear`] if an
 /// expression defeats extraction.
-pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, SolverError> {
+pub fn solve(model: &ModelCore, opts: &ClarabelOptions) -> Result<SolverResult, SolverError> {
     let problem = check_and_build(model)?;
     let settings = build_settings(opts);
     let mut solver = DefaultSolver::new(
@@ -479,103 +479,70 @@ pub fn solve(model: &Model, opts: &ClarabelOptions) -> Result<SolverResult, Solv
 ///
 /// # Errors
 ///
-/// Returns [`SolverError::IncompatibleModel`] when the compatibility check
-/// fails, the lowering-context error for a missing objective or unreformulated
-/// GDP, [`SolverError::UnsupportedSos`] or [`SolverError::UnsupportedIndicator`]
-/// for SOS or indicator constraints, [`SolverError::UnsupportedConstraint`] for
-/// PSD constraints without the `sdp` feature, and otherwise the translation
-/// errors of [`build_problem`].
+/// Returns [`SolverError::IncompatibleModel`] when the profile check fails
+/// (SOS, indicators, discrete variables, PSD without the `sdp` feature, ...),
+/// the lowering-context error for a missing objective or unreformulated GDP,
+/// and otherwise the translation errors of [`build_problem`].
 ///
 /// # Panics
 ///
 /// Panics if variable or constraint indices overflow `u32`.
-fn check_and_build(model: &Model) -> Result<Problem, SolverError> {
-    let prepared = crate::PROFILE.prepare_checked(model)?;
-
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-    if model.has_active_psd_constraints() && !cfg!(feature = "sdp") {
-        return Err(SolverError::UnsupportedConstraint(
-            "PSD (enable a clarabel-sdp BLAS provider feature)",
-        ));
-    }
-
+fn check_and_build(model: &ModelCore) -> Result<Problem, SolverError> {
+    let prepared = crate::Clarabel::static_profile().prepare_checked(model)?;
     build_problem_prepared_with(model, &prepared, None, false)
 }
 
 /// Translate `model` into Clarabel's conic form without solving or checking
-/// solver compatibility.
+/// solver compatibility, for unit tests of the translation. The public
+/// benchmark entry point checks first.
 ///
 /// # Errors
 ///
-/// Returns [`SolverError::UnsupportedSos`] or
-/// [`SolverError::UnsupportedIndicator`] for SOS or indicator constraints,
-/// [`SolverError::UnsupportedConstraint`] for PSD constraints without the `sdp`
-/// feature, [`SolverError::UnsupportedKind`] for anything but continuous
-/// LP/QP/SOCP/SDP, [`SolverError::Backend`] for a semicontinuous/semi-integer
-/// domain or an out-of-arena SOC member, and [`SolverError::Nonlinear`] if an
-/// expression defeats extraction.
+/// Returns [`SolverError::Backend`] for an out-of-arena SOC member and
+/// [`SolverError::Nonlinear`] if an expression defeats extraction.
 ///
 /// # Panics
 ///
 /// Panics if variable or constraint indices overflow `u32`.
-#[cfg(any(test, feature = "benchmark-support"))]
-pub(crate) fn build_problem(model: &Model) -> Result<Problem, SolverError> {
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
+#[cfg(test)]
+pub(crate) fn build_problem(model: &ModelCore) -> Result<Problem, SolverError> {
     build_problem_with(model, None)
 }
 
-#[cfg(any(test, feature = "benchmark-support"))]
-fn build_problem_with(model: &Model, parallel: Option<bool>) -> Result<Problem, SolverError> {
-    if model.has_active_psd_constraints() && !cfg!(feature = "sdp") {
-        return Err(SolverError::UnsupportedConstraint(
-            "PSD (enable a clarabel-sdp BLAS provider feature)",
-        ));
-    }
+#[cfg(test)]
+fn build_problem_with(model: &ModelCore, parallel: Option<bool>) -> Result<Problem, SolverError> {
     let prepared = LoweringContext::new(model)?;
     build_problem_prepared_with(model, &prepared, parallel, false)
 }
 
+/// The structure the translation lowers.
+/// It includes continuous variables, scalar rows,
+/// second-order cones and, with the `sdp` feature, PSD cones.
+const LOWERS: oximo_solver::prepare::Lowers = oximo_solver::prepare::Lowers {
+    discrete: false,
+    semicontinuous: false,
+    sos: false,
+    indicators: false,
+    psd: cfg!(feature = "sdp"),
+    ..oximo_solver::prepare::Lowers::ALL
+};
+
+/// Build from a context whose model should pass the profile check.
 pub(crate) fn build_problem_prepared(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
 ) -> Result<Problem, SolverError> {
-    if model.has_active_sos_constraints() {
-        return Err(SolverError::UnsupportedSos);
-    }
-    if model.has_active_indicator_constraints() {
-        return Err(SolverError::UnsupportedIndicator);
-    }
-    if model.has_active_psd_constraints() && !cfg!(feature = "sdp") {
-        return Err(SolverError::UnsupportedConstraint(
-            "PSD (enable a clarabel-sdp BLAS provider feature)",
-        ));
-    }
     build_problem_prepared_with(model, prepared, None, true)
 }
 
-#[expect(clippy::too_many_lines)]
 fn build_problem_prepared_with(
-    _model: &Model,
+    _model: &ModelCore,
     prepared: &LoweringContext<'_>,
     parallel: Option<bool>,
     retain_slots: bool,
 ) -> Result<Problem, SolverError> {
-    let kind = prepared.kind();
-    if !crate::supported(kind) {
-        return Err(SolverError::UnsupportedKind(kind));
-    }
+    prepared.ensure_lowers(LOWERS)?;
     let vars = prepared.variables();
-    reject_semi_domains(vars)?;
     let n = vars.len();
 
     let (sign, p_trip, q, obj_constant) = objective_data(prepared, n)?;
@@ -714,7 +681,7 @@ fn objective_data(
 /// guarantees a quadratic constraint detects as SOC, so a miss here is a
 /// genuine nonlinear.
 #[cfg(any(test, feature = "benchmark-support"))]
-fn classify_rows_with(model: &Model, parallel: Option<bool>) -> Result<usize, SolverError> {
+fn classify_rows_with(model: &ModelCore, parallel: Option<bool>) -> Result<usize, SolverError> {
     let prepared = LoweringContext::new(model)?;
     classify_rows(&prepared, parallel).map(|rows| rows.len())
 }
@@ -1042,7 +1009,7 @@ fn build_cones(m_zero: usize, m_nonneg: usize, soc_sizes: &[usize]) -> Vec<Suppo
 pub(crate) fn read_result(
     solver: &DefaultSolver<f64>,
     meta: &Meta,
-    model: &Model,
+    model: &ModelCore,
     elapsed: Duration,
 ) -> SolverResult {
     let model_id = model.id();
@@ -1126,7 +1093,7 @@ pub(crate) fn read_result(
             node_count: None,
             raw_status: Some(format!("{native_status:?}").into()),
             raw_log: (!dual_mapping_valid).then(|| "Ignored native multiplier coordinates outside captured slot counts; dual certificate unavailable.".to_owned()),
-            solver_name: Some(crate::NAME.into()),
+            solver_name: Some(crate::Clarabel::NAME.into()),
             solver_version: None,
             parameters: meta.parameters.clone(),
         },
@@ -1252,19 +1219,6 @@ fn kkt_str(m: ClarabelDirectSolve) -> &'static str {
     }
 }
 
-fn reject_semi_domains(vars: &[ResolvedVariable]) -> Result<(), SolverError> {
-    for v in vars {
-        if v.domain.semi_threshold().is_some() {
-            return Err(SolverError::Backend(format!(
-                "variable {} has a semicontinuous/semi-integer domain, \
-                which Clarabel does not support",
-                v.name
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn map_status(s: SolverStatus) -> TerminationStatus {
     match s {
         SolverStatus::Solved => TerminationStatus::Optimal,
@@ -1293,6 +1247,7 @@ fn status_has_point(status: SolverStatus) -> bool {
 #[expect(clippy::cast_precision_loss)]
 #[allow(clippy::wildcard_imports)]
 pub mod benchmark_support {
+    use oximo_core::Model;
     use oximo_core::constraint::Relate;
 
     use super::*;
@@ -1303,7 +1258,7 @@ pub mod benchmark_support {
     pub const SOC_THRESHOLD: usize = 1_024;
 
     pub fn row_model(rows: usize, soc: bool) -> Model {
-        let model = Model::new("clarabel_row_bench");
+        let model = Model::untyped("clarabel_row_bench");
         let x = model.__var("x").build();
         let y = model.__var("y").build();
         let t = model.__var("t").lb(0.0).build();
@@ -1320,7 +1275,7 @@ pub mod benchmark_support {
     }
 
     pub fn qp_model(rows: usize) -> Model {
-        let model = Model::new("clarabel_qp_bench");
+        let model = Model::untyped("clarabel_qp_bench");
         let x = model.__var("x").build();
         let y = model.__var("y").build();
         model.__minimize(x.powi(2) + y.powi(2));
@@ -1331,7 +1286,7 @@ pub mod benchmark_support {
     }
 
     pub fn explicit_soc_model(count: usize) -> Model {
-        let model = Model::new("clarabel_explicit_soc_bench");
+        let model = Model::untyped("clarabel_explicit_soc_bench");
         let x = model.__var("x").build();
         let y = model.__var("y").build();
         let t = model.__var("t").lb(0.0).build();
@@ -1342,18 +1297,24 @@ pub mod benchmark_support {
         model
     }
 
-    pub fn classify(model: &Model, parallel: bool) -> Result<usize, SolverError> {
+    pub fn classify(model: &ModelCore, parallel: bool) -> Result<usize, SolverError> {
         classify_rows_with(model, Some(parallel))
     }
 
-    pub fn explicit_socs(model: &Model, parallel: bool) -> Result<usize, SolverError> {
+    pub fn explicit_socs(model: &ModelCore, parallel: bool) -> Result<usize, SolverError> {
         let prepared = LoweringContext::new(model)?;
         explicit_soc_forms(&prepared, prepared.constraints().second_order_cones(), Some(parallel))
             .map(|forms| forms.len())
     }
 
-    pub fn translate(model: &Model) -> Result<(usize, usize, usize), SolverError> {
-        build_problem(model)
+    /// Check `model` against the Clarabel profile, then translate it.
+    ///
+    /// # Errors
+    /// Returns the compatibility report of an unsupported model, or a
+    /// translation error.
+    pub fn translate(model: &ModelCore) -> Result<(usize, usize, usize), SolverError> {
+        let prepared = crate::Clarabel::static_profile().prepare_checked(model)?;
+        build_problem_prepared_with(model, &prepared, None, false)
             .map(|problem| (problem.a_mat.nzval.len(), problem.b.len(), problem.cones.len()))
     }
 }
@@ -1361,6 +1322,7 @@ pub mod benchmark_support {
 #[cfg(test)]
 #[expect(clippy::cast_precision_loss)]
 mod tests {
+
     use oximo_core::prelude::*;
     use oximo_solver::UniversalOptionsExt;
 
@@ -1368,7 +1330,7 @@ mod tests {
 
     #[test]
     fn objective_hessian_conversion_transposes_pairs_and_checks_overflow() {
-        let model = Model::new("checked Hessian");
+        let model = Model::untyped("checked Hessian");
         variable!(model, x);
         variable!(model, y);
         objective!(model, Max, -3.0 * x.square() - 5.0 * x * y);
@@ -1392,7 +1354,7 @@ mod tests {
         use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let model = Model::new("consistent native bounds");
+        let model = Model::untyped("consistent native bounds");
         param!(model, cap = 1.0);
         variable!(model, 0.0 <= x <= cap);
         objective!(model, Min, cap * x);
@@ -1426,7 +1388,7 @@ mod tests {
 
     #[test]
     fn approximate_points_skip_duals_and_bad_mappings_withhold_only_duals() {
-        let model = Model::new("readback coordinate mismatch");
+        let model = Model::untyped("readback coordinate mismatch");
 
         variable!(model, x >= 0.0);
         variable!(model, y >= 0.0);
@@ -1524,7 +1486,7 @@ mod tests {
 
     #[test]
     fn forced_serial_and_parallel_translation_are_identical() {
-        let m = Model::new("ordered");
+        let m = Model::untyped("ordered");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t >= 0.0);
@@ -1565,7 +1527,7 @@ mod tests {
 
     #[test]
     fn automatic_large_detected_soc_translation_matches_forced_paths() {
-        let m = Model::new("automatic_detected_soc");
+        let m = Model::untyped("automatic_detected_soc");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t >= 0.0);
@@ -1591,7 +1553,7 @@ mod tests {
 
     #[test]
     fn direct_soc_emission_matches_extraction_with_parameters_and_inactive_ids() {
-        let model = Model::new("direct SOC reference");
+        let model = Model::untyped("direct SOC reference");
         variable!(model, x);
         variable!(model, t >= 0.0);
         param!(model, p = 2.0);
@@ -1640,7 +1602,7 @@ mod tests {
 
     #[test]
     fn parallel_row_classification_keeps_first_error_order() {
-        let m = Model::new("errors");
+        let m = Model::untyped("errors");
         variable!(m, x);
         variable!(m, y);
         variable!(m, z);
@@ -1659,12 +1621,13 @@ mod tests {
     fn lp_known_optimum_maximize() {
         // max 3x + 2y  s.t.  x + y <= 4, 0 <= x, y <= 3.
         // Optimum x = 3, y = 1, objective 11.
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         constraint!(m, cap, x + y <= 4.0);
         objective!(m, Max, 3.0 * x + 2.0 * y);
-        assert_eq!(m.kind(), ModelKind::LP);
+        assert!(m.signature().is_linear());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1676,7 +1639,7 @@ mod tests {
     #[test]
     fn lp_range_constraint() {
         // min x + y  s.t.  1 <= x + y <= 3, x, y >= 0. Optimum objective 1.
-        let m = Model::new("range");
+        let m = Model::untyped("range");
         variable!(m, x >= 0.0);
         variable!(m, y >= 0.0);
         constraint!(m, band, 1.0 <= x + y <= 3.0);
@@ -1691,12 +1654,13 @@ mod tests {
     fn qp_cvxopt_quickstart() {
         // min 2 x0^2 + x0 x1 + x1^2 + x0 + x1  s.t.  x0 + x1 = 1, x >= 0.
         // x = [0.25, 0.75], objective = 1.875.
-        let m = Model::new("cvxopt");
+        let m = Model::untyped("cvxopt");
         variable!(m, x0 >= 0.0);
         variable!(m, x1 >= 0.0);
         constraint!(m, eq, x0 + x1 == 1.0);
         objective!(m, Min, 2.0 * x0.powi(2) + x0 * x1 + x1.powi(2) + x0 + x1);
-        assert_eq!(m.kind(), ModelKind::QP);
+        assert!(m.signature().is_quadratic_objective_only());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1708,10 +1672,11 @@ mod tests {
     #[test]
     fn qp_objective_constant_is_added_back() {
         // min (x - 1)^2  ->  x = 1, objective 0 (folded constant 1).
-        let m = Model::new("shift");
+        let m = Model::untyped("shift");
         variable!(m, -5.0 <= x <= 5.0);
         objective!(m, Min, (x - 1.0).powi(2));
-        assert_eq!(m.kind(), ModelKind::QP);
+        assert!(m.signature().is_quadratic_objective_only());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1723,14 +1688,15 @@ mod tests {
     fn explicit_socp_min_linear_over_disk() {
         // min x + y  s.t.  ||(x, y)||_2 <= 1. Optimum objective -sqrt(2).
         // KKT: (1, 1) + z0 * (x, y)/||(x, y)|| = 0  =>  z0 = sqrt(2).
-        let m = Model::new("socp");
+        let m = Model::untyped("socp");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t >= 0.0);
         m.fix(t, 1.0).unwrap();
         let disk = m.add_soc_constraint("disk", [x, y], t);
         objective!(m, Min, x + y);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1748,7 +1714,7 @@ mod tests {
     #[test]
     fn detected_socp_hypotenuse() {
         // min t  s.t.  x^2 + y^2 <= t^2, t >= 0, x = 3, y = 4. Optimum t = 5.
-        let m = Model::new("socp_detected");
+        let m = Model::untyped("socp_detected");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t >= 0.0);
@@ -1756,7 +1722,8 @@ mod tests {
         m.fix(y, 4.0).unwrap();
         constraint!(m, cone, x.powi(2) + y.powi(2) <= t.powi(2));
         objective!(m, Min, t);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1767,14 +1734,15 @@ mod tests {
     fn socp_with_quadratic_objective() {
         // min x^2 + y  s.t.  ||(x, y)|| <= 2, y >= -2: unconstrained in x at
         // x = 0, then y = -2 on the cone boundary. Objective -2.
-        let m = Model::new("socp_qobj");
+        let m = Model::untyped("socp_qobj");
         variable!(m, x);
         variable!(m, y);
         variable!(m, t >= 0.0);
         m.fix(t, 2.0).unwrap();
         m.add_soc_constraint("disk", [x, y], t);
         objective!(m, Min, x.powi(2) + y);
-        assert_eq!(m.kind(), ModelKind::SOCP);
+        assert!(m.signature().is_second_order_conic());
+        assert!(!m.signature().has_discrete_variables());
 
         let res = solve(&m, &ClarabelOptions::default()).unwrap();
         assert_eq!(res.termination, TerminationStatus::Optimal);
@@ -1783,12 +1751,12 @@ mod tests {
 
     #[test]
     fn milp_is_unsupported() {
-        let m = Model::new("milp");
+        let m = Model::untyped("milp");
         variable!(m, 0.0 <= x <= 5.0, Int);
         objective!(m, Min, x);
         let err = solve(&m, &ClarabelOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::MILP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.requirement == oximo_solver::Requirement::pair::<oximo_core::SingleVariable, oximo_core::Integer>()))
         );
     }
 
@@ -1796,42 +1764,42 @@ mod tests {
     fn qcp_is_unsupported() {
         // Bilinear constraint is not SOC-shaped, so this stays QCP and is
         // rejected.
-        let m = Model::new("qcp");
+        let m = Model::untyped("qcp");
         variable!(m, x >= 0.0);
         variable!(m, y >= 0.0);
         constraint!(m, c, x * y <= 4.0);
         objective!(m, Min, x + y);
         let err = solve(&m, &ClarabelOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::QCP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Pair(s) if s.function.is::<oximo_core::ScalarFunctionData<oximo_core::Quadratic>>())))
         );
     }
 
     #[test]
     fn nlp_is_unsupported() {
-        let m = Model::new("nlp");
+        let m = Model::untyped("nlp");
         variable!(m, x >= 0.1);
         objective!(m, Min, x.sin());
         let err = solve(&m, &ClarabelOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::NLP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.requirement == oximo_solver::Requirement::objective::<oximo_core::ScalarFunctionData<oximo_core::Nonlinear>>()))
         );
     }
 
     #[test]
     fn semi_domain_is_rejected() {
-        let m = Model::new("semi");
+        let m = Model::untyped("semi");
         variable!(m, s <= 10.0, SemiCont(2.0));
         objective!(m, Min, s);
         let err = solve(&m, &ClarabelOptions::default()).unwrap_err();
         assert!(
-            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| matches!(d.requirement, oximo_solver::Requirement::Combination(f) if f.kind == ModelKind::MILP)))
+            matches!(err, SolverError::IncompatibleModel(report) if report.errors.iter().any(|d| d.requirement == oximo_solver::Requirement::pair::<oximo_core::SingleVariable, oximo_core::SemiContinuous>()))
         );
     }
 
     #[test]
     fn infeasible_lp_is_reported() {
-        let m = Model::new("infeas");
+        let m = Model::untyped("infeas");
         variable!(m, 0.0 <= x <= 1.0);
         constraint!(m, c, x >= 2.0);
         objective!(m, Min, x);
@@ -1844,7 +1812,7 @@ mod tests {
     fn lp_dual_signs_match_highs() {
         // min 2x + 3y  s.t.  x + y >= 2, x - y <= 1, x, y >= 0.
         fn build() -> Model {
-            let m = Model::new("duals");
+            let m = Model::untyped("duals");
             variable!(m, x >= 0.0);
             variable!(m, y >= 0.0);
             constraint!(m, demand, x + y >= 2.0);
@@ -1923,7 +1891,7 @@ mod tests {
     fn apply_all_options_solves() {
         // Setting every option must still produce settings `DefaultSolver::new`
         // accepts and an LP that solves to the known optimum.
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         constraint!(m, cap, x + y <= 4.0);
@@ -1936,7 +1904,7 @@ mod tests {
 
     #[test]
     fn direct_solve_method_qdldl_solves() {
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         constraint!(m, cap, x + y <= 4.0);
@@ -1951,7 +1919,7 @@ mod tests {
     #[cfg(feature = "faer")]
     #[test]
     fn direct_solve_method_faer_solves() {
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         constraint!(m, cap, x + y <= 4.0);
@@ -1965,7 +1933,7 @@ mod tests {
 
     #[test]
     fn low_max_iter_caps_iterations() {
-        let m = Model::new("cvxopt");
+        let m = Model::untyped("cvxopt");
         variable!(m, x0 >= 0.0);
         variable!(m, x1 >= 0.0);
         constraint!(m, eq, x0 + x1 == 1.0);
@@ -1981,7 +1949,7 @@ mod tests {
 
     #[test]
     fn threads_maps_to_max_threads() {
-        let m = Model::new("lp");
+        let m = Model::untyped("lp");
         variable!(m, 0.0 <= x <= 3.0);
         variable!(m, 0.0 <= y <= 3.0);
         constraint!(m, cap, x + y <= 4.0);
@@ -1995,7 +1963,7 @@ mod tests {
     fn refresh_rebuilds_for_a_missing_active_soc_mapping() {
         use oximo_core::prelude::*;
         use oximo_solver::resident::PreparationChange;
-        let m = Model::new("missing active SOC mapping");
+        let m = Model::untyped("missing active SOC mapping");
 
         param!(m, p = 1.0);
         variable!(m, -2.0 <= x <= 2.0);

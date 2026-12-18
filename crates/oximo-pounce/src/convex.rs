@@ -1,9 +1,12 @@
 //! Structural extraction and the specialized POUNCE convex routes.
 
+use oximo_core::ModelCore;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use oximo_core::{Model, ModelKind, ObjectiveSense, Sense, SocForm};
+use oximo_core::{ObjectiveSense, Sense, SocForm};
+
+use crate::options::Structure;
 use oximo_expr::LinearTerms;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::{DualStatus, SolverError, SolverResult, TerminationStatus};
@@ -47,28 +50,41 @@ pub(crate) fn route(
     let algorithm = selected_algorithm(opts)?;
     let has_explicit_soc = model.constraints().second_order_cones().iter().any(|c| c.active);
 
-    select_route(model.kind(), selection, algorithm, has_explicit_soc, || Ok(classify(model)))
+    if opts.minima.is_some() {
+        // The multiple-minima search runs local NLP solves.
+        crate::minima::validate_route(opts)?;
+        return if has_explicit_soc {
+            Err(incompatible("multiple-minima search", "explicit SOC constraints"))
+        } else {
+            Ok(Route::Nlp)
+        };
+    }
+
+    select_route(Structure::of(model.signature()), selection, algorithm, has_explicit_soc, || {
+        Ok(classify(model))
+    })
 }
 
 /// Check route compatibility without classifying models that have an NLP fallback.
 pub(crate) fn validate_route(
-    model: &Model,
+    model: &ModelCore,
     opts: &PounceOptions,
     requirements: &oximo_solver::ModelRequirements,
 ) -> Result<(), SolverError> {
-    let kind = requirements
+    let signature = requirements
         .entries
         .iter()
         .flat_map(|entry| &entry.alternatives)
         .find_map(|requirement| {
             if let oximo_solver::Requirement::Combination(features) = requirement {
-                Some(features.kind)
+                Some(features.signature)
             } else {
                 None
             }
         })
-        .unwrap_or_else(|| model.kind());
-    let algorithm = crate::translate::validate_algorithm(kind, opts)?;
+        .unwrap_or_else(|| model.signature());
+    let structure = Structure::of(signature);
+    let algorithm = crate::translate::validate_algorithm(signature, opts)?;
     model.ensure_gdp_reformulated()?;
     model.ensure_objective_declared()?;
 
@@ -89,9 +105,9 @@ pub(crate) fn validate_route(
         return Ok(());
     }
 
-    select_route(kind, selection, algorithm, has_explicit_soc, || match kind {
-        ModelKind::LP => Ok(Class::Lp),
-        ModelKind::QP | ModelKind::SOCP => {
+    select_route(structure, selection, algorithm, has_explicit_soc, || match structure {
+        Some(Structure::Lp) => Ok(Class::Lp),
+        Some(Structure::Qp | Structure::Socp) => {
             let prepared = LoweringContext::new(model)?;
             Ok(classify(&prepared))
         }
@@ -102,7 +118,7 @@ pub(crate) fn validate_route(
 
 /// Apply shared route restrictions and request numerical classification only as needed.
 fn select_route(
-    kind: ModelKind,
+    structure: Option<Structure>,
     selection: PounceSolverSelection,
     algorithm: PounceAlgorithm,
     has_explicit_soc: bool,
@@ -122,7 +138,10 @@ fn select_route(
             Class::Socp => Ok(Route::Socp),
             Class::General => {
                 if has_explicit_soc {
-                    Err(SolverError::UnsupportedKind(ModelKind::SOCP))
+                    Err(incompatible(
+                        "auto",
+                        "explicit SOC constraints in a model outside the convex SOCP family",
+                    ))
                 } else {
                     Ok(Route::Nlp)
                 }
@@ -136,7 +155,7 @@ fn select_route(
             }
         }
         PounceSolverSelection::LpIpm => {
-            if kind == ModelKind::LP {
+            if structure == Some(Structure::Lp) {
                 Ok(Route::QpIpm)
             } else {
                 Err(incompatible("lp-ipm", "anything other than an LP"))
@@ -173,9 +192,9 @@ fn incompatible(selection: &str, detail: &str) -> SolverError {
 }
 
 fn classify(model: &LoweringContext<'_>) -> Class {
-    match model.kind() {
-        ModelKind::LP => Class::Lp,
-        ModelKind::QP => {
+    match Structure::of(model.signature()) {
+        Some(Structure::Lp) => Class::Lp,
+        Some(Structure::Qp) => {
             let sign = objective_sign(model);
             let psd = model
                 .objective()
@@ -184,7 +203,7 @@ fn classify(model: &LoweringContext<'_>) -> Class {
                 .is_some_and(|q| hessian_is_psd(&q, sign));
             if psd { Class::ConvexQp } else { Class::General }
         }
-        ModelKind::SOCP => {
+        Some(Structure::Socp) => {
             let sign = objective_sign(model);
             let convex = model.objective().as_ref().is_none_or(|obj| {
                 model.quadratic(obj.expr).is_some_and(|q| hessian_is_psd(&q, sign))
@@ -436,9 +455,10 @@ pub(crate) fn build_problem(
     prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
 ) -> Result<Problem, SolverError> {
-    if prepared.constraints().special_ordered_sets().iter().any(|s| s.active) {
-        return Err(SolverError::UnsupportedSos);
-    }
+    prepared.ensure_lowers(oximo_solver::prepare::Lowers {
+        sos: false,
+        ..oximo_solver::prepare::Lowers::ALL
+    })?;
     let vars = prepared.variables();
     let n = vars.len();
     let sign = objective_sign(prepared);
@@ -608,7 +628,7 @@ fn append_soc(g: &mut Vec<Triplet>, h: &mut Vec<f64>, form: &SocForm) {
 }
 
 pub(crate) fn solve(
-    model: &Model,
+    model: &ModelCore,
     prepared: &LoweringContext<'_>,
     opts: &PounceOptions,
     route: Route,
@@ -635,14 +655,17 @@ pub(crate) fn solve(
 /// failure gets a second opinion, and only for representations the NLP route
 /// can express.
 pub(crate) fn should_fallback_to_nlp(
-    model: &Model,
+    model: &ModelCore,
     opts: &PounceOptions,
     sol: &QpSolution,
 ) -> Result<bool, SolverError> {
     Ok(selected_solver(opts)? == PounceSolverSelection::Auto
         && sol.status == QpStatus::NumericalFailure
-        && (model.kind() == ModelKind::LP
-            || (model.kind() == ModelKind::SOCP && !model.has_active_soc_constraints())))
+        && match Structure::of(model.signature()) {
+            Some(Structure::Lp) => true,
+            Some(Structure::Socp) => !model.has_active_soc_constraints(),
+            _ => false,
+        })
 }
 
 pub(crate) fn validate_options(opts: &PounceOptions) -> Result<(), SolverError> {
@@ -1189,15 +1212,15 @@ mod tests {
         use PounceAlgorithm::{ActiveSetSqp, InteriorPoint};
         use PounceSolverSelection::{Auto, LpIpm, Nlp};
 
-        for (kind, selection, algorithm, has_soc, expected) in [
-            (ModelKind::QP, Nlp, InteriorPoint, false, Some(Route::Nlp)),
-            (ModelKind::SOCP, Nlp, InteriorPoint, true, None),
-            (ModelKind::QP, Auto, ActiveSetSqp, false, Some(Route::Nlp)),
-            (ModelKind::SOCP, Auto, ActiveSetSqp, true, None),
-            (ModelKind::LP, LpIpm, InteriorPoint, false, Some(Route::QpIpm)),
-            (ModelKind::QP, LpIpm, InteriorPoint, false, None),
+        for (structure, selection, algorithm, has_soc, expected) in [
+            (Some(Structure::Qp), Nlp, InteriorPoint, false, Some(Route::Nlp)),
+            (Some(Structure::Socp), Nlp, InteriorPoint, true, None),
+            (Some(Structure::Qp), Auto, ActiveSetSqp, false, Some(Route::Nlp)),
+            (Some(Structure::Socp), Auto, ActiveSetSqp, true, None),
+            (Some(Structure::Lp), LpIpm, InteriorPoint, false, Some(Route::QpIpm)),
+            (Some(Structure::Qp), LpIpm, InteriorPoint, false, None),
         ] {
-            let result = select_route(kind, selection, algorithm, has_soc, || {
+            let result = select_route(structure, selection, algorithm, has_soc, || {
                 panic!("structural route should not classify the Hessian")
             });
             assert_eq!(result.ok(), expected);
@@ -1232,7 +1255,7 @@ mod tests {
 
     #[test]
     fn build_problem_applies_relaxations_to_variables_and_rows() {
-        let model = Model::new("relaxed_problem");
+        let model = Model::untyped("relaxed_problem");
         variable!(model, -2.0 <= x <= 3.0);
         constraint!(model, band, -4.0 <= x <= 5.0);
         objective!(model, Min, x.powi(2));
@@ -1330,7 +1353,7 @@ mod tests {
 
     #[test]
     fn outcome_maps_qp_time_limit() {
-        let model = Model::new("time_limit_outcome");
+        let model = Model::untyped("time_limit_outcome");
         variable!(model, x >= 0.0);
         objective!(model, Min, x);
         let problem =
@@ -1356,7 +1379,7 @@ mod tests {
     fn refresh_rebuilds_for_a_missing_active_soc_mapping() {
         use oximo_core::prelude::*;
         use oximo_solver::resident::PreparationChange;
-        let m = Model::new("missing active SOC mapping");
+        let m = Model::untyped("missing active SOC mapping");
 
         param!(m, p = 1.0);
         variable!(m, -2.0 <= x <= 2.0);

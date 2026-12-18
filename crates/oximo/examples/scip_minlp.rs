@@ -30,14 +30,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use oximo::prelude::*;
     use oximo::solvers::Scip;
 
-    let model = Model::new("scip_minlp");
+    let model = Model::<Scip>::new("scip_minlp");
     variable!(model, 0.0 <= x <= 3.0, Int);
     variable!(model, 0.0 <= y <= 3.0);
 
     constraint!(model, process_limit, x.powi(2) + y.exp() <= 12.0);
     objective!(model, Max, 3.0 * x + y);
-
-    assert_eq!(model.kind(), ModelKind::MINLP);
 
     let mut solver = Scip::new();
     let output = solver.solve_detailed(&model, &ScipOptions::default())?;

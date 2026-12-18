@@ -17,7 +17,7 @@ fn owned_psd_conversion_moves_unique_entries() {
         }
     }
 
-    let model = Model::new("move PSD entries");
+    let model = Model::untyped("move PSD entries");
     let x = model.__var("x").build();
     let variable = x.var_id();
     let matrix = SymmetricMatrix::from_upper_triangle(1, [MustMove(x.into())]);
@@ -28,7 +28,7 @@ fn owned_psd_conversion_moves_unique_entries() {
 #[test]
 fn borrowed_macro_scalars_scale_matrices_in_both_orders_and_rebind() {
     use oximo_core::prelude::*;
-    let model = Model::new("matrix scalar");
+    let model = Model::untyped("matrix scalar");
     param!(model, p = 2.0);
     let matrix = SymmetricMatrix::from_upper_triangle(2, [1.0, 2.0, 3.0]);
     let products = [&matrix * p, p * &matrix, matrix.clone() * p, p * matrix.clone()];
@@ -47,7 +47,7 @@ fn borrowed_macro_scalars_scale_matrices_in_both_orders_and_rebind() {
 #[test]
 fn owned_matrix_arithmetic_moves_expression_entries() {
     use oximo_core::prelude::*;
-    let model = Model::new("owned matrices");
+    let model = Model::untyped("owned matrices");
     variable!(model, x);
     let before = model.arena().len();
     let matrix = SymmetricMatrix::from_upper_triangle(2, [x * x, x * x, x * x]);
@@ -71,7 +71,7 @@ fn owned_matrix_arithmetic_moves_expression_entries() {
 #[test]
 fn shared_matrix_arithmetic_preserves_the_original_entries() {
     use oximo_core::prelude::*;
-    let model = Model::new("shared matrices");
+    let model = Model::untyped("shared matrices");
     variable!(model, x);
     let matrix = SymmetricMatrix::from_upper_triangle(1, [x * x]);
     let alias = matrix.clone();

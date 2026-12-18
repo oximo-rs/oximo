@@ -11,6 +11,7 @@
 //! - Gurobi, "Model File Formats." <https://docs.gurobi.com/projects/optimizer/en/current/reference/fileformats/modelformats.html>
 //! - IBM ILOG CPLEX, "Quadratically constrained programs (QCP) in MPS files." <https://www.ibm.com/docs/en/cofz/12.9.0?topic=extensions-quadratically-constrained-programs-qcp-in-mps-files>
 
+use oximo_core::ModelCore;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
@@ -1081,7 +1082,7 @@ fn parse_mps<R: BufRead>(
 }
 
 fn expression<'a>(
-    model: &'a Model,
+    model: &'a ModelCore,
     variables: &[Expr<'a>],
     linear: impl IntoIterator<Item = (usize, f64)>,
     quadratic: impl IntoIterator<Item = ((usize, usize), f64)>,
@@ -1316,7 +1317,7 @@ fn build_mps_model(data: ParsedMps) -> Result<Model, IoError> {
             weights.push(*weight);
         }
     }
-    let model = Model::new(data.name);
+    let model = Model::untyped(data.name);
     let mut variables = Vec::with_capacity(data.columns.len());
     for column in &data.columns {
         let domain = match column.kind {
@@ -1353,7 +1354,7 @@ fn build_mps_model(data: ParsedMps) -> Result<Model, IoError> {
             name,
             (variables[trigger]).clone(),
             active,
-            expr,
+            expr.into_affine().expect("validated affine indicator row"),
             lower,
             upper,
         );
@@ -1436,7 +1437,7 @@ pub fn read_mps_file_with(
 ///
 /// Returns [`IoError`] if there is an error writing the MPS data or if the model contains unsupported features.
 ///
-pub fn write_mps<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
+pub fn write_mps<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError> {
     write_mps_with(model, out, &MpsWriteOptions::default())
 }
 
@@ -1451,7 +1452,7 @@ pub fn write_mps<W: Write>(model: &Model, out: &mut W) -> Result<(), IoError> {
 /// the output fails.
 #[expect(clippy::too_many_lines)]
 pub fn write_mps_with<W: Write>(
-    model: &Model,
+    model: &ModelCore,
     out: &mut W,
     options: &MpsWriteOptions,
 ) -> Result<(), IoError> {
@@ -1692,7 +1693,7 @@ pub fn write_mps_with<W: Write>(
 }
 
 fn rebuild_quadratic<'a>(
-    model: &'a Model,
+    model: &'a ModelCore,
     variables: &[Expr<'a>],
     terms: &QuadraticTerms,
 ) -> Expr<'a> {
@@ -1710,13 +1711,13 @@ fn rebuild_quadratic<'a>(
 /// MPS indicators reference ordinary rows. Build a serialization-only model
 /// containing those body rows, then append the standard `INDICATORS` section.
 fn write_mps_with_indicators<W: Write>(
-    model: &Model,
+    model: &ModelCore,
     out: &mut W,
     options: MpsWriteOptions,
 ) -> Result<(), IoError> {
     let source_vars = model.resolved_variables();
     let arena = model.arena();
-    let temporary = Model::new(model.name.clone());
+    let temporary = Model::untyped(model.name.clone());
     let variables: Vec<_> = source_vars
         .iter()
         .map(|v| {
@@ -1822,7 +1823,7 @@ fn write_mps_with_indicators<W: Write>(
 /// # Panics
 ///
 /// Panics if the MPS writer internal buffer does not produce valid UTF-8 data.
-pub fn to_mps_string(model: &Model) -> Result<String, IoError> {
+pub fn to_mps_string(model: &ModelCore) -> Result<String, IoError> {
     to_mps_string_with(model, &MpsWriteOptions::default())
 }
 
@@ -1836,7 +1837,7 @@ pub fn to_mps_string(model: &Model) -> Result<String, IoError> {
 /// # Panics
 ///
 /// Panics if the MPS writer produces non-UTF-8 output.
-pub fn to_mps_string_with(model: &Model, options: &MpsWriteOptions) -> Result<String, IoError> {
+pub fn to_mps_string_with(model: &ModelCore, options: &MpsWriteOptions) -> Result<String, IoError> {
     let mut buf = crate::text_buffer(model);
     write_mps_with(model, &mut buf, options)?;
     Ok(String::from_utf8(buf).expect("MPS writer emits ASCII"))
