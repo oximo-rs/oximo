@@ -8,6 +8,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oximo_expr::evaluate;
+use oximo_gdp::core::target::{ConditionInfo, ConditionResolution, ReformulationInfo, RouteKind};
 use oximo_gdp::prelude::*;
 use oximo_solver::{Solver, SolverError, SolverProfile, SolverResult};
 
@@ -558,7 +559,14 @@ fn disjunct_cones_display_with_their_indicator_and_state() {
 struct ConeProfile {
     soc: bool,
     rotated: bool,
+    route: RouteKind,
     heads: Vec<SocKind>,
+}
+
+impl ConeProfile {
+    fn native(soc: bool, rotated: bool) -> Self {
+        Self { soc, rotated, route: RouteKind::Native, heads: Vec::new() }
+    }
 }
 
 impl Solver for ConeProfile {
@@ -569,15 +577,13 @@ impl Solver for ConeProfile {
     }
 
     fn profile(&self, (): &()) -> std::borrow::Cow<'_, SolverProfile> {
-        use oximo_gdp::core::target::RouteKind;
         use oximo_gdp::core::{RotatedSecondOrderCone, SecondOrderCone, VectorAffineData};
         let mut profile = SolverProfile::new(self.name());
         if self.soc {
-            profile = profile.with_pair::<VectorAffineData, SecondOrderCone>(RouteKind::Native);
+            profile = profile.with_pair::<VectorAffineData, SecondOrderCone>(self.route);
         }
         if self.rotated {
-            profile =
-                profile.with_pair::<VectorAffineData, RotatedSecondOrderCone>(RouteKind::Native);
+            profile = profile.with_pair::<VectorAffineData, RotatedSecondOrderCone>(self.route);
         }
         std::borrow::Cow::Owned(profile)
     }
@@ -614,7 +620,7 @@ fn cones_follow_the_backend_cone_support_exactly() {
                     .with_method(other, hull)
                     .with_method(disks, BigM::default()),
             };
-            let mut solver = ConeProfile { soc, rotated, heads: Vec::new() }.with_gdp(options);
+            let mut solver = ConeProfile::native(soc, rotated).with_gdp(options);
             solver.solve(&model, &()).unwrap();
             let heads = solver.into_inner().heads;
             let report = &model.gdp_reformulations()[0];
@@ -686,7 +692,7 @@ fn gdp_solver_keeps_a_requested_cone_output_the_backend_accepts() {
     disks(&model);
     let options =
         GdpReformulationOptions::new(Hull::default()).with_cone_output(GdpConeOutput::Standard);
-    let mut solver = ConeProfile { soc: true, rotated: true, heads: Vec::new() }.with_gdp(options);
+    let mut solver = ConeProfile::native(true, true).with_gdp(options);
     solver.solve(&model, &()).unwrap();
     assert_eq!(solver.into_inner().heads, [SocKind::Standard; 2]);
 
@@ -694,9 +700,56 @@ fn gdp_solver_keeps_a_requested_cone_output_the_backend_accepts() {
     disks(&model);
     let options =
         GdpReformulationOptions::new(Hull::default()).with_cone_output(GdpConeOutput::Standard);
-    let mut solver = ConeProfile { soc: false, rotated: true, heads: Vec::new() }.with_gdp(options);
+    let mut solver = ConeProfile::native(false, true).with_gdp(options);
     solver.solve(&model, &()).unwrap();
     assert_eq!(solver.into_inner().heads, [SocKind::Rotated; 2]);
+}
+
+#[test]
+fn gdp_solver_keeps_cones_only_when_the_backend_confirms_them() {
+    let condition = |resolution| ConditionInfo {
+        name: "ConeCondition",
+        description: "the backend accepts cones only under some options",
+        resolution,
+    };
+
+    let reformulation = ReformulationInfo {
+        name: "ConeReformulation",
+        apply: "reformulate the cones first",
+        copy: "reformulate a copy of the cones first",
+    };
+
+    let unconfirmed = [
+        RouteKind::NativeIf(condition(ConditionResolution::ByProfile)),
+        RouteKind::NativeIf(condition(ConditionResolution::ByAlternative)),
+        RouteKind::After(reformulation),
+        RouteKind::NativeIfElse(condition(ConditionResolution::ByProfile), reformulation),
+    ];
+
+    for route in unconfirmed {
+        let model = Model::untyped("unconfirmed cones");
+        disks(&model);
+        let backend = ConeProfile { route, ..ConeProfile::native(true, true) };
+        let mut solver = backend.with_gdp(GdpReformulationOptions::new(Hull::default()));
+        solver.solve(&model, &()).unwrap();
+        assert!(solver.into_inner().heads.is_empty(), "{route:?} kept explicit cones");
+        let report = &model.gdp_reformulations()[0];
+        assert!(
+            report
+                .soc_constraints
+                .iter()
+                .all(|c| c.constraints.iter().all(|g| g.algebraic().is_some())),
+            "{route:?}"
+        );
+    }
+
+    let model = Model::untyped("backend-checked cones");
+    disks(&model);
+    let route = RouteKind::NativeIf(condition(ConditionResolution::ByBackend));
+    let backend = ConeProfile { route, ..ConeProfile::native(true, false) };
+    let mut solver = backend.with_gdp(GdpReformulationOptions::new(Hull::default()));
+    solver.solve(&model, &()).unwrap();
+    assert_eq!(solver.into_inner().heads, [SocKind::Standard; 2]);
 }
 
 #[test]

@@ -7,10 +7,31 @@ use oximo_core::{ConstraintId, Model, ModelId, SocConstraintId, VarId};
 use oximo_solver::reconstruct::{
     ProjectionError, SourceCoordinates, SourceProjection, SourceProjectionPlan,
 };
-use oximo_solver::{Solver, SolverError, SolverResult};
+use oximo_solver::{PairSignature, Solver, SolverError, SolverProfile, SolverResult};
 use thiserror::Error;
 
 use crate::{GdpConeOutput, GdpError, GdpReformulateExt, GdpReformulationOptions};
+
+/// Whether the backend takes explicit cones of kind `S` as they are, so the
+/// reformulation may keep them.
+///
+/// A route under a condition the profile or a requirement alternative must
+/// resolve, or behind a reformulation, may still reject explicit cones, so
+/// those get the algebraic form. External uncertainty about the sub-solver
+/// does not change the declared route and keeps the cones, as before.
+fn routes_natively<S: 'static>(profile: &SolverProfile) -> bool {
+    use oximo_core::target::{ConditionInfo, ConditionResolution, RouteKind};
+    matches!(
+        profile.route(PairSignature::of::<oximo_core::VectorAffineData, S>()),
+        Some(
+            RouteKind::Native
+                | RouteKind::NativeIf(ConditionInfo {
+                    resolution: ConditionResolution::ByBackend,
+                    ..
+                })
+        )
+    )
+}
 
 /// A reformulation or backend failure from [`GdpSolver::solve`].
 #[derive(Debug, Error)]
@@ -84,9 +105,8 @@ impl<S: Solver> GdpSolver<S> {
         opts: &S::Options,
     ) -> Result<SolverResult, GdpSolveError> {
         let profile = self.solver.profile(opts);
-        let soc = profile.declares::<oximo_core::VectorAffineData, oximo_core::SecondOrderCone>();
-        let rotated =
-            profile.declares::<oximo_core::VectorAffineData, oximo_core::RotatedSecondOrderCone>();
+        let soc = routes_natively::<oximo_core::SecondOrderCone>(&profile);
+        let rotated = routes_natively::<oximo_core::RotatedSecondOrderCone>(&profile);
         drop(profile);
         let requested = self.options.cone_output();
         let accepted = match requested {
