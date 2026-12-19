@@ -207,7 +207,7 @@ fn binary(op: BinaryOp, a: Bounds, b: Bounds) -> Result<Bounds, BoundError> {
             Ok(libm_bounds(op.apply(a.lower, b.lower), op.apply(a.upper, b.lower)))
         }
         BinaryOp::CEntropy => {
-            require(a.lower >= 0.0 && b.lower > -CENTROPY_Z, "centropy", &[a, b])?;
+            require(a.lower > -CENTROPY_Z && b.lower > -CENTROPY_Z, "centropy", &[a, b])?;
             let shift = Bounds::point(CENTROPY_Z);
             let log_ratio =
                 unary(UnaryOp::Log, a.add(shift))?.add(unary(UnaryOp::Log, b.add(shift))?.neg());
@@ -1078,6 +1078,24 @@ mod tests {
         assert_eq!(fract(-0.5, 0.5), (-0.5, 0.5));
         assert_eq!(fract(1.5, 2.5), (0.0, 1.0));
         assert_eq!(fract(0.0, f64::INFINITY), (0.0, 1.0));
+    }
+
+    #[test]
+    fn centropy_accepts_inputs_above_minus_z() {
+        let (x, y) = (-5e-21, 0.0);
+        let bounds = binary(BinaryOp::CEntropy, Bounds::point(x), Bounds::point(y)).unwrap();
+        encloses(bounds, BinaryOp::CEntropy.apply(x, y));
+
+        let bounds =
+            binary(BinaryOp::CEntropy, Bounds::new(-5e-21, 2.0), Bounds::new(0.0, 3.0)).unwrap();
+        for x in [-5e-21, 0.0, 1.0, 2.0] {
+            for y in [0.0, 1.5, 3.0] {
+                encloses(bounds, BinaryOp::CEntropy.apply(x, y));
+            }
+        }
+
+        let below = binary(BinaryOp::CEntropy, Bounds::point(-2e-20), Bounds::point(0.0));
+        assert!(matches!(below, Err(BoundError::Domain { operation: "centropy", .. })));
     }
 
     #[test]
