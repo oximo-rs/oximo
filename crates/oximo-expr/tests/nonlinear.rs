@@ -258,5 +258,5 @@ fn binary_functions_render_fold_and_classify_as_nonlinear() {
     let seven = arena.constant(7.0);
     let folded = arena.push(ExprNode::Binary(oximo_expr::BinaryOp::Rem, seven, three));
     let folded = simplify(&mut arena, folded);
-    assert!(matches!(arena.get(folded), ExprNode::Const(v) if *v == 1.0));
+    assert!(matches!(arena.get(folded), ExprNode::Const(v) if v.to_bits() == 1.0f64.to_bits()));
 }

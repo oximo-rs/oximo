@@ -192,6 +192,7 @@ fn pow(base: Bounds, exponent: Bounds) -> Result<Bounds, BoundError> {
     unary(UnaryOp::Exp, unary(UnaryOp::Log, base)?.mul(exponent))
 }
 
+#[expect(clippy::float_cmp, reason = "only exactly equal endpoints represent a constant exponent")]
 fn binary(op: BinaryOp, a: Bounds, b: Bounds) -> Result<Bounds, BoundError> {
     match op {
         BinaryOp::Rem => {
@@ -215,6 +216,7 @@ fn binary(op: BinaryOp, a: Bounds, b: Bounds) -> Result<Bounds, BoundError> {
     }
 }
 
+#[expect(clippy::float_cmp, reason = "equal integer parts keep `fract` monotone")]
 fn unary(op: UnaryOp, b: Bounds) -> Result<Bounds, BoundError> {
     use UnaryOp as U;
     let (lo, hi) = (b.lower, b.upper);
