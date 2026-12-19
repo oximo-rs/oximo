@@ -31,9 +31,9 @@ pub use analysis::ExpressionOperator;
 #[doc(hidden)]
 pub use analysis::{ExpressionAnalysis, ExpressionSummary};
 pub use arena::{
-    Children, ExprArena, ExprArenaBatchGuard, ExprArenaCell, ExprArenaSnapshot,
-    ExprArenaWriteGuard, ExprId, ExprIdRemap, ExprNode, ForkOutput, FrozenExprArena, ModelId,
-    ModelMismatchError, ParamId, ParameterSnapshot, UnaryOp, VarId,
+    BinaryOp, CENTROPY_Z, Children, ExprArena, ExprArenaBatchGuard, ExprArenaCell,
+    ExprArenaSnapshot, ExprArenaWriteGuard, ExprId, ExprIdRemap, ExprNode, ForkOutput,
+    FrozenExprArena, ModelId, ModelMismatchError, ParamId, ParameterSnapshot, UnaryOp, VarId,
 };
 pub use captured::CapturedExpr;
 #[cfg(test)]

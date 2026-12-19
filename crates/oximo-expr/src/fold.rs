@@ -73,7 +73,10 @@ pub(crate) fn validate_numeric_inputs(
                 stack.extend_from_slice(c);
             }
             ExprNode::Unary(_, child) => stack.push(*child),
-            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+            ExprNode::Pow(a, b)
+            | ExprNode::Div(a, b)
+            | ExprNode::Atan2(a, b)
+            | ExprNode::Binary(_, a, b) => {
                 stack.extend_from_slice(&[*a, *b]);
             }
             ExprNode::Const(_) | ExprNode::Var(_) => {}
@@ -105,6 +108,7 @@ fn is_compound(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
             | ExprNode::Pow(_, _)
             | ExprNode::Div(_, _)
             | ExprNode::Atan2(_, _)
+            | ExprNode::Binary(_, _, _)
     )
 }
 
@@ -143,7 +147,10 @@ fn shared_nodes(arena: &(impl ArenaAccess + ?Sized), root: ExprId) -> FxHashSet<
                     }
                 }
             }
-            ExprNode::Pow(base, exp) | ExprNode::Div(base, exp) | ExprNode::Atan2(base, exp) => {
+            ExprNode::Pow(base, exp)
+            | ExprNode::Div(base, exp)
+            | ExprNode::Atan2(base, exp)
+            | ExprNode::Binary(_, base, exp) => {
                 for &child in &[*base, *exp] {
                     if !is_compound(arena, child) {
                         continue;

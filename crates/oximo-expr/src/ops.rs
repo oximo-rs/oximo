@@ -1,5 +1,5 @@
 use crate::degree::{AddDegree, Degree, DivDegree, ExpressionDegree, MulDegree, Nonlinear};
-use std::ops::{Add, Div, Mul, Neg, Sub};
+use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
 
 use crate::arena::{Children, ExprArenaCell, ExprId, ExprNode};
 use crate::handle::Expr;
@@ -794,6 +794,53 @@ macro_rules! sum_leaves {
 }
 sum_leaves!(crate::VariableDegree => crate::Affine);
 sum_leaves!(crate::ParameterDegree => crate::Constant);
+
+// Truncated remainder (`%`).
+macro_rules! rem_ops {
+    ($lhs:ty, $rhs:ty) => {
+        impl<'a, L: Degree, R: Degree> Rem<$rhs> for $lhs {
+            type Output = Expr<'a, Nonlinear>;
+            fn rem(self, rhs: $rhs) -> Expr<'a, Nonlinear> {
+                self.modulo(&rhs)
+            }
+        }
+    };
+}
+rem_ops!(Expr<'a, L>, Expr<'a, R>);
+rem_ops!(Expr<'a, L>, &Expr<'a, R>);
+rem_ops!(&Expr<'a, L>, Expr<'a, R>);
+rem_ops!(&Expr<'a, L>, &Expr<'a, R>);
+
+macro_rules! rem_scalar {
+    ($scalar:ty) => {
+        impl<'a, D: Degree> Rem<$scalar> for Expr<'a, D> {
+            type Output = Expr<'a, Nonlinear>;
+            fn rem(self, rhs: $scalar) -> Expr<'a, Nonlinear> {
+                self.binary_scalar(crate::BinaryOp::Rem, f64::from(rhs))
+            }
+        }
+        impl<'a, D: Degree> Rem<$scalar> for &Expr<'a, D> {
+            type Output = Expr<'a, Nonlinear>;
+            fn rem(self, rhs: $scalar) -> Expr<'a, Nonlinear> {
+                self.binary_scalar(crate::BinaryOp::Rem, f64::from(rhs))
+            }
+        }
+        impl<'a, D: Degree> Rem<Expr<'a, D>> for $scalar {
+            type Output = Expr<'a, Nonlinear>;
+            fn rem(self, rhs: Expr<'a, D>) -> Expr<'a, Nonlinear> {
+                Expr::constant(rhs.arena(), f64::from(self)).modulo(&rhs)
+            }
+        }
+        impl<'a, D: Degree> Rem<&Expr<'a, D>> for $scalar {
+            type Output = Expr<'a, Nonlinear>;
+            fn rem(self, rhs: &Expr<'a, D>) -> Expr<'a, Nonlinear> {
+                Expr::constant(rhs.arena(), f64::from(self)).modulo(rhs)
+            }
+        }
+    };
+}
+rem_scalar!(f64);
+rem_scalar!(i32);
 
 #[cfg(test)]
 mod tests {

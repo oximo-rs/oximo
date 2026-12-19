@@ -565,6 +565,88 @@ impl<'a, D: Degree> Expr<'a, D> {
         self.unary(UnaryOp::Atanh)
     }
 
+    /// Largest integer not greater than the expression.
+    pub fn floor(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Floor)
+    }
+
+    /// Smallest integer not less than the expression.
+    pub fn ceil(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Ceil)
+    }
+
+    /// Integer part, rounding toward zero.
+    pub fn trunc(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Trunc)
+    }
+
+    /// Nearest integer, rounding halves away from zero (Rust's `f64::round`).
+    pub fn round(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Round)
+    }
+
+    /// Fractional part `x - trunc(x)`, which has the sign of `x`
+    /// (Rust's `f64::fract`).
+    pub fn fract(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Fract)
+    }
+
+    /// Entropy `-x ln(x)` for `x >= 0`, with `entropy(0) = 0`.
+    pub fn entropy(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::Entropy)
+    }
+
+    /// Standard normal cumulative distribution function `phi(x)`.
+    pub fn norm_cdf(&self) -> Expr<'a, Nonlinear> {
+        self.unary(UnaryOp::NormCdf)
+    }
+
+    /// Signed power `sign(x) |x|^p`.
+    ///
+    /// # Panics
+    /// Panics unless `p` is finite and positive.
+    pub fn signpow(&self, p: f64) -> Expr<'a, Nonlinear> {
+        assert!(p.is_finite() && p > 0.0, "signpow exponent must be finite and positive, got {p}");
+        let id = self.arena.with_mut(|arena| {
+            self.seal_in(arena);
+            let exponent = arena.constant(p);
+            arena.push_immutable(ExprNode::Binary(crate::BinaryOp::SignPow, self.id, exponent))
+        });
+        Expr::from_id(id, self.arena)
+    }
+
+    /// Cross-entropy `x ln((x + Z) / (y + Z))` with `Z =` [`crate::CENTROPY_Z`],
+    /// which is `0` at `x = 0`.
+    pub fn centropy<E: ExprInput<'a>>(&self, y: E) -> Expr<'a, Nonlinear> {
+        self.binary(crate::BinaryOp::CEntropy, y.as_expression())
+    }
+
+    /// Truncated remainder `x - c trunc(x / c)`, the same as the `%` operator.
+    pub fn modulo<E: ExprInput<'a>>(&self, divisor: E) -> Expr<'a, Nonlinear> {
+        self.binary(crate::BinaryOp::Rem, divisor.as_expression())
+    }
+
+    fn binary<E: Degree>(&self, op: crate::BinaryOp, other: &Expr<'a, E>) -> Expr<'a, Nonlinear> {
+        self.assert_same_arena(other);
+        let id = self.arena.with_mut(|arena| {
+            self.seal_in(arena);
+            other.seal_in(arena);
+            arena.push_immutable(ExprNode::Binary(op, self.id, other.id))
+        });
+
+        Expr::from_id(id, self.arena)
+    }
+
+    pub(crate) fn binary_scalar(&self, op: crate::BinaryOp, value: f64) -> Expr<'a, Nonlinear> {
+        let id = self.arena.with_mut(|arena| {
+            self.seal_in(arena);
+            let constant = arena.constant(value);
+            arena.push_immutable(ExprNode::Binary(op, self.id, constant))
+        });
+
+        Expr::from_id(id, self.arena)
+    }
+
     /// Two-argument arctangent in Rust's `y.atan2(x)` argument order.
     pub fn atan2<E: ExprInput<'a>>(&self, x: E) -> Expr<'a, Nonlinear> {
         let x = x.as_expression();
