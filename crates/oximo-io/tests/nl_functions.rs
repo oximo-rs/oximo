@@ -173,3 +173,38 @@ fn undocumented_unary_families_return_typed_errors() {
         ));
     }
 }
+
+#[test]
+fn step_functions_round_trip_through_ampl_opcodes() {
+    let m = Model::untyped("nl_steps");
+    variable!(m, -3.0 <= x <= 3.0);
+    objective!(m, Min, x.floor() + x.ceil() + x.trunc() + x % 0.75);
+    let text = to_nl_string(&m).unwrap();
+    for opcode in ["o13", "o14", "o58", "o4"] {
+        assert!(text.lines().any(|line| line == opcode), "missing {opcode}:\n{text}");
+    }
+    let back = read_nl(text.as_bytes()).unwrap();
+    for x in [-2.6, -1.0, 0.3, 2.5] {
+        assert_eq!(objective_value(&back, x), objective_value(&m, x), "x = {x}");
+    }
+}
+
+#[test]
+fn functions_without_ampl_opcodes_are_rejected() {
+    for (name, build) in [
+        ("round", (|x: Expr<'_>| x.round()) as fn(Expr<'_>) -> Expr<'_, _>),
+        ("frac", |x| x.fract()),
+        ("entropy", |x| x.entropy()),
+        ("normcdf", |x| x.norm_cdf()),
+        ("signpower", |x| x.signpow(1.5)),
+    ] {
+        let m = Model::untyped(name);
+        variable!(m, 0.5 <= x <= 3.0);
+        objective!(m, Min, build(x.into()));
+        let error = to_nl_string(&m).unwrap_err();
+        assert!(
+            matches!(error, IoError::UnsupportedNonlinearOperator { operator } if operator == name),
+            "{name}: {error:?}"
+        );
+    }
+}

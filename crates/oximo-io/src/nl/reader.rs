@@ -630,8 +630,8 @@ fn parse_binary_expr(b: &mut Bin<'_>, depth: usize) -> Result<Node, IoError> {
             let c = u32::try_from(nonneg(b.i32()?, "opcode")?)
                 .map_err(|_| invalid("binary", "opcode out of range"))?;
             let ar = match c {
-                15 | 16 | 37..=47 | 49..=53 => 1,
-                0 | 1 | 2 | 3 | 5 | 48 => 2,
+                13..=16 | 37..=47 | 49..=53 => 1,
+                0..=5 | 48 | 58 => 2,
                 11 | 12 | 54 => nonneg(b.i32()?, "n-ary operator arity")?,
                 _ => {
                     return Err(IoError::UnsupportedNl {
@@ -680,8 +680,8 @@ fn parse_expr(lines: &[String], i: &mut usize, depth: usize) -> Result<Node, IoE
         .parse()
         .map_err(|_| invalid("expression", "bad opcode"))?;
     let arity = match code {
-        15 | 16 | 37..=47 | 49..=53 => 1,
-        0 | 1 | 2 | 3 | 5 | 48 => 2,
+        13..=16 | 37..=47 | 49..=53 => 1,
+        0..=5 | 48 | 58 => 2,
         11 | 12 | 54 => {
             if *i >= lines.len() {
                 return Err(invalid("expression", "missing sum arity"));
@@ -837,6 +837,8 @@ fn lower<'a>(
             let child_depth = next_expression_depth(depth)?;
             let x = lower(m, vars, *a, child_depth)?;
             Ok(match c {
+                13 => x.floor().as_dynamic(),
+                14 => x.ceil().as_dynamic(),
                 15 => x.abs().as_dynamic(),
                 16 => -x,
                 37 => x.tanh().as_dynamic(),
@@ -858,6 +860,16 @@ fn lower<'a>(
                 _ => return Err(invalid("expression", "unsupported unary opcode")),
             })
         }
+        Node::Binary(58, a, b) => {
+            if !matches!(*b, Node::Const(digits) if digits == 0.0) {
+                return Err(IoError::UnsupportedNl {
+                    section: "expression".into(),
+                    feature: "trunc with nonzero digits".into(),
+                });
+            }
+            let child_depth = next_expression_depth(depth)?;
+            Ok(lower(m, vars, *a, child_depth)?.trunc().as_dynamic())
+        }
         Node::Binary(c, a, b) => {
             let child_depth = next_expression_depth(depth)?;
             let x = lower(m, vars, *a, child_depth)?;
@@ -867,6 +879,7 @@ fn lower<'a>(
                 1 => x - y,
                 2 => x * y,
                 3 => x / y,
+                4 => (x % y).as_dynamic(),
                 5 => x.pow(y),
                 48 => x.atan2(y).as_dynamic(),
                 _ => return Err(invalid("expression", "unsupported binary opcode")),

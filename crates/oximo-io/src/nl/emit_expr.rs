@@ -2,26 +2,30 @@
 //!
 //! Mapping (D. M. Gay, operator Tables 4 unary, 6 binary, 8 n-ary, 11 n-ary operators).
 //!
-//! | `ExprNode`        | NL opcode                                   |
-//! |-------------------|---------------------------------------------|
-//! | `Const(c)`        | `n<c>` (binary picks `s`/`l`/`n`)           |
-//! | `Var(v)`          | `v<permuted_idx>`                           |
-//! | `Unary(Neg, x)`   | `o16`                                       |
-//! | `Add(2)`          | `o0` (binary plus)                          |
-//! | `Add(>=3)`        | `o54 <N>` (n-ary sumlist)                   |
-//! | `Mul(2)`          | `o2` (binary times)                         |
-//! | `Mul(>=3)`        | left-folded `o2` chain                      |
-//! | `Pow(b, e)`       | `o5`                                        |
-//! | `Div(n, d)`       | `o3`                                        |
-//! | `Unary`           | documented unary opcodes (see `emit_unary`) |
-//! | `Atan2(y, x)`     | `o48`                                       |
-//! | `Min/Max`         | `o11`/`o12` with arity and children        |
-//! | `Linear`          | expanded to `o54 <N+1>` of `o2 n_c v`       |
+//! | `ExprNode`          | NL opcode                                   |
+//! |---------------------|---------------------------------------------|
+//! | `Const(c)`          | `n<c>` (binary picks `s`/`l`/`n`)           |
+//! | `Var(v)`            | `v<permuted_idx>`                           |
+//! | `Unary(Neg, x)`     | `o16`                                       |
+//! | `Add(2)`            | `o0` (binary plus)                          |
+//! | `Add(>=3)`          | `o54 <N>` (n-ary sumlist)                   |
+//! | `Mul(2)`            | `o2` (binary times)                         |
+//! | `Mul(>=3)`          | left-folded `o2` chain                      |
+//! | `Pow(b, e)`         | `o5`                                        |
+//! | `Div(n, d)`         | `o3`                                        |
+//! | `Unary`             | documented unary opcodes (see `emit_unary`) |
+//! | `Atan2(y, x)`       | `o48`                                       |
+//! | `Unary(Floor/Ceil)` | `o13`/`o14`                                 |
+//! | `Unary(Trunc, x)`   | `o58` (`trunc(x, 0)`)                       |
+//! | `Binary(Rem)`       | `o4`                                        |
+//! | `Min/Max`           | `o11`/`o12` with arity and children         |
+//! | `Linear`            | expanded to `o54 <N+1>` of `o2 n_c v`       |
 
 use std::io::Write;
 
 use oximo_expr::{
-    AffineResidual, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear,
+    AffineResidual, BinaryOp, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId,
+    extract_linear,
 };
 use rustc_hash::FxHashMap;
 
@@ -101,6 +105,12 @@ fn emit_signed<'a, W: Write>(
     }
 }
 
+enum Task {
+    Node(ExprId),
+    Num(f64),
+}
+
+#[expect(clippy::too_many_lines, reason = "one match arm per operator")]
 pub(crate) fn emit_expr<'a, W: Write>(
     w: &mut Writer<'_, W>,
     arena: &'a ExprArena,
@@ -108,9 +118,16 @@ pub(crate) fn emit_expr<'a, W: Write>(
     id: ExprId,
     cache: &mut EmitCache<'a>,
 ) -> Result<(), IoError> {
-    let mut pending = vec![id];
+    let mut pending = vec![Task::Node(id)];
     let mut affine = FxHashMap::default();
-    while let Some(id) = pending.pop() {
+    while let Some(task) = pending.pop() {
+        let id = match task {
+            Task::Node(id) => id,
+            Task::Num(value) => {
+                w.num(value)?;
+                continue;
+            }
+        };
         // Normalize maximal affine arithmetic inside nonlinear expressions.
         if matches!(
             arena.get(id),
@@ -141,9 +158,14 @@ pub(crate) fn emit_expr<'a, W: Write>(
                 w.var(idx)?;
             }
             ExprNode::Param(p) => w.num(arena.param_value(*p))?,
+            ExprNode::Unary(UnaryOp::Trunc, x) => {
+                w.op(58)?;
+                pending.push(Task::Num(0.0));
+                pending.push(Task::Node(*x));
+            }
             ExprNode::Unary(op, x) => {
                 emit_unary(w, *op)?;
-                pending.push(*x);
+                pending.push(Task::Node(*x));
             }
             ExprNode::Add(children) => {
                 match children.len() {
@@ -156,7 +178,7 @@ pub(crate) fn emit_expr<'a, W: Write>(
                         w.eor()?;
                     }
                 }
-                pending.extend(children.iter().rev().copied());
+                pending.extend(children.iter().rev().copied().map(Task::Node));
             }
             ExprNode::Mul(children) => {
                 if children.is_empty() {
@@ -166,26 +188,33 @@ pub(crate) fn emit_expr<'a, W: Write>(
                     for _ in 1..children.len() {
                         w.op(2)?;
                     }
-                    pending.extend(children.iter().rev().copied());
+                    pending.extend(children.iter().rev().copied().map(Task::Node));
                 }
             }
             ExprNode::Pow(b, e) => {
                 w.op(5)?;
-                pending.extend([*e, *b]);
+                pending.extend([Task::Node(*e), Task::Node(*b)]);
             }
             ExprNode::Div(num, den) => {
                 w.op(3)?;
-                pending.extend([*den, *num]);
+                pending.extend([Task::Node(*den), Task::Node(*num)]);
             }
             ExprNode::Atan2(y, x) => {
                 w.op(48)?;
-                pending.extend([*x, *y]);
+                pending.extend([Task::Node(*x), Task::Node(*y)]);
+            }
+            ExprNode::Binary(BinaryOp::Rem, x, c) => {
+                w.op(4)?;
+                pending.extend([Task::Node(*c), Task::Node(*x)]);
+            }
+            ExprNode::Binary(op, _, _) => {
+                return Err(IoError::UnsupportedNonlinearOperator { operator: op.name() });
             }
             ExprNode::Min(children) | ExprNode::Max(children) => {
                 w.op(if matches!(arena.get(id), ExprNode::Min(_)) { 11 } else { 12 })?;
                 w.int(i64::try_from(children.len()).expect("arity"))?;
                 w.eor()?;
-                pending.extend(children.iter().rev().copied());
+                pending.extend(children.iter().rev().copied().map(Task::Node));
             }
             ExprNode::Linear { coeffs, constant } => {
                 emit_linear_inline(w, var_index, coeffs, *constant)?;
@@ -313,10 +342,19 @@ fn emit_unary<W: Write>(w: &mut Writer<'_, W>, op: UnaryOp) -> Result<(), IoErro
         UnaryOp::Asinh => 50,
         UnaryOp::Acosh => 52,
         UnaryOp::Atanh => 47,
-        UnaryOp::Cbrt | UnaryOp::Expm1 | UnaryOp::Log2 | UnaryOp::Log1p => {
+        UnaryOp::Floor => 13,
+        UnaryOp::Ceil => 14,
+        UnaryOp::Cbrt
+        | UnaryOp::Expm1
+        | UnaryOp::Log2
+        | UnaryOp::Log1p
+        | UnaryOp::Round
+        | UnaryOp::Fract
+        | UnaryOp::Entropy
+        | UnaryOp::NormCdf => {
             return Err(IoError::UnsupportedNonlinearOperator { operator: op.name() });
         }
-        UnaryOp::Exp2 => unreachable!(),
+        UnaryOp::Exp2 | UnaryOp::Trunc => unreachable!(),
     };
     w.op(opcode)?;
     Ok(())
