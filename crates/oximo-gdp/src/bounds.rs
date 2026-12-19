@@ -2,7 +2,9 @@
 
 use oximo_core::gdp::BooleanId;
 use oximo_core::{AlgebraicConstraint, ConstraintId, Domain, ResolvedVariable};
-use oximo_expr::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, extract_linear};
+use oximo_expr::{
+    BinaryOp, CENTROPY_Z, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, extract_linear,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::ops::Deref;
@@ -190,6 +192,29 @@ fn pow(base: Bounds, exponent: Bounds) -> Result<Bounds, BoundError> {
     unary(UnaryOp::Exp, unary(UnaryOp::Log, base)?.mul(exponent))
 }
 
+fn binary(op: BinaryOp, a: Bounds, b: Bounds) -> Result<Bounds, BoundError> {
+    match op {
+        BinaryOp::Rem => {
+            require(!b.contains_zero(), "mod", &[a, b])?;
+            let m = b.lower.abs().max(b.upper.abs());
+            let lower = if a.lower >= 0.0 { 0.0 } else { a.lower.max(-m) };
+            let upper = if a.upper <= 0.0 { 0.0 } else { a.upper.min(m) };
+            Ok(Bounds::new(lower, upper))
+        }
+        BinaryOp::SignPow => {
+            require(b.lower == b.upper && b.lower > 0.0, "signpower", &[a, b])?;
+            Ok(libm_bounds(op.apply(a.lower, b.lower), op.apply(a.upper, b.lower)))
+        }
+        BinaryOp::CEntropy => {
+            require(a.lower >= 0.0 && b.lower > -CENTROPY_Z, "centropy", &[a, b])?;
+            let shift = Bounds::point(CENTROPY_Z);
+            let log_ratio =
+                unary(UnaryOp::Log, a.add(shift))?.add(unary(UnaryOp::Log, b.add(shift))?.neg());
+            Ok(a.mul(log_ratio))
+        }
+    }
+}
+
 fn unary(op: UnaryOp, b: Bounds) -> Result<Bounds, BoundError> {
     use UnaryOp as U;
     let (lo, hi) = (b.lower, b.upper);
@@ -253,6 +278,28 @@ fn unary(op: UnaryOp, b: Bounds) -> Result<Bounds, BoundError> {
             require(lo > -1.0 && hi < 1.0, "atanh", &[b])?;
             libm_bounds(lo.atanh(), hi.atanh())
         }
+        U::Floor | U::Ceil | U::Trunc | U::Round => {
+            return Ok(Bounds::new(op.apply(lo), op.apply(hi)));
+        }
+        U::Fract => {
+            return Ok(if lo.is_finite() && hi.is_finite() && lo.trunc() == hi.trunc() {
+                Bounds::new(op.apply(lo), op.apply(hi))
+            } else if lo >= 0.0 {
+                Bounds::new(0.0, 1.0)
+            } else if hi <= 0.0 {
+                Bounds::new(-1.0, 0.0)
+            } else {
+                Bounds::new(-1.0, 1.0)
+            });
+        }
+        U::Entropy => {
+            require(lo >= 0.0, "entropy", &[b])?;
+            let (a, c) = (op.apply(lo), op.apply(hi));
+            let peak = std::f64::consts::E.recip();
+            let upper = if lo <= peak && peak <= hi { peak } else { a.max(c) };
+            libm_bounds(a.min(c), upper)
+        }
+        U::NormCdf => libm_bounds(op.apply(lo), op.apply(hi)),
     };
 
     match op {
@@ -263,6 +310,10 @@ fn unary(op: UnaryOp, b: Bounds) -> Result<Bounds, BoundError> {
             result.upper = result.upper.min(1.0);
         }
         U::Expm1 => result.lower = result.lower.max(-1.0),
+        U::NormCdf => {
+            result.lower = result.lower.max(0.0);
+            result.upper = result.upper.min(1.0);
+        }
         _ => {}
     }
 
@@ -793,7 +844,10 @@ impl<'a> Bounder<'a> {
                     | ExprNode::Min(cs)
                     | ExprNode::Max(cs) => self.stack.extend(cs.iter().map(|&c| (c, false))),
                     ExprNode::Unary(_, c) => self.stack.push((*c, false)),
-                    ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+                    ExprNode::Pow(a, b)
+                    | ExprNode::Div(a, b)
+                    | ExprNode::Atan2(a, b)
+                    | ExprNode::Binary(_, a, b) => {
                         self.stack.push((*a, false));
                         self.stack.push((*b, false));
                     }
@@ -852,6 +906,7 @@ impl<'a> Bounder<'a> {
                     )?;
                     Bounds::new(down(-PI), up(PI))
                 }
+                ExprNode::Binary(op, a, b) => binary(*op, child(*a), child(*b))?,
                 ExprNode::Min(cs) => Bounds::new(
                     cs.iter().map(|&c| child(c).lower).fold(f64::INFINITY, f64::min),
                     cs.iter().map(|&c| child(c).upper).fold(f64::INFINITY, f64::min),
@@ -1008,6 +1063,19 @@ mod tests {
     use oximo_expr::evaluate;
     fn encloses(bounds: Bounds, value: f64) {
         assert!(bounds.lower <= value && value <= bounds.upper, "{value} outside {bounds:?}");
+    }
+
+    #[test]
+    fn fract_is_monotone_within_one_integer_interval() {
+        let fract = |lo, hi| {
+            let b = unary(UnaryOp::Fract, Bounds::new(lo, hi)).unwrap();
+            (b.lower, b.upper)
+        };
+        assert_eq!(fract(2.25, 2.75), (0.25, 0.75));
+        assert_eq!(fract(-2.75, -2.25), (-0.75, -0.25));
+        assert_eq!(fract(-0.5, 0.5), (-0.5, 0.5));
+        assert_eq!(fract(1.5, 2.5), (0.0, 1.0));
+        assert_eq!(fract(0.0, f64::INFINITY), (0.0, 1.0));
     }
 
     #[test]
