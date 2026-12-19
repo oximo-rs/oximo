@@ -204,7 +204,14 @@ fn binary(op: BinaryOp, a: Bounds, b: Bounds) -> Result<Bounds, BoundError> {
         }
         BinaryOp::SignPow => {
             require(b.lower == b.upper && b.lower > 0.0, "signpower", &[a, b])?;
-            Ok(libm_bounds(op.apply(a.lower, b.lower), op.apply(a.upper, b.lower)))
+            let mut result = libm_bounds(op.apply(a.lower, b.lower), op.apply(a.upper, b.lower));
+            if a.lower >= 0.0 {
+                result.lower = result.lower.max(0.0);
+            }
+            if a.upper <= 0.0 {
+                result.upper = result.upper.min(0.0);
+            }
+            Ok(result)
         }
         BinaryOp::CEntropy => {
             require(a.lower > -CENTROPY_Z && b.lower > -CENTROPY_Z, "centropy", &[a, b])?;
@@ -312,6 +319,7 @@ fn unary(op: UnaryOp, b: Bounds) -> Result<Bounds, BoundError> {
             result.upper = result.upper.min(1.0);
         }
         U::Expm1 => result.lower = result.lower.max(-1.0),
+        U::Entropy if hi <= 1.0 => result.lower = result.lower.max(0.0),
         U::NormCdf => {
             result.lower = result.lower.max(0.0);
             result.upper = result.upper.min(1.0);
@@ -1096,6 +1104,28 @@ mod tests {
 
         let below = binary(BinaryOp::CEntropy, Bounds::point(-2e-20), Bounds::point(0.0));
         assert!(matches!(below, Err(BoundError::Domain { operation: "centropy", .. })));
+    }
+
+    #[test]
+    fn entropy_and_signpower_keep_known_signs() {
+        let unit = Bounds::new(0.0, 1.0);
+        let entropy = unary(UnaryOp::Entropy, unit).unwrap();
+        assert!(
+            entropy.lower.to_bits() == 0.0_f64.to_bits() && unary(UnaryOp::Sqrt, entropy).is_ok()
+        );
+        assert!(unary(UnaryOp::Entropy, Bounds::new(0.0, 3.0)).unwrap().lower < 0.0);
+
+        let two = Bounds::point(2.0);
+        let positive = binary(BinaryOp::SignPow, unit, two).unwrap();
+        assert!(
+            positive.lower.to_bits() == 0.0_f64.to_bits() && unary(UnaryOp::Sqrt, positive).is_ok()
+        );
+
+        let negative = binary(BinaryOp::SignPow, Bounds::new(-1.0, 0.0), two).unwrap();
+        assert_eq!(negative.upper.to_bits(), 0.0_f64.to_bits());
+
+        let mixed = binary(BinaryOp::SignPow, Bounds::new(-1.0, 1.0), two).unwrap();
+        assert!(mixed.lower < -0.99 && mixed.upper > 0.99);
     }
 
     #[test]
