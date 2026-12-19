@@ -27,7 +27,9 @@ pub fn walk<V: Visitor>(arena: &ExprArena, id: ExprId, visitor: &mut V) {
             ExprNode::Unary(_, inner) => {
                 stack.push(*inner);
             }
-            ExprNode::Pow(base, exp) | ExprNode::Atan2(base, exp) => {
+            ExprNode::Pow(base, exp)
+            | ExprNode::Atan2(base, exp)
+            | ExprNode::Binary(_, base, exp) => {
                 stack.push(*exp);
                 stack.push(*base);
             }
@@ -67,7 +69,9 @@ pub fn walk_shared<V: Visitor>(arena: &ExprArena, id: ExprId, visitor: &mut V) {
             ExprNode::Unary(_, inner) => {
                 stack.push(*inner);
             }
-            ExprNode::Pow(base, exp) | ExprNode::Atan2(base, exp) => {
+            ExprNode::Pow(base, exp)
+            | ExprNode::Atan2(base, exp)
+            | ExprNode::Binary(_, base, exp) => {
                 stack.push(*exp);
                 stack.push(*base);
             }

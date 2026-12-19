@@ -3496,7 +3496,10 @@ fn variables(arena: &ExprArena, root: ExprId) -> Vec<VarId> {
                 stack.extend(cs);
             }
             ExprNode::Unary(_, c) => stack.push(*c),
-            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+            ExprNode::Pow(a, b)
+            | ExprNode::Div(a, b)
+            | ExprNode::Atan2(a, b)
+            | ExprNode::Binary(_, a, b) => {
                 stack.push(*a);
                 stack.push(*b);
             }
@@ -3532,7 +3535,10 @@ fn rewrite(
                     stack.extend(cs.iter().map(|&c| (c, false)));
                 }
                 ExprNode::Unary(_, c) => stack.push((*c, false)),
-                ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+                ExprNode::Pow(a, b)
+                | ExprNode::Div(a, b)
+                | ExprNode::Atan2(a, b)
+                | ExprNode::Binary(_, a, b) => {
                     stack.push((*a, false));
                     stack.push((*b, false));
                 }
@@ -3551,9 +3557,10 @@ fn rewrite(
                 cs.iter().all(|&c| child(c) == c)
             }
             ExprNode::Unary(_, c) => child(*c) == *c,
-            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
-                child(*a) == *a && child(*b) == *b
-            }
+            ExprNode::Pow(a, b)
+            | ExprNode::Div(a, b)
+            | ExprNode::Atan2(a, b)
+            | ExprNode::Binary(_, a, b) => child(*a) == *a && child(*b) == *b,
             _ => false,
         };
 
@@ -3614,6 +3621,7 @@ fn rewrite(
             ExprNode::Pow(a, b) => arena.push(ExprNode::Pow(child(a), child(b)))?,
             ExprNode::Div(a, b) => arena.push(ExprNode::Div(child(a), child(b)))?,
             ExprNode::Atan2(a, b) => arena.push(ExprNode::Atan2(child(a), child(b)))?,
+            ExprNode::Binary(op, a, b) => arena.push(ExprNode::Binary(op, child(a), child(b)))?,
         };
 
         cache.insert(id, rewritten);

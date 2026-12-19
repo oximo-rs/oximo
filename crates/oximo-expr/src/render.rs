@@ -170,6 +170,14 @@ pub(crate) fn render_node(
                 pending.push(RenderTask::Text(", "));
                 pending.push(RenderTask::Node(*y, PREC_ADD));
             }
+            ExprNode::Binary(op, left, right) => {
+                out.push_str(op.name());
+                out.push('(');
+                pending.push(RenderTask::Text(")"));
+                pending.push(RenderTask::Node(*right, PREC_ADD));
+                pending.push(RenderTask::Text(", "));
+                pending.push(RenderTask::Node(*left, PREC_ADD));
+            }
             ExprNode::Min(children) | ExprNode::Max(children) => {
                 out.push_str(if matches!(node, ExprNode::Min(_)) { "min(" } else { "max(" });
                 pending.push(RenderTask::Text(")"));

@@ -565,7 +565,10 @@ impl PlanBuilder {
                     stack.extend(cs);
                 }
                 ExprNode::Unary(_, c) => stack.push(*c),
-                ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+                ExprNode::Pow(a, b)
+                | ExprNode::Div(a, b)
+                | ExprNode::Atan2(a, b)
+                | ExprNode::Binary(_, a, b) => {
                     stack.push(*a);
                     stack.push(*b);
                 }
@@ -856,7 +859,10 @@ impl PlanBuilder {
                     self.dependency_stack.extend(cs);
                 }
                 ExprNode::Unary(_, c) => self.dependency_stack.push(*c),
-                ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+                ExprNode::Pow(a, b)
+                | ExprNode::Div(a, b)
+                | ExprNode::Atan2(a, b)
+                | ExprNode::Binary(_, a, b) => {
                     self.dependency_stack.push(*a);
                     self.dependency_stack.push(*b);
                 }
@@ -1015,7 +1021,10 @@ fn remap_node(node: &mut ExprNode, remap: &impl Fn(ExprId) -> ExprId) {
             }
         }
         ExprNode::Unary(_, id) => *id = remap(*id),
-        ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+        ExprNode::Pow(a, b)
+        | ExprNode::Div(a, b)
+        | ExprNode::Atan2(a, b)
+        | ExprNode::Binary(_, a, b) => {
             *a = remap(*a);
             *b = remap(*b);
         }

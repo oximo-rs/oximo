@@ -196,3 +196,70 @@ fn extrema_builder_streams_in_order_flattens_and_handles_empty() {
     assert!(oximo_expr::ExtremaBuilder::<oximo_expr::Affine>::min().finish().is_none());
     assert!(oximo_expr::ExtremaBuilder::<oximo_expr::Affine>::max().finish().is_none());
 }
+
+#[test]
+fn step_entropy_and_cdf_functions_follow_documented_semantics() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let c = |v: f64| Expr::constant(&arena, v);
+    for (expr, op, want) in [
+        (c(-2.5).floor(), UnaryOp::Floor, -3.0),
+        (c(-2.5).ceil(), UnaryOp::Ceil, -2.0),
+        (c(-2.7).trunc(), UnaryOp::Trunc, -2.0),
+        (c(-2.5).round(), UnaryOp::Round, -3.0),
+        (c(2.5).round(), UnaryOp::Round, 3.0),
+        (c(0.0).entropy(), UnaryOp::Entropy, 0.0),
+        (c(0.0).norm_cdf(), UnaryOp::NormCdf, 0.5),
+    ] {
+        assert!(matches!(arena.borrow().get(expr.id()), ExprNode::Unary(o, _) if *o == op));
+        assert_eq!(value(expr), want, "{op}");
+    }
+
+    assert!((value(c(-2.7).fract()) + 0.7).abs() < 1e-12);
+    assert!((value(c(0.5).entropy()) - 0.5 * 2f64.ln()).abs() < 1e-15);
+    assert!((value(c(1.0).norm_cdf()) - 0.841_344_746_068_542_9).abs() < 1e-15);
+    assert!((value(c(-1.959_963_984_540_054).norm_cdf()) - 0.025).abs() < 1e-15);
+}
+
+#[test]
+fn binary_functions_follow_documented_semantics() {
+    use oximo_expr::{BinaryOp, CENTROPY_Z};
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let c = |v: f64| Expr::constant(&arena, v);
+    let rem = c(-5.0) % 3.0;
+    assert!(matches!(arena.borrow().get(rem.id()), ExprNode::Binary(BinaryOp::Rem, _, _)));
+    assert_eq!(value(rem), -2.0);
+    assert_eq!(value(c(5.0).modulo(c(-3.0))), 2.0);
+    assert_eq!(value(-5.0 % c(3.0)), -2.0);
+    assert_eq!(value(c(-8.0).signpow(1.0 / 3.0)), -2.0);
+    assert_eq!(value(c(0.0).centropy(c(3.0))), 0.0);
+    assert_eq!(BinaryOp::CEntropy.apply(0.0, 1e308), 0.0);
+    let large = BinaryOp::CEntropy.apply(1e300, 1e-20);
+    assert!((large / (1e300 * (1e300_f64.ln() - 2e-20_f64.ln())) - 1.0).abs() < 1e-12);
+
+    let expected = 2.0 * ((2.0 + CENTROPY_Z) / (3.0 + CENTROPY_Z)).ln();
+    assert_eq!(value(c(2.0).centropy(c(3.0))), expected);
+}
+
+#[test]
+#[should_panic(expected = "signpow exponent must be finite and positive")]
+fn signpow_rejects_nonpositive_exponents() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let _ = Expr::constant(&arena, 2.0).signpow(0.0);
+}
+
+#[test]
+fn binary_functions_render_fold_and_classify_as_nonlinear() {
+    let mut arena = ExprArena::new();
+    let x = arena.var(VarId(0));
+    let three = arena.constant(3.0);
+    let rem = arena.push(ExprNode::Binary(oximo_expr::BinaryOp::Rem, x, three));
+    assert_eq!(classify(&arena, rem), ExprClass::Nonlinear);
+
+    let resolve = |v: VarId| format!("x{}", v.index());
+    assert_eq!(render_expr(&arena, rem, &resolve), "mod(x0, 3)");
+
+    let seven = arena.constant(7.0);
+    let folded = arena.push(ExprNode::Binary(oximo_expr::BinaryOp::Rem, seven, three));
+    let folded = simplify(&mut arena, folded);
+    assert!(matches!(arena.get(folded), ExprNode::Const(v) if v.to_bits() == 1.0f64.to_bits()));
+}

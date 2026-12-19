@@ -442,6 +442,7 @@ fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
         ExprNode::Param(p) => Some(Poly::constant(arena.param_value(*p))),
         ExprNode::Div(_, _)
         | ExprNode::Atan2(_, _)
+        | ExprNode::Binary(_, _, _)
         | ExprNode::Min(_)
         | ExprNode::Max(_)
         | ExprNode::Unary(_, _) => None,

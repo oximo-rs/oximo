@@ -63,7 +63,10 @@ impl CapturedExpr {
                     }
                 }
                 ExprNode::Unary(_, child) => *child = remap[child],
-                ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+                ExprNode::Pow(a, b)
+                | ExprNode::Div(a, b)
+                | ExprNode::Atan2(a, b)
+                | ExprNode::Binary(_, a, b) => {
                     *a = remap[a];
                     *b = remap[b];
                 }
@@ -116,6 +119,9 @@ mod tests {
         for node in [
             ExprNode::Div(a, b),
             ExprNode::Atan2(a, b),
+            ExprNode::Binary(crate::BinaryOp::Rem, a, b),
+            ExprNode::Binary(crate::BinaryOp::SignPow, a, b),
+            ExprNode::Binary(crate::BinaryOp::CEntropy, b, a),
             ExprNode::Min(smallvec![a, b, a]),
             ExprNode::Max(smallvec![b, a, b]),
         ] {

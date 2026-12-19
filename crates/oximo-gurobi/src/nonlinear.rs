@@ -632,7 +632,11 @@ fn probe_quadratic_node(
             };
             try_scale(num, 1.0 / den)
         }
-        ExprNode::Unary(_, _) | ExprNode::Atan2(_, _) | ExprNode::Min(_) | ExprNode::Max(_) => {
+        ExprNode::Unary(_, _)
+        | ExprNode::Atan2(_, _)
+        | ExprNode::Min(_)
+        | ExprNode::Max(_)
+        | ExprNode::Binary(_, _, _) => {
             return Ok(cache_quadratic_none(ctx, id));
         }
     };
@@ -656,7 +660,10 @@ fn for_each_child(node: &ExprNode, f: &mut impl FnMut(ExprId)) {
             }
         }
         ExprNode::Unary(_, inner) => f(*inner),
-        ExprNode::Pow(base, exp) | ExprNode::Div(base, exp) | ExprNode::Atan2(base, exp) => {
+        ExprNode::Pow(base, exp)
+        | ExprNode::Div(base, exp)
+        | ExprNode::Atan2(base, exp)
+        | ExprNode::Binary(_, base, exp) => {
             f(*base);
             f(*exp);
         }
@@ -937,6 +944,12 @@ fn check_node(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) -> Result<
                 operator: "atan2",
             });
         }
+        ExprNode::Binary(op, _, _) => {
+            return Err(SolverError::UnsupportedNonlinearOperator {
+                backend: "Gurobi",
+                operator: op.name(),
+            });
+        }
         ExprNode::Const(_)
         | ExprNode::Var(_)
         | ExprNode::Param(_)
@@ -1128,6 +1141,12 @@ fn append_pending(
                 tree.push_col(result, parent)?;
             }
             ExprNode::Unary(op, _) => {
+                return Err(SolverError::UnsupportedNonlinearOperator {
+                    backend: "Gurobi",
+                    operator: op.name(),
+                });
+            }
+            ExprNode::Binary(op, _, _) => {
                 return Err(SolverError::UnsupportedNonlinearOperator {
                     backend: "Gurobi",
                     operator: op.name(),

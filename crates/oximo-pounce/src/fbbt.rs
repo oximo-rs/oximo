@@ -135,9 +135,11 @@ fn emit(
             let a = slots[child];
             push(ops, FbbtOp::Sqrt(a))
         }
-        ExprNode::Unary(_, _) | ExprNode::Atan2(_, _) | ExprNode::Min(_) | ExprNode::Max(_) => {
-            push(ops, FbbtOp::Opaque)
-        }
+        ExprNode::Unary(_, _)
+        | ExprNode::Atan2(_, _)
+        | ExprNode::Binary(_, _, _)
+        | ExprNode::Min(_)
+        | ExprNode::Max(_) => push(ops, FbbtOp::Opaque),
         ExprNode::Div(lhs, rhs) => {
             let a = slots[lhs];
             let b = slots[rhs];

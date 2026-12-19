@@ -1177,7 +1177,11 @@ pub(crate) fn add_with_ownership(
 
     let rejects_eager_affine = |node: &ExprNode| match node {
         ExprNode::Unary(op, _) => *op != UnaryOp::Neg,
-        ExprNode::Div(..) | ExprNode::Atan2(..) | ExprNode::Min(_) | ExprNode::Max(_) => true,
+        ExprNode::Div(..)
+        | ExprNode::Atan2(..)
+        | ExprNode::Binary(..)
+        | ExprNode::Min(_)
+        | ExprNode::Max(_) => true,
         _ => false,
     };
 

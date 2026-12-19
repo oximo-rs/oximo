@@ -3,7 +3,8 @@ use crate::arena::{ExprArena, ExprId, ExprNode};
 /// Apply local algebraic simplifications to the subtree rooted at `id`,
 /// returning a (possibly fresh) `ExprId` that is observationally equivalent.
 ///
-/// Current rules: constant folding for unary nodes, `Pow`, `Div`, `Atan2`, and
+/// Current rules: constant folding for unary nodes, `Pow`, `Div`, `Atan2`,
+/// binary functions, and
 /// all-constant `Min`/`Max` nodes. The linear fast-path is already canonical,
 /// so we leave `Linear` and n-ary `Add`/`Mul` alone.
 ///
@@ -24,6 +25,10 @@ pub fn simplify(arena: &mut ExprArena, id: ExprId) -> ExprId {
         },
         ExprNode::Atan2(y, x) => match (arena.get(y), arena.get(x)) {
             (ExprNode::Const(y), ExprNode::Const(x)) => Some(ExprNode::Const(y.atan2(*x))),
+            _ => None,
+        },
+        ExprNode::Binary(op, left, right) => match (arena.get(left), arena.get(right)) {
+            (ExprNode::Const(l), ExprNode::Const(r)) => Some(ExprNode::Const(op.apply(*l, *r))),
             _ => None,
         },
         ExprNode::Min(children) | ExprNode::Max(children) => {

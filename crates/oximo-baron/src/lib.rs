@@ -42,7 +42,9 @@ oximo_solver::profile! {
     operators = all except [
         Unary(Cbrt), Unary(Expm1), Unary(Log2), Unary(Log1p), Unary(Sin), Unary(Cos),
         Unary(Tan), Unary(Asin), Unary(Acos), Unary(Atan), Unary(Sinh), Unary(Cosh),
-        Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2, Min, Max,
+        Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Unary(Floor), Unary(Ceil),
+        Unary(Trunc), Unary(Round), Unary(Fract), Unary(Entropy), Unary(NormCdf), Atan2, Min,
+        Max, Binary(Rem), Binary(SignPow), Binary(CEntropy),
     ];
 }
 

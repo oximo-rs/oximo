@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use oximo_expr::{ExprArena, ExprId, ExprNode, UnaryOp};
+use oximo_expr::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp};
 use rustc_hash::FxHashSet;
 
 use crate::slot::{FunctionSlot, SlotKind};
@@ -38,7 +38,10 @@ pub fn variable_support(arena: &ExprArena, root: ExprId) -> Vec<u32> {
                 stack.extend(children.iter().copied());
             }
             ExprNode::Unary(_, inner) => stack.push(*inner),
-            ExprNode::Pow(base, exp) | ExprNode::Div(base, exp) | ExprNode::Atan2(base, exp) => {
+            ExprNode::Pow(base, exp)
+            | ExprNode::Div(base, exp)
+            | ExprNode::Atan2(base, exp)
+            | ExprNode::Binary(_, base, exp) => {
                 stack.push(*base);
                 stack.push(*exp);
             }
@@ -320,7 +323,7 @@ fn push_active_children(arena: &ExprArena, id: ExprId, walk: &mut Vec<WalkAction
                 walk.push(WalkAction::ActiveEnter(*base));
             }
         },
-        ExprNode::Atan2(y, x) => {
+        ExprNode::Atan2(y, x) | ExprNode::Binary(_, y, x) => {
             walk.push(WalkAction::ActiveEnter(*x));
             walk.push(WalkAction::ActiveEnter(*y));
         }
@@ -434,9 +437,16 @@ fn build_dense_support_rows(arena: &ExprArena, workspace: &mut SparsityWorkspace
                 }
                 row
             }
-            ExprNode::Unary(UnaryOp::Neg | UnaryOp::Abs, inner) => {
-                workspace.meta[inner.index()].row
-            }
+            ExprNode::Unary(
+                UnaryOp::Neg
+                | UnaryOp::Abs
+                | UnaryOp::Floor
+                | UnaryOp::Ceil
+                | UnaryOp::Trunc
+                | UnaryOp::Round
+                | UnaryOp::Fract,
+                inner,
+            ) => workspace.meta[inner.index()].row,
             ExprNode::Add(children) if children.len() == 1 => {
                 workspace.meta[children[0].index()].row
             }
@@ -476,7 +486,13 @@ fn build_dense_support_rows(arena: &ExprArena, workspace: &mut SparsityWorkspace
                 workspace.add_clique_once(row, words);
                 row
             }
-            ExprNode::Atan2(y, x) => {
+            ExprNode::Binary(BinaryOp::Rem, y, x) => {
+                let row = workspace.alloc_row(words);
+                union_rows(&mut workspace.supports, row, workspace.meta[y.index()].row, words);
+                union_rows(&mut workspace.supports, row, workspace.meta[x.index()].row, words);
+                row
+            }
+            ExprNode::Atan2(y, x) | ExprNode::Binary(_, y, x) => {
                 let row = workspace.alloc_row(words);
                 union_rows(&mut workspace.supports, row, workspace.meta[y.index()].row, words);
                 union_rows(&mut workspace.supports, row, workspace.meta[x.index()].row, words);
@@ -628,9 +644,16 @@ fn build_sparse_support_rows(arena: &ExprArena, workspace: &mut SparsityWorkspac
                 }
                 store_sparse_scratch(workspace)
             }
-            ExprNode::Unary(UnaryOp::Neg | UnaryOp::Abs, inner) => {
-                workspace.meta[inner.index()].row
-            }
+            ExprNode::Unary(
+                UnaryOp::Neg
+                | UnaryOp::Abs
+                | UnaryOp::Floor
+                | UnaryOp::Ceil
+                | UnaryOp::Trunc
+                | UnaryOp::Round
+                | UnaryOp::Fract,
+                inner,
+            ) => workspace.meta[inner.index()].row,
             ExprNode::Add(children) if children.len() == 1 => {
                 workspace.meta[children[0].index()].row
             }
@@ -645,7 +668,8 @@ fn build_sparse_support_rows(arena: &ExprArena, workspace: &mut SparsityWorkspac
                 workspace.add_sparse_clique_once(row);
                 row
             }
-            ExprNode::Atan2(y, x) => {
+            ExprNode::Binary(BinaryOp::Rem, y, x) => sparse_union_row(workspace, [*y, *x]),
+            ExprNode::Atan2(y, x) | ExprNode::Binary(_, y, x) => {
                 let row = sparse_union_row(workspace, [*y, *x]);
                 workspace.add_sparse_clique_once(row);
                 row

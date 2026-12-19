@@ -42,7 +42,9 @@ oximo_solver::profile! {
     VariableVector in [Sos1, Sos2] => native;
     operators = all except [
         Unary(Cbrt), Unary(Expm1), Unary(Log1p), Unary(Asin), Unary(Acos), Unary(Atan),
-        Unary(Sinh), Unary(Cosh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2,
+        Unary(Sinh), Unary(Cosh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Unary(Floor),
+        Unary(Ceil), Unary(Trunc), Unary(Round), Unary(Fract), Unary(Entropy), Unary(NormCdf),
+        Atan2, Binary(Rem), Binary(SignPow), Binary(CEntropy),
     ];
 }
 

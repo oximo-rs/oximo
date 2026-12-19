@@ -3,7 +3,7 @@
 #[cfg(test)]
 use crate::arena::ArenaAccess;
 use crate::classify::Degree;
-use crate::{ExprArena, ExprId, ExprNode, UnaryOp};
+use crate::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp};
 
 /// Expression vocabulary consumed by an adapter before constant folding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum ExpressionOperator {
     Atan2,
     Min,
     Max,
+    Binary(BinaryOp),
 }
 
 impl ExpressionOperator {
@@ -47,6 +48,13 @@ impl ExpressionOperator {
                 UnaryOp::Asinh => 20,
                 UnaryOp::Acosh => 21,
                 UnaryOp::Atanh => 22,
+                UnaryOp::Floor => 31,
+                UnaryOp::Ceil => 32,
+                UnaryOp::Trunc => 33,
+                UnaryOp::Round => 34,
+                UnaryOp::Fract => 35,
+                UnaryOp::Entropy => 36,
+                UnaryOp::NormCdf => 37,
             },
             Self::Add => 23,
             Self::Multiply => 24,
@@ -56,6 +64,11 @@ impl ExpressionOperator {
             Self::Atan2 => 28,
             Self::Min => 29,
             Self::Max => 30,
+            Self::Binary(op) => match op {
+                BinaryOp::Rem => 38,
+                BinaryOp::SignPow => 39,
+                BinaryOp::CEntropy => 40,
+            },
         };
         1_u64 << index
     }
@@ -93,7 +106,28 @@ impl ExpressionOperator {
         Self::Atan2,
         Self::Min,
         Self::Max,
+        Self::Unary(UnaryOp::Floor),
+        Self::Unary(UnaryOp::Ceil),
+        Self::Unary(UnaryOp::Trunc),
+        Self::Unary(UnaryOp::Round),
+        Self::Unary(UnaryOp::Fract),
+        Self::Unary(UnaryOp::Entropy),
+        Self::Unary(UnaryOp::NormCdf),
+        Self::Binary(BinaryOp::Rem),
+        Self::Binary(BinaryOp::SignPow),
+        Self::Binary(BinaryOp::CEntropy),
     ];
+
+    /// Whether this operator discontinuities on its ordinary real domain
+    /// (`floor`, `ceil`, `trunc`, `round`, `frac`, `mod`).
+    #[must_use]
+    pub const fn is_discontinuous(self) -> bool {
+        match self {
+            Self::Unary(op) => op.is_discontinuous(),
+            Self::Binary(op) => op.is_discontinuous(),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for ExpressionOperator {
@@ -108,6 +142,7 @@ impl std::fmt::Display for ExpressionOperator {
             Self::Atan2 => f.write_str("atan2"),
             Self::Min => f.write_str("min"),
             Self::Max => f.write_str("max"),
+            Self::Binary(op) => write!(f, "{op}"),
         }
     }
 }
@@ -181,7 +216,10 @@ impl SummaryScratch {
 fn children(node: &ExprNode, mut visit: impl FnMut(ExprId)) {
     match node {
         ExprNode::Unary(_, child) => visit(*child),
-        ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+        ExprNode::Pow(a, b)
+        | ExprNode::Div(a, b)
+        | ExprNode::Atan2(a, b)
+        | ExprNode::Binary(_, a, b) => {
             visit(*a);
             visit(*b);
         }
@@ -324,6 +362,7 @@ impl ExpressionAnalysis {
                 ExprNode::Atan2(_, _) => ExpressionOperator::Atan2,
                 ExprNode::Min(_) => ExpressionOperator::Min,
                 ExprNode::Max(_) => ExpressionOperator::Max,
+                ExprNode::Binary(op, _, _) => ExpressionOperator::Binary(*op),
                 _ => unreachable!("leaves are handled without traversal"),
             };
 
@@ -349,7 +388,8 @@ impl ExpressionAnalysis {
             };
             summary.operators |= operator.bit();
             let nonsmooth = matches!(operator, ExpressionOperator::Min | ExpressionOperator::Max)
-                || matches!(operator, ExpressionOperator::Unary(op) if op.is_nonsmooth());
+                || matches!(operator, ExpressionOperator::Unary(op) if op.is_nonsmooth())
+                || operator.is_discontinuous();
             summary.nonsmooth |= nonsmooth && summary.depends_on_variable;
             self.summaries.insert(id, summary);
         }

@@ -951,3 +951,30 @@ fn hub_objective_star_compresses_seeds() {
         }
     }
 }
+
+#[test]
+fn baron_function_derivatives_match_closed_forms() {
+    use std::f64::consts::PI;
+    let m = Model::untyped("baron functions");
+    variable!(m, 0.1 <= x <= 5.0);
+    variable!(m, 0.1 <= y <= 5.0);
+    let (xv, yv) = (1.3, 0.7);
+    let z = oximo_expr::CENTROPY_Z;
+
+    let entropy = gradient_at(&m, x.entropy().as_dynamic(), &[xv, yv]).unwrap();
+    assert_close(entropy[0], -xv.ln() - 1.0, 1e-10, "entropy dx");
+
+    let cdf = gradient_at(&m, x.norm_cdf().as_dynamic(), &[xv, yv]).unwrap();
+    assert_close(cdf[0], (-xv * xv / 2.0).exp() / (2.0 * PI).sqrt(), 1e-10, "normcdf dx");
+
+    let signpow = gradient_at(&m, (x - 2.0).signpow(1.5).as_dynamic(), &[xv, yv]).unwrap();
+    assert_close(signpow[0], 1.5 * (xv - 2.0).abs().sqrt(), 1e-10, "signpow dx");
+
+    let centropy = gradient_at(&m, x.centropy(y).as_dynamic(), &[xv, yv]).unwrap();
+    assert_close(centropy[0], ((xv + z) / (yv + z)).ln() + xv / (xv + z), 1e-10, "centropy dx");
+    assert_close(centropy[1], -xv / (yv + z), 1e-10, "centropy dy");
+
+    // Step functions are flat away from their jumps, and `mod` has slope one.
+    let steps = gradient_at(&m, (x.floor() + x.round() + x % 0.5).as_dynamic(), &[xv, yv]).unwrap();
+    assert_close(steps[0], 1.0, 1e-10, "step dx");
+}

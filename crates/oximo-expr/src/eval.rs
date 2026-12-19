@@ -303,6 +303,7 @@ fn eval_node_array<C: EvalContext>(
         ExprNode::Pow(base, exp) => values[base.index()].powf(values[exp.index()]),
         ExprNode::Div(num, den) => values[num.index()] / values[den.index()],
         ExprNode::Atan2(y, x) => values[y.index()].atan2(values[x.index()]),
+        ExprNode::Binary(op, a, b) => op.apply(values[a.index()], values[b.index()]),
         ExprNode::Min(children) => {
             let mut acc = f64::INFINITY;
             for c in children {
@@ -375,6 +376,7 @@ fn eval_hashed<C: EvalContext>(arena: &ExprArena, id: ExprId, ctx: &C) -> Result
             ExprNode::Pow(base, exp) => values[base].powf(values[exp]),
             ExprNode::Div(num, den) => values[num] / values[den],
             ExprNode::Atan2(y, x) => values[y].atan2(values[x]),
+            ExprNode::Binary(op, a, b) => op.apply(values[a], values[b]),
             ExprNode::Min(children) => {
                 let mut acc = f64::INFINITY;
                 for c in children {
@@ -412,13 +414,14 @@ pub(crate) fn eval_child(arena: &ExprArena, id: ExprId, next: usize) -> Option<E
         | ExprNode::Min(children)
         | ExprNode::Max(children) => children.get(next).copied(),
         ExprNode::Unary(_, inner) => (next == 0).then_some(*inner),
-        ExprNode::Pow(base, exp) | ExprNode::Div(base, exp) | ExprNode::Atan2(base, exp) => {
-            match next {
-                0 => Some(*base),
-                1 => Some(*exp),
-                _ => None,
-            }
-        }
+        ExprNode::Pow(base, exp)
+        | ExprNode::Div(base, exp)
+        | ExprNode::Atan2(base, exp)
+        | ExprNode::Binary(_, base, exp) => match next {
+            0 => Some(*base),
+            1 => Some(*exp),
+            _ => None,
+        },
         ExprNode::Const(_)
         | ExprNode::Var(_)
         | ExprNode::Param(_)

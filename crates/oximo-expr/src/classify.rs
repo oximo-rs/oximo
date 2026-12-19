@@ -213,6 +213,7 @@ fn recursive_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
         // denominator.
         ExprNode::Div(_, _)
         | ExprNode::Atan2(_, _)
+        | ExprNode::Binary(_, _, _)
         | ExprNode::Min(_)
         | ExprNode::Max(_)
         | ExprNode::Unary(_, _) => Degree::Higher,

@@ -206,6 +206,13 @@ pub enum UnaryOp {
     Asinh,
     Acosh,
     Atanh,
+    Floor,
+    Ceil,
+    Trunc,
+    Round,
+    Fract,
+    Entropy,
+    NormCdf,
 }
 
 impl UnaryOp {
@@ -236,6 +243,13 @@ impl UnaryOp {
             Self::Asinh => "asinh",
             Self::Acosh => "acosh",
             Self::Atanh => "atanh",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Trunc => "trunc",
+            Self::Round => "round",
+            Self::Fract => "frac",
+            Self::Entropy => "entropy",
+            Self::NormCdf => "normcdf",
         }
     }
 
@@ -267,6 +281,20 @@ impl UnaryOp {
             Self::Asinh => value.asinh(),
             Self::Acosh => value.acosh(),
             Self::Atanh => value.atanh(),
+            Self::Floor => value.floor(),
+            Self::Ceil => value.ceil(),
+            Self::Trunc => value.trunc(),
+            Self::Round => value.round(),
+            Self::Fract => value.fract(),
+            Self::Entropy => {
+                if value == 0.0 {
+                    0.0
+                } else {
+                    -value * value.ln()
+                }
+            }
+            // TODO: switch to `f64::erfc` once `float_erf` is stable.
+            Self::NormCdf => 0.5 * cmath::erfc(-value * std::f64::consts::FRAC_1_SQRT_2),
         }
     }
 
@@ -274,6 +302,66 @@ impl UnaryOp {
     #[must_use]
     pub const fn is_nonsmooth(self) -> bool {
         matches!(self, Self::Abs)
+    }
+
+    /// Whether this operation is a piecewise-constant or sawtooth step
+    /// function with discontinuities on its ordinary real domain.
+    #[must_use]
+    pub const fn is_discontinuous(self) -> bool {
+        matches!(self, Self::Floor | Self::Ceil | Self::Trunc | Self::Round | Self::Fract)
+    }
+}
+
+/// Default offset `Z` of [`BinaryOp::CEntropy`].
+pub const CENTROPY_Z: f64 = 1e-20;
+
+/// Binary scalar functions represented by [`ExprNode::Binary`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    /// Truncated remainder `x - c trunc(x / c)`.
+    Rem,
+    /// Signed power `sign(x) |x|^p` for a positive constant exponent `p`.
+    SignPow,
+    /// Cross-entropy `x ln((x + Z) / (y + Z))` with `Z =` [`CENTROPY_Z`].
+    CEntropy,
+}
+
+impl BinaryOp {
+    /// Canonical modeling-language spelling used in rendering and diagnostics.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Rem => "mod",
+            Self::SignPow => "signpower",
+            Self::CEntropy => "centropy",
+        }
+    }
+
+    /// Apply this operation with Rust's IEEE-754 `f64` semantics.
+    #[must_use]
+    #[inline]
+    pub fn apply(self, left: f64, right: f64) -> f64 {
+        match self {
+            Self::Rem => left % right,
+            Self::SignPow => left.signum() * left.abs().powf(right),
+            Self::CEntropy => {
+                let (a, b) = (left + CENTROPY_Z, right + CENTROPY_Z);
+                let ratio = a / b;
+                left * if ratio.is_normal() { ratio.ln() } else { a.ln() - b.ln() }
+            }
+        }
+    }
+
+    /// Whether this operation has discontinuities on its ordinary real domain.
+    #[must_use]
+    pub const fn is_discontinuous(self) -> bool {
+        matches!(self, Self::Rem)
+    }
+}
+
+impl std::fmt::Display for BinaryOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -301,6 +389,8 @@ pub enum ExprNode {
     Div(ExprId, ExprId),
     /// Two-argument arctangent in `y.atan2(x)` order.
     Atan2(ExprId, ExprId),
+    /// Binary scalar function.
+    Binary(BinaryOp, ExprId, ExprId),
     /// N-ary minimum.
     Min(Children),
     /// N-ary maximum.
@@ -2261,7 +2351,10 @@ fn seal_children(node: &ExprNode, mut seal: impl FnMut(ExprId)) {
             }
         }
         ExprNode::Unary(_, id) => seal(*id),
-        ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+        ExprNode::Pow(a, b)
+        | ExprNode::Div(a, b)
+        | ExprNode::Atan2(a, b)
+        | ExprNode::Binary(_, a, b) => {
             seal(*a);
             seal(*b);
         }
@@ -2280,7 +2373,10 @@ fn validate_node(node: &ExprNode, remap: ExprIdRemap) {
             }
         }
         ExprNode::Unary(_, child) => remap.validate(*child),
-        ExprNode::Pow(left, right) | ExprNode::Div(left, right) | ExprNode::Atan2(left, right) => {
+        ExprNode::Pow(left, right)
+        | ExprNode::Div(left, right)
+        | ExprNode::Atan2(left, right)
+        | ExprNode::Binary(_, left, right) => {
             remap.validate(*left);
             remap.validate(*right);
         }
@@ -2309,7 +2405,10 @@ fn remap_node(node: &mut ExprNode, remap: ExprIdRemap) {
             }
         }
         ExprNode::Unary(_, child) => *child = remap.apply(*child),
-        ExprNode::Pow(left, right) | ExprNode::Div(left, right) | ExprNode::Atan2(left, right) => {
+        ExprNode::Pow(left, right)
+        | ExprNode::Div(left, right)
+        | ExprNode::Atan2(left, right)
+        | ExprNode::Binary(_, left, right) => {
             *left = remap.apply(*left);
             *right = remap.apply(*right);
         }
@@ -2318,6 +2417,14 @@ fn remap_node(node: &mut ExprNode, remap: ExprIdRemap) {
         | ExprNode::Param(_)
         | ExprNode::Linear { .. }
         | ExprNode::Quadratic(_) => {}
+    }
+}
+
+// The C symbol, as `std` uses for `cbrt` since Enzyme cannot differentiate Rust `erfc`.
+#[allow(unsafe_code)]
+mod cmath {
+    unsafe extern "C" {
+        pub(super) safe fn erfc(x: f64) -> f64;
     }
 }
 
