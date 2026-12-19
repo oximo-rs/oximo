@@ -520,3 +520,39 @@ fn batch_keeps_aliased_and_repeated_root_registers() {
     batch.eval(&[0.7], &[], &mut out);
     assert_eq!(out, [0.7_f64.sin(), 0.7_f64.sin(), 0.7_f64.cos(), 0.7_f64.sin(), 0.7]);
 }
+
+#[test]
+fn baron_function_opcodes_match_expression_evaluation() {
+    use oximo_expr::BinaryOp;
+    let mut arena = ExprArena::new();
+    let x = arena.var(VarId(0));
+    let y = arena.var(VarId(1));
+    let mut roots = Vec::new();
+    for op in [
+        UnaryOp::Floor,
+        UnaryOp::Ceil,
+        UnaryOp::Trunc,
+        UnaryOp::Round,
+        UnaryOp::Fract,
+        UnaryOp::Entropy,
+        UnaryOp::NormCdf,
+    ] {
+        roots.push(arena.push(ExprNode::Unary(op, x)));
+    }
+    for op in [BinaryOp::Rem, BinaryOp::SignPow, BinaryOp::CEntropy] {
+        roots.push(arena.push(ExprNode::Binary(op, x, y)));
+    }
+    for point in [[2.5, 1.5], [-2.5, 0.75], [0.0, 3.0], [1.3, 0.7]] {
+        for &root in &roots {
+            let tape = Tape::compile(&arena, root);
+            let mut registers = vec![0.0; tape.n_regs()];
+            let taped = tape.value(&point, &[], &[], &mut registers);
+            let value = evaluate(&arena, root, &&point[..]).unwrap();
+            assert!(
+                taped.to_bits() == value.to_bits() || (taped.is_nan() && value.is_nan()),
+                "{:?} at {point:?}: tape {taped}, eval {value}",
+                arena.get(root)
+            );
+        }
+    }
+}

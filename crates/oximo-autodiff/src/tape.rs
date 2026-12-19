@@ -7,7 +7,7 @@
 //! once at compile time.
 //!
 //! The tape is in SSA form.
-use oximo_expr::{ExprArena, ExprId, ExprNode, UnaryOp};
+use oximo_expr::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp};
 use rustc_hash::FxHashMap;
 
 // Opcodes. `a`/`b` are operand register indices unless noted.
@@ -48,6 +48,17 @@ pub(crate) const OP_ATAN2: u32 = 33;
 pub(crate) const OP_MIN: u32 = 34;
 pub(crate) const OP_MAX: u32 = 35;
 pub(crate) const OP_SCALED_SQUARE: u32 = 36; // (coefficient * x) * x; coefficient=regs[a], x=regs[b]
+pub(crate) const OP_FLOOR: u32 = 37;
+pub(crate) const OP_CEIL: u32 = 38;
+pub(crate) const OP_TRUNC: u32 = 39;
+pub(crate) const OP_ROUND: u32 = 40;
+pub(crate) const OP_FRACT: u32 = 41;
+pub(crate) const OP_ENTROPY: u32 = 42;
+pub(crate) const OP_NORMCDF: u32 = 43;
+pub(crate) const OP_REM: u32 = 44;
+pub(crate) const OP_SIGNPOW: u32 = 45;
+pub(crate) const OP_CENTROPY: u32 = 46;
+pub(crate) const OP_SIGNPOWC: u32 = 47;
 
 /// An expression (or weighted sum of expressions) compiled to a flat
 /// instruction tape, evaluable at any point without touching the arena.
@@ -255,6 +266,17 @@ pub(crate) fn eval_tape(
                 OP_SCALED_SQUARE => {
                     regs[i] = (regs[ai] * regs[bi]) * regs[bi];
                 }
+                OP_FLOOR => regs[i] = regs[ai].floor(),
+                OP_CEIL => regs[i] = regs[ai].ceil(),
+                OP_TRUNC => regs[i] = regs[ai].trunc(),
+                OP_ROUND => regs[i] = regs[ai].round(),
+                OP_FRACT => regs[i] = regs[ai].fract(),
+                OP_ENTROPY => regs[i] = UnaryOp::Entropy.apply(regs[ai]),
+                OP_NORMCDF => regs[i] = UnaryOp::NormCdf.apply(regs[ai]),
+                OP_REM => regs[i] = regs[ai] % regs[bi],
+                OP_SIGNPOW => regs[i] = BinaryOp::SignPow.apply(regs[ai], regs[bi]),
+                OP_SIGNPOWC => regs[i] = BinaryOp::SignPow.apply(regs[ai], consts[bi]),
+                OP_CENTROPY => regs[i] = BinaryOp::CEntropy.apply(regs[ai], regs[bi]),
                 // Unreachable for a well-formed tape (the builder emits only
                 // the opcodes above).
                 _ => regs[i] = f64::NAN,
@@ -315,7 +337,7 @@ impl Builder {
     }
 
     /// Append a value to the constant pool and return its index, an operand
-    /// for `OP_CONST`/`OP_POWC` (not a register).
+    /// for `OP_CONST`/`OP_POWC`/`OP_SIGNPOWC` (not a register).
     fn add_const(&mut self, v: f64) -> u32 {
         let idx = to_u32(self.tape.consts.len());
         self.tape.consts.push(v);
@@ -494,6 +516,21 @@ impl Builder {
                 let y = self.memo[y];
                 let x = self.memo[x];
                 self.push(OP_ATAN2, y, x)
+            }
+            ExprNode::Binary(op, left, right) => {
+                if let (BinaryOp::SignPow, ExprNode::Const(p)) = (op, arena.get(*right)) {
+                    let base = self.memo[left];
+                    let idx = self.add_const(*p);
+                    return self.push(OP_SIGNPOWC, base, idx);
+                }
+                let left = self.memo[left];
+                let right = self.memo[right];
+                let opcode = match op {
+                    BinaryOp::Rem => OP_REM,
+                    BinaryOp::SignPow => OP_SIGNPOW,
+                    BinaryOp::CEntropy => OP_CENTROPY,
+                };
+                self.push(opcode, left, right)
             }
             ExprNode::Min(children) => self.emit_nary(children, OP_MIN, f64::INFINITY),
             ExprNode::Max(children) => self.emit_nary(children, OP_MAX, f64::NEG_INFINITY),
@@ -745,8 +782,8 @@ impl CompiledBatch {
 }
 
 /// The `next`-th lowering dependency of `id`, or `None` when all have been
-/// yielded. A constant `Pow` exponent folds into `OP_POWC` and is not a
-/// dependency.
+/// yielded. A constant `Pow` or `signpow` exponent folds into `OP_POWC` or
+/// `OP_SIGNPOWC` and is not a dependency.
 fn lowering_child(arena: &ExprArena, id: ExprId, next: usize) -> Option<ExprId> {
     match arena.get(id) {
         ExprNode::Add(children)
@@ -754,7 +791,7 @@ fn lowering_child(arena: &ExprArena, id: ExprId, next: usize) -> Option<ExprId> 
         | ExprNode::Min(children)
         | ExprNode::Max(children) => children.get(next).copied(),
         ExprNode::Unary(_, inner) => (next == 0).then_some(*inner),
-        ExprNode::Pow(base, exp) => {
+        ExprNode::Pow(base, exp) | ExprNode::Binary(BinaryOp::SignPow, base, exp) => {
             if matches!(arena.get(*exp), ExprNode::Const(_)) {
                 (next == 0).then_some(*base)
             } else {
@@ -765,11 +802,13 @@ fn lowering_child(arena: &ExprArena, id: ExprId, next: usize) -> Option<ExprId> 
                 }
             }
         }
-        ExprNode::Div(num, den) | ExprNode::Atan2(num, den) => match next {
-            0 => Some(*num),
-            1 => Some(*den),
-            _ => None,
-        },
+        ExprNode::Div(num, den) | ExprNode::Atan2(num, den) | ExprNode::Binary(_, num, den) => {
+            match next {
+                0 => Some(*num),
+                1 => Some(*den),
+                _ => None,
+            }
+        }
         ExprNode::Const(_)
         | ExprNode::Var(_)
         | ExprNode::Param(_)
@@ -824,5 +863,12 @@ fn unary_opcode(op: UnaryOp) -> u32 {
         UnaryOp::Asinh => OP_ASINH,
         UnaryOp::Acosh => OP_ACOSH,
         UnaryOp::Atanh => OP_ATANH,
+        UnaryOp::Floor => OP_FLOOR,
+        UnaryOp::Ceil => OP_CEIL,
+        UnaryOp::Trunc => OP_TRUNC,
+        UnaryOp::Round => OP_ROUND,
+        UnaryOp::Fract => OP_FRACT,
+        UnaryOp::Entropy => OP_ENTROPY,
+        UnaryOp::NormCdf => OP_NORMCDF,
     }
 }
