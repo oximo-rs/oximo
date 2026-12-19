@@ -232,6 +232,9 @@ fn binary_functions_follow_documented_semantics() {
     assert_eq!(value(-5.0 % c(3.0)), -2.0);
     assert_eq!(value(c(-8.0).signpow(1.0 / 3.0)), -2.0);
     assert_eq!(value(c(0.0).centropy(c(3.0))), 0.0);
+    assert_eq!(BinaryOp::CEntropy.apply(0.0, 1e308), 0.0);
+    let large = BinaryOp::CEntropy.apply(1e300, 1e-20);
+    assert!((large / (1e300 * (1e300_f64.ln() - 2e-20_f64.ln())) - 1.0).abs() < 1e-12);
 
     let expected = 2.0 * ((2.0 + CENTROPY_Z) / (3.0 + CENTROPY_Z)).ln();
     assert_eq!(value(c(2.0).centropy(c(3.0))), expected);

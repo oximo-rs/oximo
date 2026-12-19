@@ -344,7 +344,11 @@ impl BinaryOp {
         match self {
             Self::Rem => left % right,
             Self::SignPow => left.signum() * left.abs().powf(right),
-            Self::CEntropy => left * ((left + CENTROPY_Z) / (right + CENTROPY_Z)).ln(),
+            Self::CEntropy => {
+                let (a, b) = (left + CENTROPY_Z, right + CENTROPY_Z);
+                let ratio = a / b;
+                left * if ratio.is_normal() { ratio.ln() } else { a.ln() - b.ln() }
+            }
         }
     }
 
