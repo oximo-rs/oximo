@@ -2430,7 +2430,6 @@ dependencies = [
 name = "oximo-expr"
 version = "0.8.0"
 dependencies = [
- "libm",
  "parking_lot",
  "rustc-hash",
  "smallvec",

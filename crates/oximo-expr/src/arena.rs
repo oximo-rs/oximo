@@ -294,7 +294,7 @@ impl UnaryOp {
                 }
             }
             // TODO: switch to `f64::erfc` once `float_erf` is stable.
-            Self::NormCdf => 0.5 * libm::erfc(-value * std::f64::consts::FRAC_1_SQRT_2),
+            Self::NormCdf => 0.5 * cmath::erfc(-value * std::f64::consts::FRAC_1_SQRT_2),
         }
     }
 
@@ -2413,6 +2413,14 @@ fn remap_node(node: &mut ExprNode, remap: ExprIdRemap) {
         | ExprNode::Param(_)
         | ExprNode::Linear { .. }
         | ExprNode::Quadratic(_) => {}
+    }
+}
+
+// The C symbol, as `std` uses for `cbrt` since Enzyme cannot differentiate Rust `erfc`.
+#[allow(unsafe_code)]
+mod cmath {
+    unsafe extern "C" {
+        pub(super) safe fn erfc(x: f64) -> f64;
     }
 }
 
