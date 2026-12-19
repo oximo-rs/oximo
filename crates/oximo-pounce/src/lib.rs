@@ -42,6 +42,8 @@ oximo_solver::profile! {
     /// affine rows with a convex quadratic objective, `socp` adds
     /// second-order cones, and the `nlp` route, the multiple-minima search,
     /// and `active-set-sqp` under `auto` reject explicit second-order cones.
+    ///
+    /// The gradient-based engines reject the step functions.
     #[derive(Clone, Copy, Debug, Default)]
     pub struct Pounce;
 
@@ -50,7 +52,9 @@ oximo_solver::profile! {
     ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
     ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
     VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native_if(SelectedConfiguration);
-    operators = all;
+    operators = all except [
+        Unary(Floor), Unary(Ceil), Unary(Trunc), Unary(Round), Unary(Fract), Binary(Rem),
+    ];
 }
 
 impl oximo_solver::Solver for Pounce {
