@@ -990,7 +990,10 @@ fn analyze_gams_expressions(prepared: &LoweringContext<'_>) -> Result<bool, Solv
             ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
             ExprNode::Quadratic(q) => q.variables().next().is_some(),
             ExprNode::Unary(_, child) => dep(*child),
-            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => dep(*a) || dep(*b),
+            ExprNode::Pow(a, b)
+            | ExprNode::Div(a, b)
+            | ExprNode::Atan2(a, b)
+            | ExprNode::Binary(_, a, b) => dep(*a) || dep(*b),
             ExprNode::Add(children)
             | ExprNode::Mul(children)
             | ExprNode::Min(children)
@@ -1035,6 +1038,12 @@ fn analyze_gams_expressions(prepared: &LoweringContext<'_>) -> Result<bool, Solv
             }
             ExprNode::Add(children) | ExprNode::Mul(children) => {
                 roots.extend(children.iter().copied());
+            }
+            ExprNode::Binary(op, _, _) => {
+                return Err(SolverError::UnsupportedNonlinearOperator {
+                    backend: "GAMS",
+                    operator: op.name(),
+                });
             }
             ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
                 roots.push(*a);
@@ -1692,6 +1701,9 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
                     }
                     pending.extend([Task::Text(")"), Task::Node(*child, false)]);
                 }
+                ExprNode::Binary(op, _, _) => {
+                    unreachable!("GAMS expression validation rejects {op}")
+                }
                 ExprNode::Atan2(y, x) => {
                     gms.push_str("arctan2(");
                     pending.extend([
@@ -1730,7 +1742,14 @@ fn gams_unary_name(op: UnaryOp) -> &'static str {
         | UnaryOp::Log1p
         | UnaryOp::Asinh
         | UnaryOp::Acosh
-        | UnaryOp::Atanh => {
+        | UnaryOp::Atanh
+        | UnaryOp::Floor
+        | UnaryOp::Ceil
+        | UnaryOp::Trunc
+        | UnaryOp::Round
+        | UnaryOp::Fract
+        | UnaryOp::Entropy
+        | UnaryOp::NormCdf => {
             unreachable!("GAMS expression validation rejects {op}")
         }
     }

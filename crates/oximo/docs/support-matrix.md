@@ -30,9 +30,9 @@
 
 - **HiGHS**: all operators. Rejects: HiGHS does not solve quadratic objectives with discrete variables.
 - **Clarabel**: all operators.
-- **SCIP**: all operators except `cbrt`, `exp2`, `expm1`, `log2`, `log10`, `log1p`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `variable-exponent pow`, `atan2`, `min`, `max`, `floor`, `ceil`, `trunc`, `round`, `frac`, `normcdf`, `mod`, `centropy`.
-- **Gurobi**: all operators except `cbrt`, `expm1`, `log1p`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `atan2`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `centropy`.
+- **SCIP**: all operators except `cbrt`, `exp2`, `expm1`, `log2`, `log10`, `log1p`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `variable-exponent pow`, `atan2`, `min`, `max`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `signpower`, `centropy`.
+- **Gurobi**: all operators except `cbrt`, `expm1`, `log1p`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `atan2`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `signpower`, `centropy`.
 - **MOSEK**: all operators. Rejects: MOSEK PSD models require continuous variables, an affine objective, affine or conic rows, and no indicators.
-- **BARON**: all operators except `cbrt`, `expm1`, `log2`, `log1p`, `tan`, `asin`, `acos`, `sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `atan2`.
+- **BARON**: all operators except `cbrt`, `expm1`, `log2`, `log1p`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `atan2`, `min`, `max`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `signpower`, `centropy`.
 - **pounce**: all operators except `floor`, `ceil`, `trunc`, `round`, `frac`, `mod`.
-- **GAMS**: all operators except `cbrt`, `expm1`, `log1p`, `asinh`, `acosh`, `atanh`.
+- **GAMS**: all operators except `cbrt`, `expm1`, `log1p`, `asinh`, `acosh`, `atanh`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `signpower`, `centropy`.

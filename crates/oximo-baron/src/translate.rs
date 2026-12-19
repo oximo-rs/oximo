@@ -825,9 +825,13 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
                     bar.push_str(prefix);
                     pending.extend([Task::Text(suffix), Task::Node(*child)]);
                 }
-                ExprNode::Atan2(_, _) | ExprNode::Min(_) | ExprNode::Max(_) => {
+                ExprNode::Atan2(_, _)
+                | ExprNode::Min(_)
+                | ExprNode::Max(_)
+                | ExprNode::Binary(_, _, _) => {
                     let operator = match arena.get(id) {
                         ExprNode::Atan2(_, _) => "atan2",
+                        ExprNode::Binary(op, _, _) => op.name(),
                         ExprNode::Min(_) => "min",
                         _ => "max",
                     };
@@ -865,7 +869,10 @@ fn expr_has_var(arena: &ExprArena, id: ExprId) -> bool {
                 }
             }
             ExprNode::Unary(_, child) => pending.push(*child),
-            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+            ExprNode::Pow(a, b)
+            | ExprNode::Div(a, b)
+            | ExprNode::Atan2(a, b)
+            | ExprNode::Binary(_, a, b) => {
                 pending.extend([*b, *a]);
             }
             ExprNode::Add(children)

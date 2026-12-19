@@ -35,6 +35,7 @@ fn validate_node(node: &ExprNode) -> Result<(), SolverError> {
         ExprNode::Atan2(_, _) => Err(unsupported("atan2")),
         ExprNode::Min(_) => Err(unsupported("min")),
         ExprNode::Max(_) => Err(unsupported("max")),
+        ExprNode::Binary(op, _, _) => Err(unsupported(op.name())),
         _ => Ok(()),
     }
 }
@@ -130,7 +131,10 @@ impl Formula {
                         _ => return Err(unsupported("variable-exponent pow")),
                     },
                     ExprNode::Div(_, _) => Op::Div(args[0], args[1]),
-                    ExprNode::Atan2(_, _) | ExprNode::Min(_) | ExprNode::Max(_) => {
+                    ExprNode::Atan2(_, _)
+                    | ExprNode::Min(_)
+                    | ExprNode::Max(_)
+                    | ExprNode::Binary(_, _, _) => {
                         unreachable!("validated operator")
                     }
                     ExprNode::Const(_) | ExprNode::Param(_) => unreachable!(),
