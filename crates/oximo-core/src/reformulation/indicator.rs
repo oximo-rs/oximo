@@ -216,7 +216,8 @@ fn contains_parameter(arena: &oximo_expr::ExprArena, root: ExprId) -> bool {
             ExprNode::Unary(_, child) => stack.push(*child),
             ExprNode::Pow(left, right)
             | ExprNode::Div(left, right)
-            | ExprNode::Atan2(left, right) => {
+            | ExprNode::Atan2(left, right)
+            | ExprNode::Binary(_, left, right) => {
                 stack.push(*left);
                 stack.push(*right);
             }

@@ -524,7 +524,10 @@ fn for_each_child(node: &ExprNode, mut visitor: impl FnMut(ExprId)) {
             }
         }
         ExprNode::Unary(_, child) => visitor(*child),
-        ExprNode::Pow(left, right) | ExprNode::Div(left, right) | ExprNode::Atan2(left, right) => {
+        ExprNode::Pow(left, right)
+        | ExprNode::Div(left, right)
+        | ExprNode::Atan2(left, right)
+        | ExprNode::Binary(_, left, right) => {
             visitor(*left);
             visitor(*right);
         }

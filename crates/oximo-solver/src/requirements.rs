@@ -534,7 +534,10 @@ struct RequirementFacts {
 fn children(node: &ExprNode, mut visit: impl FnMut(ExprId)) {
     match node {
         ExprNode::Unary(_, child) => visit(*child),
-        ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
+        ExprNode::Pow(a, b)
+        | ExprNode::Div(a, b)
+        | ExprNode::Atan2(a, b)
+        | ExprNode::Binary(_, a, b) => {
             visit(*a);
             visit(*b);
         }

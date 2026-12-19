@@ -3,7 +3,7 @@
 
 extern crate self as oximo_solver;
 
-pub use oximo_expr::{ExprClass, UnaryOp};
+pub use oximo_expr::{BinaryOp, ExprClass, UnaryOp};
 pub use oximo_macros::profile;
 
 #[doc(no_inline)]

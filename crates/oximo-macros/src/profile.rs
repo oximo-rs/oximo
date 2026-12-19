@@ -86,6 +86,7 @@ struct Entry {
 
 enum OperatorItem {
     Unary(Ident),
+    Binary(Ident),
     Plain(Ident),
 }
 
@@ -98,6 +99,12 @@ impl Parse for OperatorItem {
             let op = content.parse()?;
             expect_end(&content, "`Unary(..)` takes one operator")?;
             Ok(Self::Unary(op))
+        } else if ident == "Binary" {
+            let content;
+            parenthesized!(content in input);
+            let op = content.parse()?;
+            expect_end(&content, "`Binary(..)` takes one operator")?;
+            Ok(Self::Binary(op))
         } else {
             Ok(Self::Plain(ident))
         }
@@ -107,7 +114,7 @@ impl Parse for OperatorItem {
 impl OperatorItem {
     fn name(&self) -> String {
         match self {
-            Self::Unary(op) | Self::Plain(op) => op.to_string(),
+            Self::Unary(op) | Self::Binary(op) | Self::Plain(op) => op.to_string(),
         }
     }
 }
@@ -476,6 +483,9 @@ fn operator_tokens(items: &[OperatorItem], solver: &TokenStream2) -> TokenStream
     let operators = items.iter().map(|item| match item {
         OperatorItem::Unary(op) => {
             quote!(#solver::ExpressionOperator::Unary(#solver::UnaryOp::#op))
+        }
+        OperatorItem::Binary(op) => {
+            quote!(#solver::ExpressionOperator::Binary(#solver::BinaryOp::#op))
         }
         OperatorItem::Plain(op) => quote!(#solver::ExpressionOperator::#op),
     });
