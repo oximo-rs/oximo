@@ -1,6 +1,6 @@
 # oximo-baron
 
-BARON (Branch-And-Reduce Optimization Navigator) backend for [oximo](https://github.com/oximo-rs/oximo).
+BARON (Branch-And-Reduce Optimization Navigator) 2026.12.9 backend for [oximo](https://github.com/oximo-rs/oximo).
 
 Writes an oximo `Model` to a temporary `.bar` file, invokes the BARON executable via `std::process::Command`, and parses the solution from BARON's times (`tim.lst`) and results (`res.lst`) files. The documentation of the `Baron` type lists every supported function-in-set pair and operator, generated from its profile.
 
@@ -101,26 +101,26 @@ let options = options.convex_equations([disk]);
 
 Each builder method is the snake_case form of a BARON keyword. Highlights:
 
-| Method                | BARON option | Description                                  |
-|-----------------------|--------------|----------------------------------------------|
-| `.eps_r(f64)`         | `EpsR`       | Relative termination tolerance               |
-| `.eps_a(f64)`         | `EpsA`       | Absolute termination tolerance               |
-| `.max_iter(i64)`      | `MaxIter`    | Node limit (`-1` = unlimited)                |
-| `.num_sol(i64)`       | `NumSol`     | Number of feasible solutions to find         |
-| `.first_feas(bool)`   | `FirstFeas`  | Stop at first feasible solution              |
-| `.num_loc(i64)`       | `NumLoc`     | Multistart local searches (`-1` = automatic) |
-| `.want_dual(bool)`    | `WantDual`   | Return duals at the best primal point        |
-| `.lp_sol(i64)`        | `LPSol`      | LP subsolver selection                       |
-| `.nlp_sol(i64)`       | `NLPSol`     | NLP subsolver selection                      |
-| `.pr_level(i64)`      | `PrLevel`    | Print level (`0` silent)                     |
-| `.baron_path(path)`   | -            | Override path to the `baron` executable      |
+| Method               | BARON option | Description                                  |
+| -------------------- | ------------ | -------------------------------------------- |
+| `.eps_r(f64)`        | `EpsR`       | Relative termination tolerance               |
+| `.eps_a(f64)`        | `EpsA`       | Absolute termination tolerance               |
+| `.max_iter(i64)`     | `MaxIter`    | Node limit (`-1` = unlimited)                |
+| `.num_sol(i64)`      | `NumSol`     | Number of feasible solutions to find         |
+| `.first_feas(bool)`  | `FirstFeas`  | Stop at first feasible solution              |
+| `.num_loc(i64)`      | `NumLoc`     | Multistart local searches (`-1` = automatic) |
+| `.max_work(f64)`     | `MaxWork`    | Work-unit limit                              |
+| `.allow_highs(bool)` | `AllowHiGHS` | Let BARON use HiGHS                          |
+| `.nlp_sol(i64)`      | `NLPSol`     | NLP subsolver selection                      |
+| `.pr_level(i64)`     | `PrLevel`    | Print level (`0` silent)                     |
+| `.baron_path(path)`  | -            | Override path to the `baron` executable      |
 
 See the BARON manual for the full set (branching, range-reduction, and feasibility-tolerance options are all exposed). For any keyword without a dedicated builder, use the escape hatch:
 
 ```rust
 // Note: The following options ARE exposed in the BaronOptions builder
 use oximo_baron::BaronOptions;
-let opts = BaronOptions::default().raw("MaxTime", "300").raw("LBTTDo", "1");
+let opts = BaronOptions::default().raw("MaxTime", "300").raw("SumName", "\"sum.lst\"");
 ```
 
 ```rust
@@ -139,7 +139,8 @@ let opts = BaronOptions::default()
 
 ## Limitations
 
-BARON's `.bar` format has no trigonometric intrinsics, so a model whose objective or constraints contain `sin`/`cos` is rejected with a clear `SolverError::Backend`. A variable-exponent power `x^y` is rewritten to the equivalent `exp(y*log(x))`, and an absolute value `|x|` to `(x^2)^(1/2)`, both as suggested by the BARON manual. Symbolic parameters and semicontinuous/semi-integer variables are not representable in `.bar` and are likewise rejected.
+Operators without a native `.bar` form (see [Nonlinear expressions](#nonlinear-expressions)) are rejected with `SolverError::UnsupportedNonlinearOperator`. Symbolic parameters and semicontinuous/semi-integer variables are
+not representable in `.bar` and are likewise rejected.
 
 ## Result
 
