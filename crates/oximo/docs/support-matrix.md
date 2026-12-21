@@ -35,4 +35,4 @@
 - **MOSEK**: all operators. Rejects: MOSEK PSD models require continuous variables, an affine objective, affine or conic rows, and no indicators.
 - **BARON**: all operators except `cbrt`, `expm1`, `log2`, `log1p`, `tan`, `asin`, `acos`, `sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `atan2`.
 - **pounce**: all operators except `floor`, `ceil`, `trunc`, `round`, `frac`, `mod`.
-- **GAMS**: all operators except `cbrt`, `expm1`, `log1p`, `asinh`, `acosh`, `atanh`, `floor`, `ceil`, `trunc`, `round`, `frac`, `entropy`, `normcdf`, `mod`, `signpower`, `centropy`.
+- **GAMS**: all operators except `cbrt`, `expm1`, `log1p`, `asinh`, `acosh`, `atanh`.
