@@ -1,5 +1,5 @@
 //! Only transformations documented by SCIP/russcip's nonlinear manuals.
-use oximo_expr::{ExprArena, ExprId, ExprNode, UnaryOp, VarId};
+use oximo_expr::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp, VarId};
 use oximo_solver::SolverError;
 use russcip::{Expr, Variable};
 use rustc_hash::FxHashMap;
@@ -14,6 +14,7 @@ enum Op {
     Mul(Vec<usize>),
     Unary(UnaryOp, usize),
     Pow(usize, f64),
+    SignPow(usize, f64),
     Div(usize, usize),
 }
 
@@ -32,15 +33,20 @@ fn validate_node(node: &ExprNode) -> Result<(), SolverError> {
         {
             Err(unsupported(op.name()))
         }
+        ExprNode::Binary(op, _, _)
+            if !crate::supports_operator(oximo_solver::ExpressionOperator::Binary(*op)) =>
+        {
+            Err(unsupported(op.name()))
+        }
         ExprNode::Atan2(_, _) => Err(unsupported("atan2")),
         ExprNode::Min(_) => Err(unsupported("min")),
         ExprNode::Max(_) => Err(unsupported("max")),
-        ExprNode::Binary(op, _, _) => Err(unsupported(op.name())),
         _ => Ok(()),
     }
 }
 
 impl Formula {
+    #[expect(clippy::too_many_lines, reason = "one match arm per operator")]
     pub(crate) fn prepare(
         arena: &ExprArena,
         root: ExprId,
@@ -61,7 +67,10 @@ impl Formula {
                     v.to_vec()
                 }
                 ExprNode::Unary(_, v) => vec![*v],
-                ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => vec![*a, *b],
+                ExprNode::Pow(a, b)
+                | ExprNode::Div(a, b)
+                | ExprNode::Atan2(a, b)
+                | ExprNode::Binary(_, a, b) => vec![*a, *b],
                 _ => vec![],
             };
             if !visited {
@@ -86,6 +95,7 @@ impl Formula {
                 (ExprNode::Unary(op, _), Some(v)) => Some(op.apply(v[0])),
                 (ExprNode::Pow(_, _), Some(v)) => Some(v[0].powf(v[1])),
                 (ExprNode::Div(_, _), Some(v)) => Some(v[0] / v[1]),
+                (ExprNode::Binary(op, _, _), Some(v)) => Some(op.apply(v[0], v[1])),
                 _ => None,
             };
             let op = if let Some(v) = constant {
@@ -131,10 +141,16 @@ impl Formula {
                         _ => return Err(unsupported("variable-exponent pow")),
                     },
                     ExprNode::Div(_, _) => Op::Div(args[0], args[1]),
-                    ExprNode::Atan2(_, _)
-                    | ExprNode::Min(_)
-                    | ExprNode::Max(_)
-                    | ExprNode::Binary(_, _, _) => {
+                    ExprNode::Binary(BinaryOp::SignPow, _, _) => match ops[args[1]] {
+                        Op::Constant(p) if p > 0.0 => Op::SignPow(args[0], p),
+                        _ => {
+                            return Err(crate::backend(
+                                "SCIP signpower requires a positive constant exponent",
+                            ));
+                        }
+                    },
+                    ExprNode::Binary(_, _, _) => unreachable!("validated operator"),
+                    ExprNode::Atan2(_, _) | ExprNode::Min(_) | ExprNode::Max(_) => {
                         unreachable!("validated operator")
                     }
                     ExprNode::Const(_) | ExprNode::Param(_) => unreachable!(),
@@ -177,10 +193,13 @@ impl Formula {
                         UnaryOp::Log => Expr::log(v),
                         UnaryOp::Sin => Expr::sin(v),
                         UnaryOp::Cos => Expr::cos(v),
+                        // SCIP's entropy expression is `-x log(x)`.
+                        UnaryOp::Entropy => Expr::entropy(v),
                         _ => unreachable!("validated operator"),
                     }
                 }
                 Op::Pow(i, e) => Expr::pow(values[*i].clone(), *e),
+                Op::SignPow(i, p) => Expr::signpower(values[*i].clone(), *p),
                 Op::Div(a, b) => values[*a].clone() / values[*b].clone(),
             };
             values.push(e);

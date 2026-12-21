@@ -415,3 +415,25 @@ fn rotated_cone_with_constant_head() {
     objective!(m, Min, t);
     assert_eq!(solve(&m).termination, TerminationStatus::Infeasible);
 }
+
+#[test]
+fn native_entropy_and_signpower() {
+    // entropy(x) = -x ln x peaks at x = 1/e with value 1/e.
+    let m = Model::untyped("entropy");
+    variable!(m, 0.1 <= x <= 2.0);
+    objective!(m, Max, x.entropy());
+    let r = solve(&m);
+    assert_eq!(r.termination, TerminationStatus::Optimal);
+    close(r.objective().unwrap(), (-1.0_f64).exp());
+
+    // signpower(x, p) = -2 has the single root x = -2^(1/p).
+    for p in [0.5, 1.0, 1.5, 3.0] {
+        let m = Model::untyped("signpower");
+        variable!(m, -10.0 <= x <= 10.0);
+        constraint!(m, root, x.signpow(p) == -2.0);
+        objective!(m, Min, x);
+        let r = solve(&m);
+        assert_eq!(r.termination, TerminationStatus::Optimal, "p = {p}");
+        close(r.objective().unwrap(), -(2.0_f64.powf(1.0 / p)));
+    }
+}

@@ -47,8 +47,8 @@ oximo_solver::profile! {
         Unary(Cbrt), Unary(Exp2), Unary(Expm1), Unary(Log2), Unary(Log10), Unary(Log1p),
         Unary(Tan), Unary(Asin), Unary(Acos), Unary(Atan), Unary(Sinh), Unary(Cosh),
         Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Unary(Floor), Unary(Ceil),
-        Unary(Trunc), Unary(Round), Unary(Fract), Unary(Entropy), Unary(NormCdf), Atan2, Min,
-        Max, VariablePower, Binary(Rem), Binary(SignPow), Binary(CEntropy),
+        Unary(Trunc), Unary(Round), Unary(Fract), Unary(NormCdf), Atan2, Min, Max, VariablePower,
+        Binary(Rem), Binary(CEntropy),
     ];
 }
 impl Debug for Scip {
