@@ -1709,16 +1709,25 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
                     }
                     pending.extend([Task::Text(")"), Task::Node(*child, false)]);
                 }
-                ExprNode::Binary(op, left, right) => {
-                    let (name, end) = match op {
-                        BinaryOp::Rem => ("mod(", ")"),
-                        BinaryOp::SignPow => ("signPower(", ")"),
-                        // Pin GAMS's `centropy` offset to oximo's.
-                        BinaryOp::CEntropy => ("centropy(", CENTROPY_SUFFIX),
-                    };
-                    gms.push_str(name);
+                ExprNode::Binary(BinaryOp::CEntropy, left, right) => {
+                    gms.push('(');
                     pending.extend([
-                        Task::Text(end),
+                        Task::Text(" + 1e-20)))"),
+                        Task::Node(*right, false),
+                        Task::Text(" + 1e-20) - log("),
+                        Task::Node(*left, false),
+                        Task::Text(" * (log("),
+                        Task::Node(*left, false),
+                    ]);
+                }
+                ExprNode::Binary(op, left, right) => {
+                    gms.push_str(match op {
+                        BinaryOp::Rem => "mod(",
+                        BinaryOp::SignPow => "signPower(",
+                        BinaryOp::CEntropy => unreachable!(),
+                    });
+                    pending.extend([
+                        Task::Text(")"),
                         Task::Node(*right, false),
                         Task::Text(", "),
                         Task::Node(*left, false),
@@ -1739,7 +1748,6 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
     }
 }
 
-const CENTROPY_SUFFIX: &str = ", 1e-20)";
 const _: () = assert!(oximo_expr::CENTROPY_Z == 1e-20);
 
 /// GAMS reads `-2 ** x` as `-(2 ** x)`.
@@ -2766,10 +2774,11 @@ mod tests {
         let gms = render(&m, &GamsOptions::default());
         assert!(gms.contains("Solve oximo_m using NLP minimizing v_obj;"), "got:\n{gms}");
 
-        for expected in ["entropy(", "errorf(", "signPower(", "centropy("] {
+        for expected in
+            ["entropy(", "errorf(", "signPower(", "(v0 * (log(v0 + 1e-20) - log(v1 + 1e-20)))"]
+        {
             assert!(gms.contains(expected), "missing {expected}:\n{gms}");
         }
-        assert!(gms.contains(", 1e-20)"), "centropy offset:\n{gms}");
     }
 
     #[test]
