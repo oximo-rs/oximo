@@ -45,11 +45,11 @@ impl<'a, 'handle> Operand<'a, 'handle> {
         assert!(std::ptr::eq(self.arena, other.arena), "expressions belong to different arenas");
     }
 
-    fn seal_in(&self, arena: &dyn crate::arena::ArenaAccess) {
+    fn seal_in(&self, arena: &mut dyn crate::arena::ArenaAccess) {
         if let Some(flag) = self.publication
             && !flag.load(std::sync::atomic::Ordering::Acquire)
         {
-            arena.seal(self.id);
+            arena.seal_mut(self.id);
             flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }

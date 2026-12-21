@@ -1,15 +1,15 @@
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, MutexGuard, OnceLock};
 
-use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::classify::{Degree, ExprClassCache};
+use crate::sync::{Mutex, Recover};
 
 static NEXT_MODEL_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -594,6 +594,35 @@ impl RootOwnership {
     }
 }
 
+impl Recover for RootOwnership {
+    fn recover(&mut self) {
+        self.seal_all(usize::MAX);
+    }
+}
+
+impl Recover for Option<Box<ExprClassCache>> {
+    fn recover(&mut self) {
+        *self = None;
+    }
+}
+
+impl Recover for crate::ExpressionAnalysis {
+    fn recover(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Recover for ExprArena {
+    fn recover(&mut self) {
+        if let Some(ownership) = self.ownership.get_mut() {
+            let len = self.nodes.len();
+            ownership.get_mut().seal_all(len);
+        }
+        *self.classifications.get_mut() = None;
+        self.analysis.take();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ExprArena {
     nodes: Arc<Vec<ExprNode>>,
@@ -619,9 +648,14 @@ fn checked_id_range(start: usize, count: usize, kind: &str) -> std::ops::Range<u
     start..end
 }
 
-// The cache holds derived values only, never calls user code while locked, and
-// cannot leave the expression nodes partially mutated when unwinding.
-impl std::panic::RefUnwindSafe for ExprArena {}
+// Both types recover poisoned locks and can cross `catch_unwind`.
+// Derive the required traits from their fields and fail the build if that
+// isn't being possible.
+const _: () = {
+    const fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    assert_unwind_safe::<ExprArena>();
+    assert_unwind_safe::<ExprArenaCell>();
+};
 
 impl Clone for ExprArena {
     fn clone(&self) -> Self {
@@ -821,9 +855,13 @@ impl ExprArena {
         (parameters, expressions)
     }
 
-    #[doc(hidden)]
-    pub(crate) fn __append_nodes(&mut self, nodes: Vec<ExprNode>) {
-        Arc::make_mut(&mut self.nodes).extend(nodes);
+    /// Append node batches in order, detaching storage and publishing once.
+    pub(crate) fn __append_nodes(&mut self, batches: impl IntoIterator<Item = Vec<ExprNode>>) {
+        let nodes = Arc::make_mut(&mut self.nodes);
+        for batch in batches {
+            nodes.extend(batch);
+        }
+
         self.seal_all();
     }
 
@@ -956,12 +994,29 @@ impl ExprArena {
     ///
     /// # Panics
     ///
-    /// Panics if the number of parameters exceeds `u32::MAX`.
+    /// Panics if `value` is not finite or the number of parameters exceeds
+    /// `u32::MAX`. See [`Self::try_new_param`] to reject the value without
+    /// panicking.
     pub fn new_param(&mut self, value: f64) -> ParamId {
-        assert!(value.is_finite(), "parameter initial value must be finite: {value}");
+        self.try_new_param(value)
+            .unwrap_or_else(|_| panic!("parameter initial value must be finite: {value}"))
+    }
+
+    /// Like [`Self::new_param`], but reject a non-finite `value` with an error.
+    ///
+    /// # Errors
+    /// Returns [`crate::ModelError::ParamDomain`].
+    ///
+    /// # Panics
+    /// Panics if the number of parameters exceeds `u32::MAX`.
+    pub fn try_new_param(&mut self, value: f64) -> Result<ParamId, crate::ModelError> {
         let id = ParamId(u32::try_from(self.param_values.len()).expect("parameter arena overflow"));
+        if !value.is_finite() {
+            return Err(crate::ModelError::ParamDomain { param: id, value });
+        }
         Arc::make_mut(&mut self.param_values).push(value);
-        id
+
+        Ok(id)
     }
 
     #[inline]
@@ -1193,7 +1248,7 @@ pub(crate) trait ArenaAccess {
     /// Rejects `sum == term` to prevent cycles.
     fn append_sum(&mut self, sum: ExprId, term: ExprId) -> Option<ExprId>;
     /// Whether this Add root already failed the bounded affine probe.
-    fn oversized_affine(&self, _id: ExprId) -> bool {
+    fn oversized_affine(&mut self, _id: ExprId) -> bool {
         false
     }
     /// Record an immutable Add root that can never become a small affine root.
@@ -1201,6 +1256,10 @@ pub(crate) trait ArenaAccess {
     /// Retire a consumed owned root copied into a fresh result.
     fn retire_owned_root(&mut self, _id: ExprId) {}
     fn seal(&self, id: ExprId);
+    /// [`Self::seal`] with exclusive access.
+    fn seal_mut(&mut self, id: ExprId) {
+        self.seal(id);
+    }
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId>;
     fn scale_quadratic(&mut self, id: ExprId, scale: f64) -> Option<ExprId>;
     fn param_value(&self, id: ParamId) -> f64;
@@ -1209,6 +1268,10 @@ pub(crate) trait ArenaAccess {
         self.push(node)
     }
     fn cached_degree(&self, id: ExprId) -> Option<Degree>;
+    /// [`Self::cached_degree`] with exclusive access, which skips the cache lock.
+    fn cached_degree_mut(&mut self, id: ExprId) -> Option<Degree> {
+        self.cached_degree(id)
+    }
     fn cache_degree(&self, id: ExprId, class: Degree);
     fn preparation_degree(&self, _id: ExprId) -> Option<Degree> {
         None
@@ -1309,9 +1372,10 @@ impl ArenaAccess for ExprArena {
         Some(sum)
     }
 
-    fn oversized_affine(&self, id: ExprId) -> bool {
-        let Some(ownership) = self.ownership.get() else { return false };
-        let ownership = ownership.lock();
+    fn oversized_affine(&mut self, id: ExprId) -> bool {
+        let Some(ownership) = self.ownership.get_mut() else { return false };
+        let ownership = ownership.get_mut();
+
         !ownership.oversized_affine.is_empty() && ownership.oversized_affine.contains(&id)
     }
 
@@ -1368,6 +1432,10 @@ impl ArenaAccess for ExprArena {
         self.classifications.lock().as_deref_mut().and_then(|cache| cache.get(id))
     }
 
+    fn cached_degree_mut(&mut self, id: ExprId) -> Option<Degree> {
+        self.classifications.get_mut().as_deref_mut().and_then(|cache| cache.get(id))
+    }
+
     fn cache_degree(&self, id: ExprId, class: Degree) {
         self.classifications.lock().get_or_insert_with(Box::default).insert(id, class);
     }
@@ -1375,6 +1443,11 @@ impl ArenaAccess for ExprArena {
     fn seal(&self, id: ExprId) {
         if let Some(ownership) = self.ownership.get() {
             ownership.lock().release(id, &self.nodes[id.index()]);
+        }
+    }
+    fn seal_mut(&mut self, id: ExprId) {
+        if let Some(ownership) = self.ownership.get_mut() {
+            ownership.get_mut().release(id, &self.nodes[id.index()]);
         }
     }
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId> {
@@ -1450,7 +1523,7 @@ impl ArenaAccess for ExprArena {
 pub struct FrozenExprArena {
     nodes: Arc<Vec<ExprNode>>,
     param_values: Arc<Vec<f64>>,
-    classifications: ExprClassCache,
+    classifications: Option<Arc<ExprClassCache>>,
 }
 
 impl FrozenExprArena {
@@ -1459,12 +1532,13 @@ impl FrozenExprArena {
     }
 }
 
+/// A worker's private arena, accessed only through its thread-local slot.
 #[derive(Debug)]
 struct ForkedExprArena {
-    ownership: OnceLock<Box<Mutex<RootOwnership>>>,
+    ownership: OnceCell<Box<RefCell<RootOwnership>>>,
     base: FrozenExprArena,
     nodes: Vec<ExprNode>,
-    classifications: RefCell<ExprClassCache>,
+    classifications: RefCell<Option<Arc<ExprClassCache>>>,
 }
 
 impl ForkedExprArena {
@@ -1486,14 +1560,16 @@ impl ForkedExprArena {
             .expect("an owned affine root implies root ownership")
             .get_mut()
             .finish_affine_merge(id, id, id, linear);
-        *self.classifications.get_mut() = ExprClassCache::default();
+        *self.classifications.get_mut() = None;
 
         Some(id)
     }
 
-    fn new(base: FrozenExprArena) -> Self {
-        let classifications = RefCell::new(base.classifications.clone());
-        Self { ownership: OnceLock::new(), base, nodes: Vec::new(), classifications }
+    fn new(mut base: FrozenExprArena) -> Self {
+        // From here on `self.base.classifications` is always empty.
+        let classifications = RefCell::new(base.classifications.take());
+
+        Self { ownership: OnceCell::new(), base, nodes: Vec::new(), classifications }
     }
 
     fn push_internal(&mut self, node: ExprNode, owned: bool) -> ExprId {
@@ -1528,7 +1604,7 @@ impl ForkedExprArena {
         if matches!(node, ExprNode::Quadratic(_)) || owned_linear || owned_sum {
             let prefix = ArenaAccess::len(self);
             self.ownership.get_or_init(|| {
-                Box::new(Mutex::new(RootOwnership { prefix, ..RootOwnership::default() }))
+                Box::new(RefCell::new(RootOwnership { prefix, ..RootOwnership::default() }))
             });
             let ownership = self.ownership.get_mut().expect("root ownership").get_mut();
             if owned_linear {
@@ -1591,7 +1667,7 @@ impl ArenaAccess for ForkedExprArena {
         }
         let linear = matches!(self.nodes[index], ExprNode::Linear { .. });
         self.ownership.get_mut()?.get_mut().finish_affine_merge(lhs, rhs, destination, linear);
-        *self.classifications.get_mut() = ExprClassCache::default();
+        *self.classifications.get_mut() = None;
 
         Some(destination)
     }
@@ -1614,14 +1690,14 @@ impl ArenaAccess for ForkedExprArena {
         }
         let ExprNode::Add(children) = &mut self.nodes[index] else { return None };
         children.push(term);
-        *self.classifications.get_mut() = ExprClassCache::default();
+        *self.classifications.get_mut() = None;
 
         Some(sum)
     }
 
-    fn oversized_affine(&self, id: ExprId) -> bool {
-        let Some(ownership) = self.ownership.get() else { return false };
-        let ownership = ownership.lock();
+    fn oversized_affine(&mut self, id: ExprId) -> bool {
+        let Some(ownership) = self.ownership.get_mut() else { return false };
+        let ownership = ownership.get_mut();
 
         !ownership.oversized_affine.is_empty() && ownership.oversized_affine.contains(&id)
     }
@@ -1629,7 +1705,7 @@ impl ArenaAccess for ForkedExprArena {
     fn mark_oversized_affine(&mut self, id: ExprId) {
         let prefix = ArenaAccess::len(self);
         self.ownership.get_or_init(|| {
-            Box::new(Mutex::new(RootOwnership { prefix, ..RootOwnership::default() }))
+            Box::new(RefCell::new(RootOwnership { prefix, ..RootOwnership::default() }))
         });
         self.ownership.get_mut().expect("root ownership").get_mut().mark_oversized_affine(id);
     }
@@ -1664,7 +1740,7 @@ impl ArenaAccess for ForkedExprArena {
     }
     fn seal(&self, id: ExprId) {
         if let Some(ownership) = self.ownership.get() {
-            ownership.lock().release(id, self.get(id));
+            ownership.borrow_mut().release(id, self.get(id));
         }
     }
     fn accumulate_quadratic(&mut self, lhs: ExprId, rhs: ExprId, scale: f64) -> Option<ExprId> {
@@ -1694,7 +1770,7 @@ impl ArenaAccess for ForkedExprArena {
                 scale,
             )?;
         }
-        *self.classifications.get_mut() = ExprClassCache::default();
+        *self.classifications.get_mut() = None;
         Some(lhs)
     }
 
@@ -1711,7 +1787,7 @@ impl ArenaAccess for ForkedExprArena {
             self.ownership.get_mut()?.get_mut().slots(id),
             scale,
         )?;
-        *self.classifications.get_mut() = ExprClassCache::default();
+        *self.classifications.get_mut() = None;
         Some(id)
     }
     fn len(&self) -> usize {
@@ -1719,11 +1795,12 @@ impl ArenaAccess for ForkedExprArena {
     }
 
     fn cached_degree(&self, id: ExprId) -> Option<Degree> {
-        self.classifications.borrow_mut().get(id)
+        self.classifications.borrow().as_ref().and_then(|cache| cache.peek(id))
     }
 
     fn cache_degree(&self, id: ExprId, class: Degree) {
-        self.classifications.borrow_mut().insert(id, class);
+        let mut cache = self.classifications.borrow_mut();
+        Arc::make_mut(cache.get_or_insert_with(Arc::default)).insert(id, class);
     }
 
     fn get(&self, id: ExprId) -> &ExprNode {
@@ -1750,6 +1827,10 @@ thread_local! {
 }
 
 const WRITE_REENTRY_MESSAGE: &str = "expression arena write guard re-entered on the same thread";
+const OUTSIDE_WORKER_MESSAGE: &str =
+    "expression arena accessed outside its indexed worker during an active batch";
+const SNAPSHOT_DURING_BATCH_MESSAGE: &str =
+    "expression arena snapshot requested during an active indexed batch";
 const BATCH_ACTIVE: u8 = 1 << 0;
 const WRITE_GUARD_ACTIVE: u8 = 1 << 1;
 
@@ -1836,17 +1917,18 @@ impl ExprArenaCell {
     ///
     /// # Panics
     ///
-    /// Panics if an indexed batch is active. Snapshot reads cannot observe a
-    /// worker-local fork and would otherwise wait on the canonical arena lock
-    /// held by the batch.
+    /// Panics if an indexed batch is active.
+    /// Also panics if this thread holds a write guard for this arena.
     pub fn borrow(&self) -> ExprArenaSnapshot<'_> {
         let state = self.state.load(Ordering::Acquire);
-        assert!(
-            state & BATCH_ACTIVE == 0,
-            "expression arena snapshot requested during an active indexed batch"
-        );
+        if state & BATCH_ACTIVE != 0 {
+            reject(SNAPSHOT_DURING_BATCH_MESSAGE);
+        }
+
         self.assert_no_write_reentry(state);
-        ExprArenaSnapshot { arena: self.inner.lock().clone(), _cell: PhantomData }
+        let arena = self.lock_outside_batch(SNAPSHOT_DURING_BATCH_MESSAGE);
+
+        ExprArenaSnapshot { arena: arena.clone(), _cell: PhantomData }
     }
 
     /// Mutably borrow the canonical expression arena.
@@ -1858,18 +1940,39 @@ impl ExprArenaCell {
     /// thread already holds a write guard for this arena.
     pub fn borrow_mut(&self) -> ExprArenaWriteGuard<'_> {
         let state = self.state.load(Ordering::Acquire);
-        assert!(
-            state & BATCH_ACTIVE == 0,
-            "expression arena accessed outside its indexed worker during an active batch"
-        );
+        if state & BATCH_ACTIVE != 0 {
+            reject(OUTSIDE_WORKER_MESSAGE);
+        }
+
         self.assert_no_write_reentry(state);
-        let guard = self.inner.lock();
+        let guard = self.lock_outside_batch(OUTSIDE_WORKER_MESSAGE);
         self.state.fetch_or(WRITE_GUARD_ACTIVE, Ordering::Release);
+
         ExprArenaWriteGuard { cell: self, _installed: InstalledWriteGuard::new(self.key()), guard }
     }
 
     fn key(&self) -> usize {
         std::ptr::from_ref(self) as usize
+    }
+
+    /// Lock the canonical arena after the caller found no active batch.
+    ///
+    /// Batches do not hold this lock, so check the flag again after acquiring it.
+    /// An access racing with `__begin_batch` must not modify the arena after the
+    /// batch snapshot.
+    ///
+    /// A relaxed load suffices. `__begin_batch` sets the flag before `snapshot`
+    /// locks this mutex, and no fork exists before the snapshot.
+    #[inline]
+    fn lock_outside_batch(&self, message: &'static str) -> MutexGuard<'_, ExprArena> {
+        let arena = self.inner.lock();
+        if self.state.load(Ordering::Relaxed) & BATCH_ACTIVE != 0 {
+            // Unlock first, rejecting misuse must not poison the arena.
+            drop(arena);
+            reject(message);
+        }
+
+        arena
     }
 
     #[inline]
@@ -1879,9 +1982,9 @@ impl ExprArenaCell {
         // preserve the mutex's normal blocking behavior.
         if state & WRITE_GUARD_ACTIVE != 0 {
             let key = self.key();
-            HELD_WRITE_GUARDS.with(|guards| {
-                assert!(!guards.borrow().contains(&key), "{WRITE_REENTRY_MESSAGE}");
-            });
+            if HELD_WRITE_GUARDS.with(|guards| guards.borrow().contains(&key)) {
+                reject(WRITE_REENTRY_MESSAGE);
+            }
         }
     }
 
@@ -1892,6 +1995,30 @@ impl ExprArenaCell {
         self.with_ref(|arena| arena.len())
     }
 
+    /// Release unique ownership of root `id`.
+    ///
+    /// Out of line, because `Expr::seal` is inlined into hot loops.
+    #[inline(never)]
+    pub(crate) fn seal(&self, id: ExprId) {
+        self.with_mut(|arena| arena.seal_mut(id));
+    }
+
+    /// Publish a caller-supplied ID after checking that it names a node.
+    #[track_caller]
+    pub(crate) fn seal_checked(&self, id: ExprId) {
+        let known = self.with_mut(|arena| {
+            let known = id.index() < arena.len();
+            if known {
+                arena.seal_mut(id);
+            }
+
+            known
+        });
+
+        // Checked after unlocking, rejecting misuse must not poison the arena.
+        assert!(known, "unknown expression ID {id:?}");
+    }
+
     #[inline]
     pub(crate) fn with_ref<R>(&self, f: impl FnOnce(&dyn ArenaAccess) -> R) -> R {
         #[cfg(test)]
@@ -1900,7 +2027,7 @@ impl ExprArenaCell {
 
         if state & BATCH_ACTIVE == 0 {
             self.assert_no_write_reentry(state);
-            let arena = self.inner.lock();
+            let arena = self.lock_outside_batch(OUTSIDE_WORKER_MESSAGE);
             return f(&*arena);
         }
 
@@ -1915,7 +2042,7 @@ impl ExprArenaCell {
         if let Some(result) = local {
             return result;
         }
-        panic!("expression arena accessed outside its indexed worker during an active batch");
+        reject(OUTSIDE_WORKER_MESSAGE);
     }
 
     #[inline]
@@ -1928,7 +2055,7 @@ impl ExprArenaCell {
             self.assert_no_write_reentry(state);
             #[cfg(test)]
             self.access_count.fetch_add(1, Ordering::Relaxed);
-            let mut arena = self.inner.lock();
+            let mut arena = self.lock_outside_batch(OUTSIDE_WORKER_MESSAGE);
             let id = construct(&mut *arena);
             return ConstructionResult::from_arena(&mut *arena, id);
         }
@@ -1946,7 +2073,7 @@ impl ExprArenaCell {
 
         if state & BATCH_ACTIVE == 0 {
             self.assert_no_write_reentry(state);
-            let mut arena = self.inner.lock();
+            let mut arena = self.lock_outside_batch(OUTSIDE_WORKER_MESSAGE);
             return f(&mut *arena);
         }
 
@@ -1961,7 +2088,7 @@ impl ExprArenaCell {
         if let Some(result) = local {
             return result;
         }
-        panic!("expression arena accessed outside its indexed worker during an active batch");
+        reject(OUTSIDE_WORKER_MESSAGE);
     }
 
     #[doc(hidden)]
@@ -1972,7 +2099,11 @@ impl ExprArenaCell {
             self.state.fetch_or(BATCH_ACTIVE, Ordering::AcqRel) & BATCH_ACTIVE == 0,
             "nested expression arena batches are not supported"
         );
-        ExprArenaBatchGuard { cell: self, arena: self.inner.lock() }
+
+        // The guard does not hold the canonical lock, the batch flag already
+        // rejects or reroutes every other access, so a panicking worker cannot
+        // poison it.
+        ExprArenaBatchGuard { cell: self }
     }
 
     /// Run a worker callback against a private fork of `base`.
@@ -2152,8 +2283,22 @@ impl<'a> ExprArenaWriteGuard<'a> {
         self.guard.linear(coeffs, constant)
     }
 
+    /// Allocate a parameter initialized to `value`.
+    ///
+    /// # Panics
+    /// Panics if `value` is not finite. The panic happens while the arena is
+    /// locked, so recovery gives up in-place reuse of every existing root. Use
+    /// [`Self::try_new_param`] for unchecked input.
     pub fn new_param(&mut self, value: f64) -> ParamId {
         self.guard.new_param(value)
+    }
+
+    /// Allocate a parameter initialized to `value`, rejecting non-finite values.
+    ///
+    /// # Errors
+    /// Returns the same error as [`ExprArena::try_new_param`].
+    pub fn try_new_param(&mut self, value: f64) -> Result<ParamId, crate::ModelError> {
+        self.guard.try_new_param(value)
     }
 
     /// Rebind a parameter through the arena's checked write boundary.
@@ -2243,29 +2388,23 @@ impl<'a> ExprArenaWriteGuard<'a> {
 #[doc(hidden)]
 pub struct ExprArenaBatchGuard<'a> {
     cell: &'a ExprArenaCell,
-    arena: MutexGuard<'a, ExprArena>,
 }
 
 impl std::fmt::Debug for ExprArenaBatchGuard<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ExprArenaBatchGuard").field("arena", &self.arena).finish()
+        f.debug_struct("ExprArenaBatchGuard").field("model_id", &self.cell.model_id).finish()
     }
 }
 
 impl ExprArenaBatchGuard<'_> {
     /// Freeze current nodes, permanently publishing affine/quadratic roots.
     pub fn snapshot(&self) -> FrozenExprArena {
-        self.arena.seal_all();
+        let arena = self.cell.inner.lock();
+        arena.seal_all();
         FrozenExprArena {
-            nodes: Arc::clone(&self.arena.nodes),
-            param_values: Arc::clone(&self.arena.param_values),
-            classifications: self
-                .arena
-                .classifications
-                .lock()
-                .as_deref()
-                .cloned()
-                .unwrap_or_default(),
+            nodes: Arc::clone(&arena.nodes),
+            param_values: Arc::clone(&arena.param_values),
+            classifications: arena.classifications.lock().as_deref().cloned().map(Arc::new),
         }
     }
 
@@ -2277,21 +2416,27 @@ impl ExprArenaBatchGuard<'_> {
     /// Panics if a fork was created from a different snapshot or the merged
     /// expression arena would exceed `u32::MAX` nodes.
     pub fn merge<T>(&mut self, forks: &mut [ForkOutput<T>]) -> Vec<ExprIdRemap> {
-        let initial_len = self.arena.len();
+        // Validate without holding the lock, so that misuse panics without
+        // poisoning it.
+        let (initial_len, stale) = {
+            let arena = self.cell.inner.lock();
+            let stale = forks.iter().any(|fork| {
+                !Arc::ptr_eq(&fork.base.nodes, &arena.nodes)
+                    || !Arc::ptr_eq(&fork.base.param_values, &arena.param_values)
+            });
+            (arena.len(), stale)
+        };
+        assert!(!stale, "expression fork used a stale arena snapshot");
+
         let additional = forks.iter().map(|fork| fork.nodes.len()).sum::<usize>();
-        let final_len =
-            self.arena.len().checked_add(additional).expect("expression arena overflow");
+        let final_len = initial_len.checked_add(additional).expect("expression arena overflow");
         if final_len > 0 {
             u32::try_from(final_len - 1).expect("expression arena overflow");
         }
+
         let mut remaps = Vec::with_capacity(forks.len());
         let mut global_base = initial_len;
         for fork in forks.iter() {
-            assert!(
-                Arc::ptr_eq(&fork.base.nodes, &self.arena.nodes)
-                    && Arc::ptr_eq(&fork.base.param_values, &self.arena.param_values),
-                "expression fork used a stale arena snapshot"
-            );
             remaps.push(ExprIdRemap {
                 local_base: fork.base.len(),
                 local_len: fork.nodes.len(),
@@ -2316,15 +2461,24 @@ impl ExprArenaBatchGuard<'_> {
             drop(std::mem::take(&mut fork.base));
         }
 
-        self.arena.__reserve_nodes(additional);
-        for (fork, remap) in forks.iter_mut().zip(&remaps) {
+        let mut arena = self.cell.inner.lock();
+        arena.__reserve_nodes(additional);
+        arena.__append_nodes(forks.iter_mut().zip(&remaps).map(|(fork, remap)| {
             for node in &mut fork.nodes {
                 remap_node(node, *remap);
             }
-            self.arena.__append_nodes(std::mem::take(&mut fork.nodes));
-        }
+            std::mem::take(&mut fork.nodes)
+        }));
         remaps
     }
+}
+
+/// Panic with `message`, out of line to keep the inlined arena accessors small.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn reject(message: &'static str) -> ! {
+    std::panic::panic_any(message)
 }
 
 /// Read a node of a fork, from its frozen base or its local nodes.
@@ -2727,13 +2881,13 @@ mod tests {
         assert!(canonical_ownership(&mut arena).affine_owned.spilled());
 
         let cell = ExprArenaCell::new(arena);
-        let mut batch = cell.__begin_batch();
+        let batch = cell.__begin_batch();
         let snapshot = batch.snapshot();
-        assert!(canonical_ownership(&mut batch.arena).affine_owned.is_empty());
-        assert!(!canonical_ownership(&mut batch.arena).affine_owned.spilled());
+        assert!(canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.is_empty());
+        assert!(!canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.spilled());
 
         for &root in &roots {
-            assert!(!ArenaAccess::linear_root(&mut *batch.arena, root));
+            assert!(!ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), root));
         }
 
         let mut first = ForkedExprArena::new(snapshot.clone());
@@ -2764,9 +2918,9 @@ mod tests {
 
         drop(first);
         drop(second);
-        let fresh = ArenaAccess::push_owned(&mut *batch.arena, linear_node(4.0, 0.0));
-        assert!(ArenaAccess::linear_root(&mut *batch.arena, fresh));
-        assert!(!canonical_ownership(&mut batch.arena).affine_owned.spilled());
+        let fresh = ArenaAccess::push_owned(&mut *batch.cell.inner.lock(), linear_node(4.0, 0.0));
+        assert!(ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), fresh));
+        assert!(!canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.spilled());
     }
 
     fn check_affine_child_scan_gating<A: ArenaAccess>(
@@ -3046,7 +3200,7 @@ mod tests {
                 1 => arena.seal_all(),
                 2 => drop(arena.clone()),
                 3 => drop(arena.__clone_with_additional_capacity(1)),
-                _ => arena.__append_nodes(vec![linear_node(2.0, 0.0)]),
+                _ => arena.__append_nodes([vec![linear_node(2.0, 0.0)]]),
             }
             assert!(!ArenaAccess::linear_root(&mut arena, root));
             assert_eq!(ArenaAccess::accumulate_linear(&mut arena, root, root, root), None);
@@ -3191,7 +3345,7 @@ mod tests {
         let cell = ExprArenaCell::new(canonical);
         let mut batch = cell.__begin_batch();
         let snapshot = batch.snapshot();
-        assert!(!ArenaAccess::linear_root(&mut *batch.arena, base_root));
+        assert!(!ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), base_root));
 
         let mut fork = ForkedExprArena::new(snapshot);
         let local = fork.push_owned(linear_node(3.0, 2.0));
@@ -3214,9 +3368,14 @@ mod tests {
         let mut outputs = [ForkOutput { value: local, base: fork.base, nodes: fork.nodes }];
         let remaps = batch.merge(&mut outputs);
         let merged = remaps[0].apply(local);
-        assert!(!ArenaAccess::linear_root(&mut *batch.arena, merged));
+        assert!(!ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), merged));
         assert_eq!(
-            ArenaAccess::accumulate_linear(&mut *batch.arena, merged, base_root, merged),
+            ArenaAccess::accumulate_linear(
+                &mut *batch.cell.inner.lock(),
+                merged,
+                base_root,
+                merged
+            ),
             None
         );
     }
@@ -3518,11 +3677,11 @@ mod tests {
         let snapshot = batch.snapshot();
         let mut forks = vec![cell.__with_fork(snapshot.clone(), || Expr::constant(&cell, 1.0))];
         drop(snapshot);
-        let nodes = Arc::as_ptr(&batch.arena.nodes);
+        let nodes = Arc::as_ptr(&batch.cell.inner.lock().nodes);
 
         let remaps = batch.merge(&mut forks);
 
-        assert_eq!(Arc::as_ptr(&batch.arena.nodes), nodes);
+        assert_eq!(Arc::as_ptr(&batch.cell.inner.lock().nodes), nodes);
         assert_eq!(remaps[0].local_base, 0);
         assert_eq!(remaps[0].local_len, 1);
     }
@@ -3538,7 +3697,8 @@ mod tests {
         ];
         forks[1].nodes.push(ExprNode::Unary(UnaryOp::Neg, ExprId(u32::MAX)));
         assert!(catch_unwind(AssertUnwindSafe(|| batch.merge(&mut forks))).is_err());
-        assert_eq!(batch.arena.len(), 0);
+        assert!(!batch.cell.inner.is_poisoned(), "a rejected merge must not poison the arena");
+        assert_eq!(batch.cell.inner.lock().len(), 0);
         assert_eq!(forks[0].nodes.len(), 1);
         assert_eq!(forks[1].nodes.len(), 2);
     }
@@ -3640,8 +3800,198 @@ mod tests {
             drop(batch);
         }));
         assert!(result.is_err());
+        // The batch never held the canonical lock, so the worker panic left it clean.
+        assert!(!cell.inner.is_poisoned());
         let constant = Expr::constant(&cell, 4.0);
         assert!(matches!(cell.borrow().get(constant.id), ExprNode::Const(4.0)));
+    }
+
+    #[test]
+    fn panic_under_the_canonical_lock_publishes_owned_roots_and_clears_the_poison() {
+        let cell = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&cell, VarId(0));
+        let y = Expr::from_var(&cell, VarId(1));
+        let e = 2.0 * x + y;
+        assert!(e.owned);
+
+        let root = e.id;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            cell.with_mut(|arena| {
+                arena.constant(1.0);
+                panic!("interrupted write");
+            })
+        }));
+        assert!(result.is_err());
+        assert!(cell.inner.is_poisoned());
+
+        let sum = e + 3.0;
+        assert!(!cell.inner.is_poisoned());
+        assert_ne!(sum.transient_id(), root);
+        assert_eq!(evaluate(&cell.borrow(), sum.id(), &&[1.0, 2.0][..]).unwrap(), 7.0);
+
+        let ExprNode::Linear { constant, .. } = cell.borrow().get(root).clone() else {
+            panic!("linear root");
+        };
+        assert_eq!(constant, 0.0);
+    }
+
+    #[test]
+    fn panic_while_holding_a_write_guard_clears_the_flag_and_recovers() {
+        let cell = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&cell, VarId(0));
+        let y = Expr::from_var(&cell, VarId(1));
+        let e = 2.0 * x + y;
+        assert!(e.owned);
+
+        let root = e.id;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = cell.borrow_mut();
+            guard.constant(1.0);
+            panic!("interrupted write");
+        }));
+        assert!(result.is_err());
+        assert!(cell.inner.is_poisoned());
+        assert_eq!(cell.state.load(Ordering::Acquire) & WRITE_GUARD_ACTIVE, 0);
+
+        let sum = e + 3.0;
+        assert!(!cell.inner.is_poisoned());
+        assert_ne!(sum.transient_id(), root);
+        assert_eq!(evaluate(&cell.borrow(), sum.id(), &&[1.0, 2.0][..]).unwrap(), 7.0);
+        drop(cell.borrow_mut());
+    }
+
+    /// Poison `mutex` by panicking while it is locked.
+    fn poison<T: Recover>(mutex: &Mutex<T>) {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = mutex.lock();
+            panic!("interrupted update");
+        }));
+        assert!(result.is_err());
+        assert!(mutex.is_poisoned());
+    }
+
+    #[test]
+    fn poisoned_ownership_seals_every_root_until_the_next_seal_all() {
+        for exclusive in [false, true] {
+            let mut arena = ExprArena::new();
+            let affine = arena.push_owned(linear_node(1.0, 0.0));
+            let quadratic = ArenaAccess::push(&mut arena, quadratic_node());
+            assert!(arena.linear_root(affine));
+            assert!(arena.quadratic_root(quadratic));
+
+            poison(arena.ownership.get().unwrap());
+            if exclusive {
+                assert!(!arena.linear_root(affine));
+            } else {
+                assert_eq!(arena.ownership.get().unwrap().lock().prefix, usize::MAX);
+            }
+
+            assert!(!arena.ownership.get().unwrap().is_poisoned());
+            assert!(!arena.linear_root(affine));
+            assert!(!arena.quadratic_root(quadratic));
+
+            let later = ArenaAccess::push(&mut arena, quadratic_node());
+            assert!(!arena.quadratic_root(later));
+
+            arena.seal_all();
+            assert!(!arena.quadratic_root(later));
+
+            let fresh = ArenaAccess::push(&mut arena, quadratic_node());
+            assert!(arena.quadratic_root(fresh), "seal_all must restore in-place reuse");
+        }
+    }
+
+    #[test]
+    fn recovering_the_arena_restores_the_prefix_of_poisoned_ownership() {
+        let mut arena = ExprArena::new();
+        let old = ArenaAccess::push(&mut arena, quadratic_node());
+
+        poison(arena.ownership.get().unwrap());
+        arena.recover();
+        assert_eq!(canonical_ownership(&mut arena).prefix, 1);
+        assert!(!arena.quadratic_root(old));
+
+        let fresh = ArenaAccess::push(&mut arena, quadratic_node());
+        assert!(arena.quadratic_root(fresh));
+    }
+
+    #[test]
+    fn poisoned_caches_are_dropped_and_rebuilt() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let root = arena.push(ExprNode::Mul([x, x].into_iter().collect()));
+        arena.__enable_preparation_classifications();
+        let summary = arena.__preparation_expression_summary(root);
+        assert_eq!(arena.__cached_expression_summary(root), summary);
+
+        arena.cache_degree(root, Degree::Higher);
+        poison(&arena.classifications);
+        assert_eq!(arena.cached_degree(root), None);
+        assert_eq!(crate::classify(&arena, root), ExprClass::Quadratic);
+        assert_eq!(arena.cached_degree(root), Some(Degree::Two));
+
+        poison(arena.analysis.get().unwrap());
+        assert_eq!(arena.__cached_expression_summary(root), None);
+        assert_eq!(arena.__preparation_expression_summary(root), summary);
+    }
+
+    #[test]
+    fn rejected_input_does_not_poison_the_arena() {
+        let cell = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&cell, VarId(0));
+        let y = Expr::from_var(&cell, VarId(1));
+        let e = 2.0 * x + y;
+        let root = e.id;
+
+        for value in [f64::NAN, f64::INFINITY] {
+            let result = cell.borrow_mut().try_new_param(value);
+            assert!(matches!(
+                result,
+                Err(crate::ModelError::ParamDomain { param: ParamId(0), .. })
+            ));
+        }
+        assert_eq!(cell.borrow_mut().try_new_param(1.0), Ok(ParamId(0)));
+
+        let unknown = catch_unwind(|| Expr::new(ExprId(999), &cell).id());
+        assert!(unknown.is_err());
+        assert!(!cell.inner.is_poisoned());
+
+        let sum = e + 3.0;
+        assert_eq!(sum.transient_id(), root, "in-place reuse must survive rejected input");
+    }
+
+    #[test]
+    fn forks_share_the_snapshot_cache_until_they_change_it() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let root = arena.push(ExprNode::Mul([x, x].into_iter().collect()));
+        arena.cache_degree(root, Degree::Two);
+        let cell = ExprArenaCell::new(arena);
+        let snapshot = cell.__begin_batch().snapshot();
+        let shared = snapshot.classifications.clone().unwrap();
+
+        let fork = ForkedExprArena::new(snapshot.clone());
+        assert_eq!(fork.cached_degree(root), Some(Degree::Two));
+        assert!(Arc::ptr_eq(fork.classifications.borrow().as_ref().unwrap(), &shared));
+
+        fork.cache_degree(root, Degree::Higher);
+        assert_eq!(fork.cached_degree(root), Some(Degree::Higher));
+        assert_eq!(shared.peek(root), Some(Degree::Two), "a fork must not change the snapshot");
+    }
+
+    #[test]
+    fn access_locking_after_a_batch_began_is_rejected_without_poisoning() {
+        let cell = ExprArenaCell::new(ExprArena::new());
+        let batch = cell.__begin_batch();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            drop(cell.lock_outside_batch(OUTSIDE_WORKER_MESSAGE));
+        }));
+        let message = result.unwrap_err();
+        assert_eq!(message.downcast_ref::<&'static str>(), Some(&OUTSIDE_WORKER_MESSAGE));
+        assert!(!cell.inner.is_poisoned());
+
+        drop(batch);
+        assert_eq!(cell.__node_count(), 0);
     }
 
     #[test]
