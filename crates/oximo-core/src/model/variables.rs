@@ -489,7 +489,6 @@ impl ModelCore {
         );
         let mut names = self.param_names.borrow_mut();
         let mut params = self.parameters.borrow_mut();
-        let mut arena = self.arena.borrow_mut();
         let first = self.arena.borrow_mut().num_params();
         let final_count = first.checked_add(items.len()).expect("parameter count overflow");
         u32::try_from(final_count - 1).expect("parameter count overflow");
