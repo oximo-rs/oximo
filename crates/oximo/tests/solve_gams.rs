@@ -511,3 +511,46 @@ fn gams_rotated_soc_constant_head_and_dual_cone() {
     let error = Gams::new().solve(&m, &opts).unwrap_err();
     assert!(error.to_string().contains("negative constant head"), "{error}");
 }
+
+#[test]
+fn gams_functions_agree_with_oximo_evaluation() {
+    type Build = for<'a> fn(&Expr<'a>, &Expr<'a>) -> Expr<'a>;
+    let cases: [(&str, f64, f64, Build); 11] = [
+        ("floor", -2.5, 1.0, |x, _| x.floor().into()),
+        ("ceil", -2.5, 1.0, |x, _| x.ceil().into()),
+        ("trunc", -2.7, 1.0, |x, _| x.trunc().into()),
+        ("round", -2.5, 1.0, |x, _| x.round().into()),
+        ("frac", -2.7, 1.0, |x, _| x.fract().into()),
+        ("entropy", 0.5, 1.0, |x, _| x.entropy().into()),
+        ("normcdf", 1.0, 1.0, |x, _| x.norm_cdf().into()),
+        ("mod", -5.0, 1.0, |x, _| (x % 3.0).into()),
+        ("signpower", -8.0, 1.0, |x, _| x.signpow(1.0 / 3.0).into()),
+        ("centropy", 2.0, 3.0, |x, y| x.centropy(y).into()),
+        ("centropy_zero", 2.0, 0.0, |x, y| x.centropy(y).into()),
+    ];
+
+    let opts = GamsOptions::default()
+        .solver(GamsSolverConfig::Conopt(GamsConoptOptions::default()))
+        .time_limit(Duration::from_secs(30));
+    for (name, xv, yv, build) in cases {
+        let m = Model::<Gams>::new(name);
+        variable!(m, -10.0 <= x <= 10.0);
+        variable!(m, -10.0 <= y <= 10.0);
+        m.fix(x, xv).unwrap();
+        m.fix(y, yv).unwrap();
+        let (xe, ye): (Expr, Expr) = (x.into(), y.into());
+        let expression = build(&xe, &ye);
+        let values: &[f64] = &[xv, yv];
+        let expected = oximo::expr::evaluate(&m.arena(), expression.id(), &values).unwrap();
+        objective!(m, Min, expression);
+
+        let r = Gams::new().solve(&m, &opts).unwrap();
+        let got = r
+            .objective()
+            .unwrap_or_else(|| panic!("{name}: {:?} {:?}", r.termination, r.raw_status));
+        assert!(
+            (got - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+            "{name}: GAMS {got}, oximo {expected}"
+        );
+    }
+}
