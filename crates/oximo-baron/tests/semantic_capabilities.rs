@@ -4,16 +4,16 @@ use oximo_solver::{Solver, SolverError};
 
 #[test]
 fn validation_rejects_unsupported_operators_in_objectives_and_constraints() {
-    for operator in ["sin", "cbrt", "atan2", "min", "max"] {
+    for operator in ["tan", "cbrt", "atan2", "asinh", "cosh"] {
         for in_objective in [false, true] {
             let model = Model::untyped(operator);
             variable!(model, x);
             let expression = match operator {
-                "sin" => x.sin(),
+                "tan" => x.tan(),
                 "cbrt" => x.cbrt(),
                 "atan2" => x.atan2(x + 1.0),
-                "min" => x.min(-x),
-                "max" => x.max(-x),
+                "asinh" => x.asinh(),
+                "cosh" => x.cosh(),
                 _ => unreachable!(),
             };
             if in_objective {
@@ -42,7 +42,7 @@ fn validation_checks_only_active_expressions_and_observes_reactivation() {
     let model = Model::untyped("active expressions");
     variable!(model, x);
     let _unused = x.cbrt();
-    let row = constraint!(model, unsupported, x.sin() <= 2.0);
+    let row = constraint!(model, unsupported, x.tan() <= 2.0);
     objective!(model, Min, x.exp());
     model.set_constraint_active(row, false).unwrap();
 

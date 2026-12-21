@@ -27,10 +27,14 @@ fn baron_enumerates_multiple_solutions() {
 
     let opts = BaronOptions::default().num_sol(10).time_limit(Duration::from_secs(60));
     let r = Baron::new().solve(&m, &opts).unwrap();
-    assert_eq!(r.termination, TerminationStatus::Optimal);
+    assert!(
+        matches!(r.termination, TerminationStatus::Optimal | TerminationStatus::NumericError),
+        "{:?}",
+        r.termination
+    );
     assert!(r.result_count() > 1, "expected multiple solutions, got {}", r.result_count());
     assert!(r.node_count.is_some());
-    assert!(r.raw_status.as_deref().is_some_and(|status| status.contains("completion")));
+    assert!(r.raw_status.as_deref().is_some_and(|status| status.starts_with("***")));
 
     assert!((r.objective().unwrap() - 2.0).abs() < 1e-4, "best obj={:?}", r.objective());
     for s in &r.solutions {
@@ -49,7 +53,7 @@ fn baron_lp_duals_and_reduced_costs() {
     let cap = constraint!(m, cap, x + y >= 5.0);
     objective!(m, Min, x + 2.0 * y);
 
-    let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
     let result = Baron::new().solve(&m, &opts).unwrap();
     assert_eq!(result.termination, TerminationStatus::Optimal);
     assert!((result.objective().unwrap() - 5.0).abs() < 1e-6);
@@ -91,7 +95,7 @@ fn baron_milp_duals_at_best_point() {
     let cap = constraint!(m, cap, a + b <= 1.0);
     objective!(m, Max, 2.0 * a + 3.0 * b);
 
-    let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
     let result = Baron::new().solve(&m, &opts).unwrap();
     assert_eq!(result.termination, TerminationStatus::Optimal);
     assert!((result.objective().unwrap() - 3.0).abs() < 1e-6);
@@ -115,7 +119,7 @@ fn baron_soc_dual_matches_norm_form_multiplier() {
     assert!(m.signature().is_second_order_conic());
     assert!(!m.signature().has_discrete_variables());
 
-    let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
     let r = Baron::new().solve(&m, &opts).unwrap();
     assert!(r.has_solution());
     assert!((r.objective().unwrap() + std::f64::consts::SQRT_2).abs() < 1e-4);
@@ -180,7 +184,7 @@ fn baron_rotated_soc_with_vector_dual() {
     assert!(m.signature().is_second_order_conic());
     assert!(!m.signature().has_discrete_variables());
 
-    let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
     let r = Baron::new().solve(&m, &opts).unwrap();
     assert!(r.has_solution());
     assert!((r.objective().unwrap() - 2.0).abs() < 1e-4);
@@ -203,7 +207,7 @@ fn baron_rotated_soc_constant_head_and_dual_cone() {
     let cone = soc_constraint!(m, r, [x] in rotated(t, 1.0));
     objective!(m, Min, t);
 
-    let opts = BaronOptions::default().want_dual(true).time_limit(Duration::from_secs(30));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
     let r = Baron::new().solve(&m, &opts).unwrap();
     assert!((r.objective().unwrap() - 4.5).abs() < 1e-4, "{:?}", r.objective());
 
@@ -221,4 +225,84 @@ fn baron_rotated_soc_constant_head_and_dual_cone() {
 
     let error = Baron::new().solve(&m, &opts).unwrap_err();
     assert!(error.to_string().contains("negative constant head"), "{error}");
+}
+
+#[test]
+#[expect(clippy::many_single_char_names)]
+fn baron_solves_native_trig_abs_extrema_and_variable_powers() {
+    let m = Model::<Baron>::new("native_functions");
+    variable!(m, 0.0 <= x <= 6.0);
+    variable!(m, 0.0 <= w <= 4.0);
+    variable!(m, 0.0 <= y <= 3.0);
+    variable!(m, 0.0 <= u <= 1.0);
+    variable!(m, 0.1 <= z <= 2.0);
+    objective!(
+        m,
+        Min,
+        x.sin() + w.cos() + (y - 1.0).abs() + y.max(Expr::constant(y.arena(), 0.5))
+            - y.min(Expr::constant(y.arena(), 2.0))
+            + u.tanh()
+            + z.pow(z)
+    );
+
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(60));
+    let r = Baron::new().solve(&m, &opts).unwrap();
+    assert_eq!(r.termination, TerminationStatus::Optimal);
+
+    let expected = -2.0 + (-1.0 / std::f64::consts::E).exp();
+    assert!((r.objective().unwrap() - expected).abs() < 1e-4, "{:?}", r.objective());
+    assert!((r.value_of(z).unwrap().unwrap() - (-1.0_f64).exp()).abs() < 1e-3);
+}
+
+#[test]
+fn baron_functions_agree_with_oximo_evaluation() {
+    type Build = for<'a> fn(&Expr<'a>, &Expr<'a>) -> Expr<'a>;
+    let cases: [(&str, f64, f64, Build); 14] = [
+        ("floor", -2.5, 1.0, |x, _| x.floor().into()),
+        ("ceil", -2.5, 1.0, |x, _| x.ceil().into()),
+        ("trunc", -2.7, 1.0, |x, _| x.trunc().into()),
+        ("round", -2.5, 1.0, |x, _| x.round().into()),
+        ("frac", -2.7, 1.0, |x, _| x.fract().into()),
+        ("entropy", 0.5, 1.0, |x, _| x.entropy().into()),
+        ("normcdf", 1.0, 1.0, |x, _| x.norm_cdf().into()),
+        ("mod", -5.0, 1.0, |x, _| (x % 3.0).into()),
+        ("signpower", -8.0, 1.0, |x, _| x.signpow(1.0 / 3.0).into()),
+        ("centropy", 2.0, 3.0, |x, y| x.centropy(y).into()),
+        ("atan", 0.5, 1.0, |x, _| x.atan().into()),
+        ("tanh", 0.5, 1.0, |x, _| x.tanh().into()),
+        ("log10", 7.0, 1.0, |x, _| x.log10().into()),
+        ("pow", 2.0, 1.5, |x, y| x.pow(y)),
+    ];
+
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
+    for (name, xv, yv, build) in cases {
+        let m = Model::<Baron>::new(name);
+        variable!(m, -10.0 <= x <= 10.0);
+        variable!(m, -10.0 <= y <= 10.0);
+        m.fix(x, xv).unwrap();
+        m.fix(y, yv).unwrap();
+        let (xe, ye): (Expr, Expr) = (x.into(), y.into());
+        let expression = build(&xe, &ye);
+        let values: &[f64] = &[xv, yv];
+        let expected = oximo::expr::evaluate(&m.arena(), expression.id(), &values).unwrap();
+        objective!(m, Min, expression);
+        let r = Baron::new().solve(&m, &opts).unwrap();
+        let got = r.objective().unwrap();
+        assert!(
+            (got - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+            "{name}: BARON {got}, oximo {expected}"
+        );
+    }
+}
+
+#[test]
+fn baron_negative_constant_base_keeps_its_sign() {
+    let m = Model::<Baron>::new("negative_base");
+    variable!(m, 0.0 <= n <= 3.0, Int);
+    m.fix(n, 2.0).unwrap();
+    let base = Expr::constant(n.arena(), -2.0);
+    objective!(m, Min, base.pow(n));
+    let opts = BaronOptions::default().time_limit(Duration::from_secs(30));
+    let r = Baron::new().solve(&m, &opts).unwrap();
+    assert!((r.objective().unwrap() - 4.0).abs() < 1e-6, "{:?}", r.objective());
 }

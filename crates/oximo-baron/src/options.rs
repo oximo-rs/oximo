@@ -83,7 +83,7 @@ macro_rules! baron_opts {
 
 impl BaronOptions {
     baron_opts!(
-        // 7.1 Termination options
+        // 11.1 Termination options
         // (MaxTime and threads are set via the universal `time_limit`/`threads`
         // options; use `.raw("MaxTime", "-1")` for the no-limit sentinel.)
         (dbl, eps_a, "EpsA", "Absolute termination tolerance (>= 1e-12)."),
@@ -126,7 +126,12 @@ impl BaronOptions {
         (bool, first_feas, "FirstFeas", "Terminate once `NumSol` feasible solutions are found."),
         (bool, first_loc, "FirstLoc", "Terminate once a local optimum is found."),
         (int, max_iter, "MaxIter", "Branch-and-reduce iteration limit; `-1` for unlimited."),
-        (bool, want_dual, "WantDual", "Return a dual solution for the best primal point."),
+        (
+            dbl,
+            max_work,
+            "MaxWork",
+            "Work-unit limit; `-1` for unlimited. Deterministic across runs."
+        ),
         (dbl, dual_budget, "DualBudget", "Extra time (s) to compute a dual solution on timeout."),
         (int, num_sol, "NumSol", "Number of feasible solutions to find; `-1` for all."),
         (
@@ -135,50 +140,9 @@ impl BaronOptions {
             "IsolTol",
             "Separation distance between distinct solutions (with `NumSol`)."
         ),
-        // 7.2 Relaxation options
-        (int, n_outer1, "NOuter1", "Number of outer approximators of convex univariate functions."),
-        (
-            int,
-            n_out_per_var,
-            "NOutPerVar",
-            "Outer approximators per variable for convex functions."
-        ),
-        (int, n_out_iter, "NOutIter", "Rounds of cutting-plane generation at node relaxation."),
-        (
-            int,
-            out_grid,
-            "OutGrid",
-            "Grid points per variable for convex multivariate approximators."
-        ),
-        // 7.3 Range reduction options
-        (bool, tdo, "TDo", "Nonlinear-feasibility-based range reduction (poor man's NLPs)."),
-        (bool, mdo, "MDo", "Marginals-based range reduction."),
-        (bool, lbttdo, "LBTTDo", "Linear-feasibility-based range reduction (poor man's LPs)."),
-        (bool, obttdo, "OBTTDo", "Optimality-based bound tightening."),
-        (int, pdo, "PDo", "Probing: `-2` auto, `-1` all variables, `0` none, `n` on n variables."),
-        // 7.4 Tree management options
-        (
-            int,
-            br_var_stra,
-            "BrVarStra",
-            "Branching variable strategy (0 dynamic, 1 violation, 2 edge)."
-        ),
-        (
-            int,
-            br_pt_stra,
-            "BrPtStra",
-            "Branching point strategy (0 dynamic, 1 omega, 2 bisection, 3 mix)."
-        ),
-        (
-            int,
-            node_sel,
-            "NodeSel",
-            "Node selection rule (0 dynamic, 1 best-bound, 2 LIFO, 3 min-infeas)."
-        ),
-        // 7.5 Local search options
-        (bool, do_local, "DoLocal", "Local search during upper bounding."),
+        // 11.2 Local search options
         (int, num_loc, "NumLoc", "Local searches in preprocessing; `-1`/`-2` for automatic."),
-        // 7.6 Output and file name options
+        // 11.3 Output and file name options
         (
             int,
             pr_level,
@@ -187,25 +151,40 @@ impl BaronOptions {
         ),
         (int, pr_freq, "PrFreq", "Log output frequency in nodes."),
         (dbl, pr_time_freq, "PrTimeFreq", "Log output frequency in seconds."),
+        (
+            int,
+            pr_work_freq,
+            "PrWorkFreq",
+            "Log output frequency in work units (`0` reports by elapsed time)."
+        ),
         (bool, loc_res, "LocRes", "Write detailed local-search results to the results file."),
         (str, pro_name, "ProName", "Problem name (<= 10 characters)."),
-        // 7.7 Subsolver options
-        (int, lp_sol, "LPSol", "LP/MIP subsolver (`-1` auto, 3 CPLEX, 8 CLP/CBC, 15 HSL LA04)."),
+        // 11.4 Subsolver options
         (
             bool,
             allow_cplex,
             "AllowCPLEX",
-            "Permit CPLEX as an LP/MIP subsolver under auto selection."
+            "Permit CPLEX as an LP/MIP subsolver under automatic selection."
         ),
-        (bool, allow_cbc, "AllowCBC", "Permit CBC as an LP/MIP subsolver under auto selection."),
+        (
+            bool,
+            allow_cbc,
+            "AllowCBC",
+            "Permit CBC as an LP/MIP subsolver under automatic selection."
+        ),
+        (
+            bool,
+            allow_highs,
+            "AllowHiGHS",
+            "Permit HiGHS as an LP/MIP subsolver under automatic selection."
+        ),
         (
             bool,
             allow_hsl,
             "AllowHSL",
-            "Permit HSL's LA04 as an LP/MIP subsolver under auto selection."
+            "Permit HSL's LA04 as an LP subsolver under automatic selection."
         ),
         (str, cplex_lib_name, "CplexLibName", "Full path to the CPLEX callable libraries."),
-        (int, lp_alg, "LPAlg", "LP algorithm (0 auto, 1 primal, 2 dual, 3 barrier)."),
         (
             int,
             nlp_sol,
@@ -216,18 +195,23 @@ impl BaronOptions {
             bool,
             allow_filter_sd,
             "AllowFilterSD",
-            "Permit FilterSD as an NLP subsolver under auto selection."
+            "Permit FilterSD as an NLP subsolver under automatic selection."
         ),
         (
             bool,
             allow_filter_sqp,
             "AllowFilterSQP",
-            "Permit FilterSQP as an NLP subsolver under auto selection."
+            "Permit FilterSQP as an NLP subsolver under automatic selection."
         ),
-        (bool, allow_ipopt, "AllowIpopt", "Permit IPOPT as an NLP subsolver under auto selection."),
-        // 7.8 Licensing options
+        (
+            bool,
+            allow_ipopt,
+            "AllowIpopt",
+            "Permit IPOPT as an NLP subsolver under automatic selection."
+        ),
+        // 11.5 Licensing options
         (str, lic_name, "LicName", "Full path to the BARON license file."),
-        // 7.9 Other options
+        // 11.6 Infeasibility options
         (
             int,
             comp_iis,
@@ -241,8 +225,10 @@ impl BaronOptions {
             "IISorder",
             "Constraint ordering for the IIS search (`-1` auto, 1..=3, >=4 seed)."
         ),
-        (bool, problem_is_convex, "ProblemIsConvex", "Assert the continuous relaxation is convex."),
+        // 11.7 Parallelism options
         (int, seed, "seed", "Initial seed for BARON's random number generator (positive)."),
+        // 11.8 Structure hints
+        (bool, problem_is_convex, "ProblemIsConvex", "Assert the continuous relaxation is convex."),
     );
 
     /// Override for the `baron` executable path. When unset, `"baron"` is looked
@@ -291,8 +277,8 @@ impl BaronOptions {
 
     /// Set an arbitrary BARON option by keyword, written verbatim as
     /// `keyword: value;` in the `OPTIONS{ ... }` block. Use this for any option
-    /// without a dedicated builder. The `value` is emitted as-is, so use quote
-    /// strings (e.g. `("LpSol", "8")`, `("NLPSol", "6")`).
+    /// without a dedicated builder. The `value` is emitted as-is, so quote
+    /// strings yourself (e.g. `("SumName", "\"sum.lst\"")`).
     ///
     /// Keywords managed by the backend (`ResName`, `TimName`, `results`,
     /// `times`) are ignored.
@@ -496,6 +482,15 @@ mod tests {
     }
 
     #[test]
+    fn work_unit_and_highs_options_emit_correctly() {
+        let bar =
+            render(&BaronOptions::default().max_work(250.0).pr_work_freq(10).allow_highs(false));
+        assert!(bar.contains("MaxWork: 250;"), "{bar}");
+        assert!(bar.contains("PrWorkFreq: 10;"), "{bar}");
+        assert!(bar.contains("AllowHiGHS: 0;"), "{bar}");
+    }
+
+    #[test]
     fn default_disables_baron_time_cap() {
         // No time_limit => MaxTime: -1 so BARON does not silently stop.
         assert!(render(&BaronOptions::default()).contains("MaxTime: -1;"));
@@ -511,9 +506,9 @@ mod tests {
 
     #[test]
     fn raw_passthrough_and_managed_filtered() {
-        let o = BaronOptions::default().raw("LBTTDo", "1").raw("ResName", "\"hack.lst\";"); // managed: must be ignored
+        let o = BaronOptions::default().raw("summary", "0").raw("ResName", "\"hack.lst\";"); // managed: must be ignored
         let bar = render(&o);
-        assert!(bar.contains("LBTTDo: 1;"), "{bar}");
+        assert!(bar.contains("summary: 0;"), "{bar}");
         assert!(!bar.contains("hack.lst"), "managed key must be filtered:\n{bar}");
     }
 }
