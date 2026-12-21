@@ -57,6 +57,32 @@ fn prepare_batch_names<'a, I: Copy>(
 }
 
 impl ModelCore {
+    /// Check the declared bounds of new variables, numbered from the next ID.
+    ///
+    /// Locks the arena only if at least one bound is a parameter.
+    fn validate_new_bounds(
+        &self,
+        bounds: impl Iterator<Item = (Bound, Bound)> + Clone,
+    ) -> Result<(), ModelError> {
+        let parameterized =
+            bounds.clone().any(|(lb, ub)| lb.parameter().is_some() || ub.parameter().is_some());
+        let arena = parameterized.then(|| self.arena.borrow_mut());
+        let resolve = |bound| match bound {
+            Bound::Constant(value) => value,
+            Bound::Parameter(id) => {
+                arena.as_ref().expect("locked for parameter bounds").param_value(id)
+            }
+        };
+
+        let first = self.num_variables();
+        for (offset, (lb, ub)) in bounds.enumerate() {
+            let id = VarId((first + offset).try_into().expect("variable count"));
+            crate::var::validate_bounds(id, resolve(lb), resolve(ub))?;
+        }
+
+        Ok(())
+    }
+
     // Variables
 
     /// Macro-facing entry point backing the `variable!` macro. Not part of the
@@ -78,14 +104,7 @@ impl ModelCore {
     /// returns its `Expr` handle.
     #[inline]
     pub(crate) fn register_var<'a>(&'a self, b: VarBuilder<'a>) -> VariableHandle<'a> {
-        let mut arena = self.arena.borrow_mut();
-        let (lo, hi) = (b.lb.resolve(&arena), b.ub.resolve(&arena));
-        crate::var::validate_bounds(
-            VarId(self.num_variables().try_into().expect("variable count")),
-            lo,
-            hi,
-        )
-        .expect("invalid variable bounds");
+        self.validate_new_bounds(std::iter::once((b.lb, b.ub))).expect("invalid variable bounds");
         assert!(
             (b.domain != Domain::Binary && b.domain.semi_threshold().is_none())
                 || (b.lb.parameter().is_none() && b.ub.parameter().is_none()),
@@ -99,6 +118,9 @@ impl ModelCore {
 
         let mut vars = self.variables.borrow_mut();
         let id = VarId(u32::try_from(vars.len()).expect("variable count overflow"));
+
+        // Lock after every check, but before changing the model.
+        let mut arena = self.arena.borrow_mut();
         vars.push(Variable {
             id,
             name: b.name,
@@ -108,12 +130,13 @@ impl ModelCore {
             initial: b.initial,
         });
         arena.__set_bound_check(id, b.lb, b.ub);
+        let handle = arena.var_expr(id);
+        drop(arena);
         name_entry.insert(id);
         drop(vars);
         drop(names);
         self.invalidate_signature();
-        drop(arena);
-        Expr::from_var(&self.arena, id)
+        handle
     }
 
     pub(super) fn register_vars_batch<'a>(
@@ -125,20 +148,15 @@ impl ModelCore {
             return Vec::new();
         }
 
-        let mut arena = self.arena.borrow_mut();
-        for (i, item) in items.iter().enumerate() {
-            crate::var::validate_bounds(
-                VarId((self.num_variables() + i).try_into().expect("variable count")),
-                item.lb.resolve(&arena),
-                item.ub.resolve(&arena),
-            )
+        self.validate_new_bounds(items.iter().map(|item| (item.lb, item.ub)))
             .expect("invalid variable bounds");
-            assert!(
-                (domain != Domain::Binary && domain.semi_threshold().is_none())
-                    || (item.lb.parameter().is_none() && item.ub.parameter().is_none()),
-                "binary and semi-variable bounds must be constant"
-            );
-        }
+        assert!(
+            (domain != Domain::Binary && domain.semi_threshold().is_none())
+                || items
+                    .iter()
+                    .all(|item| item.lb.parameter().is_none() && item.ub.parameter().is_none()),
+            "binary and semi-variable bounds must be constant"
+        );
         let mut names = self.var_names.borrow_mut();
         let mut vars = self.variables.borrow_mut();
         let first = vars.len();
@@ -157,6 +175,7 @@ impl ModelCore {
             names.reserve(items.len());
         }
 
+        let mut arena = self.arena.borrow_mut();
         let expressions = arena.__extend_vars(first..final_count);
         let mut handles = Vec::with_capacity(items.len());
 
@@ -444,11 +463,12 @@ impl ModelCore {
             panic!("parameter name {name:?} is already registered on this model");
         };
 
-        let (id, handle) = {
-            let mut a = self.arena.borrow_mut();
-            let id = a.new_param(value);
-            (id, a.param_expr(id))
+        let created = {
+            let mut arena = self.arena.borrow_mut();
+            arena.try_new_param(value).map(|id| (id, arena.param_expr(id)))
         };
+        let (id, handle) =
+            created.unwrap_or_else(|_| panic!("parameter initial value must be finite: {value}"));
         self.parameters.borrow_mut().push(Parameter { id, name });
         entry.insert(id);
         self.invalidate_signature();
@@ -463,10 +483,14 @@ impl ModelCore {
             return Vec::new();
         }
 
+        assert!(
+            items.iter().all(|item| item.value.is_finite()),
+            "parameter initial values must be finite"
+        );
         let mut names = self.param_names.borrow_mut();
         let mut params = self.parameters.borrow_mut();
         let mut arena = self.arena.borrow_mut();
-        let first = arena.num_params();
+        let first = self.arena.borrow_mut().num_params();
         let final_count = first.checked_add(items.len()).expect("parameter count overflow");
         u32::try_from(final_count - 1).expect("parameter count overflow");
         let prepared_names = prepare_batch_names(
@@ -485,6 +509,8 @@ impl ModelCore {
             names.reserve(items.len());
         }
 
+        let mut arena = self.arena.borrow_mut();
+        debug_assert_eq!(arena.num_params(), first, "parameters added during registration");
         let parameters = arena.__extend_params(items.iter().map(|item| item.value));
 
         let mut handles = Vec::with_capacity(items.len());

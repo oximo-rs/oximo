@@ -893,3 +893,112 @@ mod constraint_origins {
         assert_eq!(fork.num_constraints(), 64);
     }
 }
+
+#[test]
+fn non_finite_parameters_are_rejected_before_any_registration() {
+    let model = Model::untyped("non_finite_parameters");
+    let keys = Set::from_ints([0usize, 1]);
+    let attempts: [&dyn Fn(); 2] = [
+        &|| {
+            let _ = model.__param("p", f64::NAN);
+        },
+        &|| {
+            let value = |i: usize| if i == 1 { f64::NAN } else { 1.0 };
+            drop(model.indexed_param_with("q".into(), &keys, &value, Some(true)));
+        },
+    ];
+    for attempt in attempts {
+        let panic = catch_unwind(AssertUnwindSafe(attempt)).unwrap_err();
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains("must be finite"), "{message}");
+    }
+    assert_eq!(model.num_parameters(), 0);
+    let _ = model.__param("p", 1.0);
+}
+
+#[test]
+fn rejected_declarations_keep_the_model_and_in_place_reuse() {
+    use super::variables::{PendingParam, PendingVar};
+    use crate::Domain;
+    use oximo_expr::Bound;
+
+    let model = Model::untyped("rejected_declarations");
+    let x = model.__untyped_var("x").build();
+    let y = model.__untyped_var("y").build();
+    let p = model.__param("p", 5.0);
+    let p_id = p.param_id().unwrap();
+    let var = |name: &str, lb, ub| PendingVar { name: name.into(), lb, ub: Bound::Constant(ub) };
+    let param = |name: &str| PendingParam { name: name.into(), value: 1.0 };
+    let zero = Bound::Constant(0.0);
+
+    let attempts: [(&str, &dyn Fn()); 9] = [
+        ("already registered", &|| {
+            let _ = model.__untyped_var("x").build().id();
+        }),
+        ("invalid variable bounds", &|| {
+            let _ = model.__untyped_var("a").lb(2.0).ub(1.0).build().id();
+        }),
+        ("invalid variable bounds", &|| {
+            let _ = model.__untyped_var("a").lb(p).ub(1.0).build().id();
+        }),
+        ("must be constant", &|| {
+            let _ = model.__untyped_var("a").lb(p).domain(Domain::Binary).ub(9.0).build().id();
+        }),
+        ("already registered", &|| {
+            drop(
+                model
+                    .register_vars_batch(&[var("a", zero, 1.0), var("x", zero, 1.0)], Domain::Real),
+            );
+        }),
+        ("invalid variable bounds", &|| {
+            drop(model.register_vars_batch(
+                &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 1.0)],
+                Domain::Real,
+            ));
+        }),
+        ("must be constant", &|| {
+            drop(model.register_vars_batch(
+                &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 9.0)],
+                Domain::Binary,
+            ));
+        }),
+        ("already registered", &|| drop(model.register_params_batch(&[param("q"), param("p")]))),
+        ("already registered", &|| {
+            let _ = model.__param("p", 1.0).id();
+        }),
+    ];
+    for (index, (expected, attempt)) in attempts.into_iter().enumerate() {
+        let owned = 2.0 * x + y;
+        let nodes = model.arena.__node_count();
+        let panic = catch_unwind(AssertUnwindSafe(attempt)).unwrap_err();
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(message.contains(expected), "{expected}: {message}");
+        let _ = (owned + 3.0).into_id();
+        assert_eq!(model.arena.__node_count(), nodes, "{index} ({expected}): lost in-place reuse");
+    }
+    assert_eq!((model.num_variables(), model.num_parameters()), (2, 1));
+
+    let bounded = model.register_vars_batch(
+        &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 9.0)],
+        Domain::Real,
+    );
+    assert_eq!(bounded.len(), 2);
+}
+
+#[test]
+fn registration_rejected_by_the_arena_lock_leaves_the_model_unchanged() {
+    let model = Model::untyped("locked_arena");
+    let guard = model.arena.borrow_mut();
+    assert!(catch_unwind(AssertUnwindSafe(|| model.__untyped_var("x").build().id())).is_err());
+    drop(guard);
+    assert_eq!(model.num_variables(), 0);
+    let _ = model.__untyped_var("x").build();
+}
