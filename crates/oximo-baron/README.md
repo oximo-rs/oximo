@@ -60,20 +60,31 @@ cargo run -p oximo --example baron_robot --features baron
 ### Universal options (via `UniversalOptionsExt`)
 
 | Method                  | BARON option         | Default |
-|-------------------------|----------------------|---------|
+| ----------------------- | -------------------- | ------- |
 | `.time_limit(Duration)` | `MaxTime: <seconds>` | none    |
 | `.threads(u32)`         | `threads: <n>`       | none    |
 | `.verbose(bool)`        | `PrLevel: 1/0`       | none    |
 
 ### Nonlinear expressions
 
-The [BARON User Manual and Installation Guide, version 2026.9.10, Sections
-6--7](https://minlp-downloads.nyc3.cdn.digitaloceanspaces.com/docs/baron%20manual.pdf#page=18)
-explicitly documents the variable-power rewrite `x^y = exp(y * log(x))`, the
-absolute-value rewrite `abs(x) = (x^2)^0.5`, and the base-10 logarithm rewrite
-`log10(x) = 0.4342944819032518 * log(x)`. Because BARON accepts `x^alpha` and
-`beta^x` for real constants `alpha` and `beta`, the adapter emits `sqrt(x)` as
-`x^0.5` and `exp2(x)` as `2^x`.
+Every function below is written as a native `.bar` term:
+
+| oximo                                              | `.bar`                                    |
+| -------------------------------------------------- | ----------------------------------------- |
+| `exp`, `log`, `log10`, `abs`, `sin`, `cos`, `tanh` | same name                                 |
+| `atan`                                             | `arctan`                                  |
+| `min`, `max` (n-ary)                               | `min(...)`, `max(...)`                    |
+| `x.pow(y)`, `powi`, `powf`                         | `x ^ y`                                   |
+| `sqrt(x)`, `exp2(x)`                               | `x ^ 0.5`, `2 ^ x`                        |
+| `floor`, `ceil`, `trunc`, `round`, `fract`         | `floor`, `ceil`, `trunc`, `round`, `frac` |
+| `x % c`, `x.modulo(c)`                             | `mod(x, c)`                               |
+| `entropy`                                          | `entropy`                                 |
+| `x.centropy(y)`                                    | `centropy(x, y, 1e-20)`                   |
+| `norm_cdf`                                         | `errorf` (standard normal CDF)            |
+| `x.signpow(p)`                                     | `signpower(x, p)`                         |
+
+`round` rounds halves away from zero, and `mod` takes the sign of `x`, as in
+BARON.
 
 ### Convex equation hints
 

@@ -13,7 +13,7 @@ use oximo_core::{
     AlgebraicConstraint, ConstraintId, Domain, ModelId, ModelMismatchError, Objective,
     ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId, SocForm, VarId,
 };
-use oximo_expr::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
+use oximo_expr::{BinaryOp, CENTROPY_Z, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
     VarBoundKind,
@@ -39,7 +39,7 @@ const BAR_NAME: &str = "problem.bar";
 /// # Errors
 ///
 /// Returns [`SolverError`] on constructs BARON's `.bar` format cannot represent
-/// (`sin`/`cos`, semicontinuous/semi-integer variables), a missing BARON
+/// (e.g. `tan`, `atan2`, semicontinuous/semi-integer variables), a missing BARON
 /// executable, a BARON run that produced no times file, or I/O failures.
 ///
 /// # Panics
@@ -287,9 +287,21 @@ fn build_bar_prepared(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let (con_order, soc_order) =
-        write_equations(&mut bar, prepared, constraints, &soc_forms, &convex_equation_ids)?;
-    write_objective(&mut bar, prepared, objective)?;
+    let integer_vars: FxHashSet<VarId> = vars
+        .iter()
+        .filter(|v| matches!(v.domain, Domain::Binary | Domain::Integer))
+        .map(|v| v.id)
+        .collect();
+    let is_integer = |v: VarId| integer_vars.contains(&v);
+    let (con_order, soc_order) = write_equations(
+        &mut bar,
+        prepared,
+        constraints,
+        &soc_forms,
+        &convex_equation_ids,
+        &is_integer,
+    )?;
+    write_objective(&mut bar, prepared, objective, &is_integer)?;
     write_starting_point(&mut bar, vars);
     Ok((bar, var_order, con_order, soc_order, soc_forms))
 }
@@ -474,6 +486,7 @@ fn write_equations(
     constraints: &[AlgebraicConstraint],
     socs: &[(SocConstraintId, SocForm)],
     convex_equation_ids: &[ConstraintId],
+    is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(Vec<ConstraintId>, Vec<SocRowKey>), SolverError> {
     let arena = prepared.arena();
     let mut emit_map: Vec<ConstraintId> = Vec::with_capacity(constraints.len());
@@ -501,7 +514,7 @@ fn write_equations(
             names.push(format!("c{i}{suffix}"));
             emit_map.push(id);
             write!(bodies, "c{i}{suffix}: ").unwrap();
-            write_constraint_body(&mut bodies, prepared, c.lhs, op, rhs)?;
+            write_constraint_body(&mut bodies, prepared, c.lhs, op, rhs, is_integer)?;
         }
     }
 
@@ -625,6 +638,7 @@ fn write_constraint_body(
     lhs: ExprId,
     op: &str,
     rhs: f64,
+    is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(), SolverError> {
     let arena = prepared.arena();
     if let Some(t) = prepared.linear(lhs) {
@@ -632,7 +646,7 @@ fn write_constraint_body(
         write_linear(bar, &t, false);
         writeln!(bar, " {op} {};", fmt(adjusted_rhs)).unwrap();
     } else {
-        write_bar_expr(bar, arena, lhs)?;
+        write_bar_expr(bar, arena, lhs, is_integer)?;
         writeln!(bar, " {op} {};", fmt(rhs)).unwrap();
     }
     Ok(())
@@ -642,6 +656,7 @@ fn write_objective(
     bar: &mut String,
     prepared: &PreparedExpressions,
     objective: Option<&Objective>,
+    is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(), SolverError> {
     let arena = prepared.arena();
     write!(bar, "OBJ: ").unwrap();
@@ -657,7 +672,7 @@ fn write_objective(
             if let Some(t) = prepared.linear(o.expr) {
                 write_linear(bar, &t, true);
             } else {
-                write_bar_expr(bar, arena, o.expr)?;
+                write_bar_expr(bar, arena, o.expr, is_integer)?;
             }
             writeln!(bar, ";").unwrap();
         }
@@ -714,7 +729,12 @@ fn write_linear(bar: &mut String, t: &LinearTerms<'_>, include_constant: bool) {
 
 /// Stack-safe infix printer for a BARON-compatible expression.
 #[expect(clippy::too_many_lines, reason = "exhaustive stack machine preserves BARON formatting")]
-fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(), SolverError> {
+fn write_bar_expr(
+    bar: &mut String,
+    arena: &ExprArena,
+    id: ExprId,
+    is_integer: &dyn Fn(VarId) -> bool,
+) -> Result<(), SolverError> {
     enum Task {
         Node(ExprId),
         Text(&'static str),
@@ -736,9 +756,9 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
         };
         loop {
             match arena.get(id) {
-                ExprNode::Const(c) => write!(bar, "{}", fmt(*c)).unwrap(),
+                ExprNode::Const(c) => write_bar_constant(bar, *c),
                 ExprNode::Var(v) => write!(bar, "x{}", v.index()).unwrap(),
-                ExprNode::Param(p) => write!(bar, "{}", fmt(arena.param_value(*p))).unwrap(),
+                ExprNode::Param(p) => write_bar_constant(bar, arena.param_value(*p)),
                 ExprNode::Linear { coeffs, constant } => {
                     bar.push('(');
                     write_linear(bar, &LinearTerms::borrowed(coeffs, *constant), true);
@@ -773,27 +793,14 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
                     }
                 }
                 ExprNode::Pow(base, exponent) => {
-                    // Native powers accept a constant base or exponent. Only a
-                    // variable-on-variable power needs exp(y * log(x)).
-                    if matches!(arena.get(*exponent), ExprNode::Const(_))
-                        || matches!(arena.get(*base), ExprNode::Const(_))
-                    {
-                        bar.push('(');
-                        pending.extend([
-                            Task::Text(")"),
-                            Task::Node(*exponent),
-                            Task::Text(" ^ "),
-                            Task::Node(*base),
-                        ]);
-                    } else {
-                        bar.push_str("exp((");
-                        pending.extend([
-                            Task::Text("))"),
-                            Task::Node(*base),
-                            Task::Text(") * log("),
-                            Task::Node(*exponent),
-                        ]);
-                    }
+                    check_power(arena, *base, *exponent, is_integer)?;
+                    bar.push('(');
+                    pending.extend([
+                        Task::Text(")"),
+                        Task::Node(*exponent),
+                        Task::Text(" ^ "),
+                        Task::Node(*base),
+                    ]);
                 }
                 ExprNode::Div(num, den) => {
                     bar.push('(');
@@ -809,13 +816,34 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
                         UnaryOp::Neg => ("(-", ")"),
                         UnaryOp::Exp => ("exp(", ")"),
                         UnaryOp::Log => ("log(", ")"),
+                        UnaryOp::Log10 => ("log10(", ")"),
                         UnaryOp::Sqrt => ("((", ") ^ 0.5)"),
                         UnaryOp::Exp2 => ("(2 ^ (", "))"),
-                        UnaryOp::Log10 => ("(0.4342944819032518 * log(", "))"),
-                        // BARON doesn't have abs() intrinsic; rewrite (x^2)^(1/2)
-                        // from its manual.
-                        UnaryOp::Abs => ("(((", ") ^ 2) ^ 0.5)"),
-                        _ => {
+                        UnaryOp::Abs => ("abs(", ")"),
+                        UnaryOp::Sin => ("sin(", ")"),
+                        UnaryOp::Cos => ("cos(", ")"),
+                        UnaryOp::Atan => ("arctan(", ")"),
+                        UnaryOp::Tanh => ("tanh(", ")"),
+                        UnaryOp::Floor => ("floor(", ")"),
+                        UnaryOp::Ceil => ("ceil(", ")"),
+                        UnaryOp::Trunc => ("trunc(", ")"),
+                        UnaryOp::Round => ("round(", ")"),
+                        UnaryOp::Fract => ("frac(", ")"),
+                        UnaryOp::Entropy => ("entropy(", ")"),
+                        // BARON's `errorf` is the standard normal CDF.
+                        UnaryOp::NormCdf => ("errorf(", ")"),
+                        UnaryOp::Cbrt
+                        | UnaryOp::Expm1
+                        | UnaryOp::Log2
+                        | UnaryOp::Log1p
+                        | UnaryOp::Tan
+                        | UnaryOp::Asin
+                        | UnaryOp::Acos
+                        | UnaryOp::Sinh
+                        | UnaryOp::Cosh
+                        | UnaryOp::Asinh
+                        | UnaryOp::Acosh
+                        | UnaryOp::Atanh => {
                             return Err(SolverError::UnsupportedNonlinearOperator {
                                 backend: "BARON",
                                 operator: op.name(),
@@ -825,19 +853,59 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
                     bar.push_str(prefix);
                     pending.extend([Task::Text(suffix), Task::Node(*child)]);
                 }
-                ExprNode::Atan2(_, _)
-                | ExprNode::Min(_)
-                | ExprNode::Max(_)
-                | ExprNode::Binary(_, _, _) => {
-                    let operator = match arena.get(id) {
-                        ExprNode::Atan2(_, _) => "atan2",
-                        ExprNode::Binary(op, _, _) => op.name(),
-                        ExprNode::Min(_) => "min",
-                        _ => "max",
-                    };
+                ExprNode::Binary(op, left, right) => {
+                    match op {
+                        BinaryOp::Rem => {
+                            let divisor = constant_argument(arena, *right);
+                            if !divisor.is_some_and(|c| c != 0.0 && c.is_finite()) {
+                                return Err(SolverError::Backend(
+                                    "BARON requires the divisor of mod(x, c) to be a nonzero \
+                                     constant"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        BinaryOp::SignPow => {
+                            let exponent = constant_argument(arena, *right);
+                            if !exponent.is_some_and(|p| p > 0.0 && p.is_finite()) {
+                                return Err(SolverError::Backend(
+                                    "BARON requires the exponent of signpower(x, p) to be a \
+                                     positive constant"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        BinaryOp::CEntropy => {}
+                    }
+                    bar.push_str(op.name());
+                    bar.push('(');
+
+                    // Pin BARON's `centropy` offset to oximo's.
+                    pending.push(Task::Text(if *op == BinaryOp::CEntropy {
+                        CENTROPY_SUFFIX
+                    } else {
+                        ")"
+                    }));
+                    pending.extend([Task::Node(*right), Task::Text(", "), Task::Node(*left)]);
+                }
+                ExprNode::Min(children) | ExprNode::Max(children) => {
+                    bar.push_str(if matches!(arena.get(id), ExprNode::Min(_)) {
+                        "min("
+                    } else {
+                        "max("
+                    });
+                    pending.push(Task::Text(")"));
+                    for (index, child) in children.iter().enumerate().rev() {
+                        pending.push(Task::Node(*child));
+                        if index > 0 {
+                            pending.push(Task::Text(", "));
+                        }
+                    }
+                }
+                ExprNode::Atan2(_, _) => {
                     return Err(SolverError::UnsupportedNonlinearOperator {
                         backend: "BARON",
-                        operator,
+                        operator: "atan2",
                     });
                 }
             }
@@ -845,6 +913,55 @@ fn write_bar_expr(bar: &mut String, arena: &ExprArena, id: ExprId) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// BARON reads `-2 ^ x` as `-(2 ^ x)`.
+fn write_bar_constant(bar: &mut String, value: f64) {
+    if value.is_sign_negative() {
+        write!(bar, "({})", fmt(value)).unwrap();
+    } else {
+        write!(bar, "{}", fmt(value)).unwrap();
+    }
+}
+
+/// `, 1e-20)`: closes `centropy(x, y, Z)` with `Z =` [`CENTROPY_Z`].
+const CENTROPY_SUFFIX: &str = ", 1e-20)";
+const _: () = assert!(CENTROPY_Z == 1e-20);
+
+/// The value of a constant or parameter argument, as BARON reads it.
+fn constant_argument(arena: &ExprArena, id: ExprId) -> Option<f64> {
+    match arena.get(id) {
+        ExprNode::Const(c) => Some(*c),
+        ExprNode::Param(p) => Some(arena.param_value(*p)),
+        ExprNode::Linear { coeffs, constant } if coeffs.iter().all(|(_, c)| *c == 0.0) => {
+            Some(*constant)
+        }
+        _ => None,
+    }
+}
+
+/// BARON accepts `x ^ y` natively, but a negative constant base with a
+/// variable exponent needs an integer exponent (BARON 2026.12.9). We accept
+/// it only when the exponent is a single integer or binary variable.
+fn check_power(
+    arena: &ExprArena,
+    base: ExprId,
+    exponent: ExprId,
+    is_integer: &dyn Fn(VarId) -> bool,
+) -> Result<(), SolverError> {
+    let negative_base = constant_argument(arena, base).is_some_and(|b| b < 0.0);
+    if !negative_base || constant_argument(arena, exponent).is_some() {
+        return Ok(());
+    }
+
+    match arena.get(exponent) {
+        ExprNode::Var(v) if is_integer(*v) => Ok(()),
+        _ => Err(SolverError::Backend(
+            "BARON requires an integer exponent for a power with a negative constant base; \
+             use a single integer or binary variable as the exponent"
+                .into(),
+        )),
+    }
 }
 
 /// Whether `id` references at least one variable (vs. evaluating to a constant).
@@ -869,10 +986,7 @@ fn expr_has_var(arena: &ExprArena, id: ExprId) -> bool {
                 }
             }
             ExprNode::Unary(_, child) => pending.push(*child),
-            ExprNode::Pow(a, b)
-            | ExprNode::Div(a, b)
-            | ExprNode::Atan2(a, b)
-            | ExprNode::Binary(_, a, b) => {
+            ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) | ExprNode::Binary(_, a, b) => {
                 pending.extend([*b, *a]);
             }
             ExprNode::Add(children)
@@ -908,11 +1022,12 @@ fn tim_model_status(tim: &str) -> i64 {
     tim.split_whitespace().nth(8).and_then(|s| s.parse::<i64>().ok()).unwrap_or(5)
 }
 
-/// The times file is a single whitespace-separated line. Field positions follow
-/// the BARON convention (0-indexed here):
-/// `[5]` lower bound, `[6]` upper bound, `[8]` model status, `[10]`
-/// branch-and-reduce iterations, `[11]` node where the optimum was found
-/// (`-3` => no solution), last = wall time. The termination reason comes from
+/// The times file is a single whitespace-separated line of 16 fields (manual
+/// Section 9.3.1). Field positions (0-indexed here): `[5]` lower bound, `[6]`
+/// upper bound, `[7]` solver status, `[8]` model status, `[9]` missing bounds,
+/// `[10]` branch-and-reduce iterations, `[11]` node where the optimum was found
+/// (`-3` => no solution), `[12]` max nodes in memory, `[13]` CPU time, `[14]`
+/// wall time, `[15]` work units. The termination reason comes from
 /// the `res.lst` banner (see [`map_status`]), not the numeric `[7]` solver status.
 #[expect(clippy::too_many_arguments)]
 fn parse_solution(
@@ -1060,6 +1175,7 @@ fn record_readback_diagnostics(raw_log: &mut Option<String>, ignored: usize, emp
 
 enum BaronBanner {
     Completion,
+    WorkLimit,
     NodeLimit,
     IterationLimit,
     TimeLimit,
@@ -1071,7 +1187,9 @@ enum BaronBanner {
 }
 
 fn matched_banner(log: &str) -> Option<BaronBanner> {
-    if log.contains("nodes in memory") {
+    if log.contains("work units exceeded") {
+        Some(BaronBanner::WorkLimit)
+    } else if log.contains("nodes in memory") {
         Some(BaronBanner::NodeLimit)
     } else if log.contains("bar iterations") {
         Some(BaronBanner::IterationLimit)
@@ -1107,6 +1225,10 @@ fn map_status(res: &str, model_status: i64) -> TerminationStatus {
     let log = res.to_ascii_lowercase();
 
     match matched_banner(&log) {
+        Some(BaronBanner::WorkLimit) => {
+            // *** Max. allowable work units exceeded ***
+            TerminationStatus::WorkLimit
+        }
         Some(BaronBanner::NodeLimit) => {
             // *** Max. allowable nodes in memory reached ***
             TerminationStatus::NodeLimit
@@ -1216,8 +1338,8 @@ fn parse_results(
     pool
 }
 
-/// Parse the enumerated solution pool BARON prints after
-/// `*** Normal completion ***`:
+/// Parse the enumerated solution pool BARON prints after its termination
+/// banner (e.g. `*** Normal completion ***`):
 ///
 /// ```text
 ///  >>> Objective value is:        <obj>
@@ -1238,7 +1360,10 @@ fn parse_solution_pool(
     parameters: &oximo_solver::ParameterSnapshot,
     ignored: &mut usize,
 ) -> Vec<SolutionPoint> {
-    let Some(pos) = res.find("Normal completion") else {
+    // BARON prints the pool after its termination banner, which is
+    // `Normal completion` or, since 2026.11.15, e.g. `Problem is numerically
+    // sensitive` for the same enumeration.
+    let Some(pos) = termination_banner(res).and_then(|banner| res.find(banner)) else {
         return Vec::new();
     };
     let strip = |l: &str| l.trim_start().trim_start_matches(">>>").trim().to_string();
@@ -1312,7 +1437,7 @@ type DualParts = (SolutionValues<ConstraintId>, SolutionValues<VarId>, FxHashMap
 /// appended SOC `(quadratic row, sign row)` pairs mapped through `soc_order`.
 /// Values are passed through with BARON's sign convention.
 ///
-/// Returns empty maps when the section is absent (e.g. `WantDual` off, or
+/// Returns empty maps when the section is absent (e.g. an older BARON with `WantDual` off, or
 /// BARON reported "No dual information is available").
 fn parse_dual_solution(
     res: &str,
@@ -1561,7 +1686,7 @@ pub mod benchmark_support {
         let map = if parallel {
             render_parallel(&mut out, &arena, &constraints, &socs)?
         } else {
-            write_equations(&mut out, &arena, &constraints, &socs, &[])?.0
+            write_equations(&mut out, &arena, &constraints, &socs, &[], &|_| false)?.0
         };
         std::hint::black_box(map);
         Ok(out)
@@ -1622,7 +1747,7 @@ pub mod benchmark_support {
         let mut out = String::new();
         for (suffix, op, rhs) in equation_rows(c).into_iter().flatten() {
             write!(out, "c{index}{suffix}: ").unwrap();
-            write_constraint_body(&mut out, arena, c.lhs, op, rhs)?;
+            write_constraint_body(&mut out, arena, c.lhs, op, rhs, &|_| false)?;
         }
         Ok(out)
     }
@@ -1882,14 +2007,13 @@ mod tests {
     }
 
     #[test]
-    fn abs_reformulated_as_square_root() {
+    fn abs_is_native() {
         let m = Model::untyped("absbar");
         variable!(m, -10.0 <= x <= 10.0);
         objective!(m, Min, x.abs());
         let bar = render(&m);
-        // BARON has no abs(), reformulate |x| = (x^2)^(1/2).
-        assert!(bar.contains(") ^ 2) ^ 0.5)"), "expected abs rewrite:\n{bar}");
-        assert!(!bar.contains("abs("), "must not emit a literal abs():\n{bar}");
+        assert!(bar.contains("abs(x0)"), "expected native abs:\n{bar}");
+        assert!(!bar.contains("^ 0.5"), "must not rewrite abs:\n{bar}");
     }
 
     #[test]
@@ -1913,26 +2037,101 @@ mod tests {
     }
 
     #[test]
-    fn variable_exponent_rewrites_to_exp_log() {
+    fn variable_exponent_is_a_native_power() {
         let m = Model::untyped("vpow");
         variable!(m, 0.1 <= x <= 10.0);
         variable!(m, 0.1 <= y <= 10.0);
         objective!(m, Min, x.pow(y));
         let bar = render(&m);
-        assert!(bar.contains("exp("), "{bar}");
-        assert!(bar.contains("log("), "{bar}");
-        assert!(!bar.contains('^'), "must not emit caret for variable exponent:\n{bar}");
+        assert!(bar.contains("(x0 ^ x1)"), "{bar}");
+        assert!(!bar.contains("exp(") && !bar.contains("log("), "no exp/log rewrite:\n{bar}");
     }
 
     #[test]
-    fn added_functions_use_supported_powers_and_documented_log10_mapping() {
+    fn negative_constant_base_requires_an_integer_exponent() {
+        let m = Model::untyped("negbase");
+        variable!(m, 0.0 <= y <= 3.0);
+        let base = Expr::constant(y.arena(), -2.0);
+        objective!(m, Min, base.pow(y));
+        let error = build_bar(&m, &BaronOptions::default()).unwrap_err();
+        assert!(error.to_string().contains("integer exponent"), "{error}");
+
+        let m = Model::untyped("negbase_int");
+        variable!(m, 0.0 <= n <= 3.0, Int);
+        let base = Expr::constant(n.arena(), -2.0);
+        objective!(m, Min, base.pow(n));
+        assert!(render(&m).contains("((-2) ^ x0)"));
+    }
+
+    #[test]
+    fn added_functions_use_supported_powers_and_native_log10() {
         let m = Model::untyped("added_functions");
         variable!(m, 0.1 <= x <= 10.0);
         objective!(m, Min, x.sqrt() + x.exp2() + x.log10());
         let bar = render(&m);
         assert!(bar.contains(") ^ 0.5)"), "sqrt mapping:\n{bar}");
         assert!(bar.contains("2 ^ ("), "exp2 mapping:\n{bar}");
-        assert!(bar.contains("0.4342944819032518 * log("), "log10 mapping:\n{bar}");
+        assert!(bar.contains("log10(x0)"), "log10 mapping:\n{bar}");
+    }
+
+    #[test]
+    fn baron_2026_12_functions_are_native() {
+        let m = Model::untyped("native_functions");
+        variable!(m, 0.1 <= x <= 10.0);
+        variable!(m, 0.1 <= y <= 10.0);
+        let terms: [Expr; 15] = [
+            x.sin(),
+            x.cos(),
+            x.atan(),
+            x.tanh(),
+            x.floor(),
+            x.ceil(),
+            x.trunc(),
+            x.round(),
+            x.fract(),
+            x.entropy(),
+            x.norm_cdf(),
+            x % 3.0,
+            x.signpow(1.5),
+            x.centropy(y),
+            x.min(y).max(x + y),
+        ]
+        .map(Into::into);
+        let objective = terms.into_iter().reduce(|a, b| a + b).unwrap();
+        objective!(m, Min, objective);
+        let bar = render(&m);
+        for expected in [
+            "sin(x0)",
+            "cos(x0)",
+            "arctan(x0)",
+            "tanh(x0)",
+            "floor(x0)",
+            "ceil(x0)",
+            "trunc(x0)",
+            "round(x0)",
+            "frac(x0)",
+            "entropy(x0)",
+            "errorf(x0)",
+            "mod(x0, 3)",
+            "signpower(x0, 1.5)",
+            "centropy(x0, x1, 1e-20)",
+            "max(min(x0, x1), ",
+        ] {
+            assert!(bar.contains(expected), "missing {expected}:\n{bar}");
+        }
+    }
+
+    #[test]
+    fn mod_requires_a_nonzero_constant_divisor() {
+        for zero in [false, true] {
+            let m = Model::untyped("mod");
+            variable!(m, 1.0 <= x <= 5.0);
+            variable!(m, 1.0 <= y <= 5.0);
+            let expression = if zero { x % 0.0 } else { x % y };
+            objective!(m, Min, expression);
+            let error = build_bar(&m, &BaronOptions::default()).unwrap_err();
+            assert!(error.to_string().contains("nonzero constant"), "{error}");
+        }
     }
 
     #[test]
@@ -1961,7 +2160,7 @@ mod tests {
     fn the_renderer_accepts_exactly_the_profile_operators() {
         use oximo_solver::ExpressionOperator as Op;
         type Build = for<'a> fn(&Expr<'a>, &Expr<'a>) -> Expr<'a>;
-        let unary: [(UnaryOp, Build); 22] = [
+        let unary: [(UnaryOp, Build); 29] = [
             (UnaryOp::Abs, |x, _| x.abs().into()),
             (UnaryOp::Sqrt, |x, _| x.sqrt().into()),
             (UnaryOp::Cbrt, |x, _| x.cbrt().into()),
@@ -1984,11 +2183,22 @@ mod tests {
             (UnaryOp::Asinh, |x, _| x.asinh().into()),
             (UnaryOp::Acosh, |x, _| x.acosh().into()),
             (UnaryOp::Atanh, |x, _| x.atanh().into()),
+            (UnaryOp::Floor, |x, _| x.floor().into()),
+            (UnaryOp::Ceil, |x, _| x.ceil().into()),
+            (UnaryOp::Trunc, |x, _| x.trunc().into()),
+            (UnaryOp::Round, |x, _| x.round().into()),
+            (UnaryOp::Fract, |x, _| x.fract().into()),
+            (UnaryOp::Entropy, |x, _| x.entropy().into()),
+            (UnaryOp::NormCdf, |x, _| x.norm_cdf().into()),
         ];
-        let binary: [(Op, Build); 3] = [
+        let binary: [(Op, Build); 7] = [
             (Op::Atan2, |x, y| x.atan2(y).into()),
             (Op::Min, |x, y| x.min(y).into()),
             (Op::Max, |x, y| x.max(y).into()),
+            (Op::VariablePower, |x, y| x.pow(y)),
+            (Op::Binary(BinaryOp::Rem), |x, _| (x % 2.0).into()),
+            (Op::Binary(BinaryOp::SignPow), |x, _| x.signpow(1.5).into()),
+            (Op::Binary(BinaryOp::CEntropy), |x, y| x.centropy(y).into()),
         ];
         let cases = unary.into_iter().map(|(op, build)| (Op::Unary(op), build)).chain(binary);
         let profile = crate::Baron::static_profile();
@@ -2007,26 +2217,26 @@ mod tests {
     }
 
     #[test]
-    fn sin_is_rejected() {
+    fn tan_is_rejected() {
         let m = Model::untyped("trig");
         variable!(m, -1.0 <= x <= 1.0);
-        objective!(m, Min, x.sin());
+        objective!(m, Min, x.tan());
         let err = build_bar(&m, &BaronOptions::default()).unwrap_err();
         assert!(matches!(
             err,
-            SolverError::UnsupportedNonlinearOperator { backend: "BARON", operator: "sin" }
+            SolverError::UnsupportedNonlinearOperator { backend: "BARON", operator: "tan" }
         ));
     }
 
     #[test]
-    fn structural_extrema_are_rejected_without_automatic_reformulation() {
+    fn structural_extrema_are_native_and_n_ary() {
         let m = Model::untyped("extrema");
         variable!(m, -1.0 <= x <= 1.0);
-        objective!(m, Min, x.min(-x));
-        assert!(matches!(
-            build_bar(&m, &BaronOptions::default()),
-            Err(SolverError::UnsupportedNonlinearOperator { backend: "BARON", operator: "min" })
-        ));
+        variable!(m, -1.0 <= y <= 1.0);
+        variable!(m, -1.0 <= z <= 1.0);
+        objective!(m, Min, x.min(y).min(z));
+        let bar = render(&m);
+        assert!(bar.contains("min(x0, x1, x2)"), "{bar}");
     }
 
     #[test]
@@ -2100,6 +2310,10 @@ mod tests {
         // Limit / interrupt banners are authoritative regardless of model status,
         // and a feasible incumbent is kept via the primal status.
         assert_eq!(
+            map_status("*** Max. allowable work units exceeded ***", 4),
+            TerminationStatus::WorkLimit
+        );
+        assert_eq!(
             map_status("*** Max. allowable nodes in memory reached ***", 4),
             TerminationStatus::NodeLimit
         );
@@ -2136,6 +2350,7 @@ mod tests {
     fn mapped_banners_preserve_raw_status() {
         let cases = [
             ("*** Normal completion ***", 1, TerminationStatus::Optimal),
+            ("*** Max. allowable work units exceeded ***", 4, TerminationStatus::WorkLimit),
             ("*** Max. allowable nodes in memory reached ***", 4, TerminationStatus::NodeLimit),
             ("*** Max. allowable BaR iterations reached ***", 4, TerminationStatus::IterationLimit),
             ("*** Max. allowable time exceeded ***", 4, TerminationStatus::TimeLimit),
@@ -2450,6 +2665,39 @@ The above solution has an objective value of:  0.0000000000000000000000
             assert_eq!(point.parameters.value(p), Some(2.0));
             assert_eq!(point.parameters.values().as_ptr(), parameters.values().as_ptr());
         }
+    }
+
+    #[test]
+    fn parse_res_reads_the_pool_after_a_numerically_sensitive_banner() {
+        let res = "\
+ >>> Objective value is:           0.0
+ >>> Corresponding solution vector is:
+ >>> Variable no.              Value
+ >>>       1             0.0
+
+                  *** Problem is numerically sensitive ***
+
+ >>> Objective value is:           1.0
+ >>> Corresponding solution vector is:
+ >>> Variable no.              Value
+ >>>       1             1.0
+
+ >>> Objective value is:           2.0
+ >>> Corresponding solution vector is:
+ >>> Variable no.              Value
+ >>>       1             2.0
+
+The best solution found is:
+";
+        let blocks = parse_results(
+            res,
+            &[VarId(0)],
+            ObjectiveSense::Maximize,
+            &oximo_solver::ParameterSnapshot::default(),
+            &mut 0,
+        );
+        let objectives: Vec<_> = blocks.iter().map(|b| b.objective).collect();
+        assert_eq!(objectives, [Some(2.0), Some(1.0)], "pool after the banner, best first");
     }
 
     #[test]

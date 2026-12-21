@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 //! Reference: [N. Sahinidis, *BARON User Manual and Installation Guide*, version
-//! 2026.9.10, The Optimization Firm, LLC, September 10, 2026][baron-manual].
+//! 2026.12.9, The Optimization Firm, LLC, December 9, 2026][baron-manual].
 //!
-//! [baron-manual]: https://minlp-downloads.nyc3.cdn.digitaloceanspaces.com/docs/baron%20manual.pdf
+//! [baron-manual]: https://minlp.com/baron-user-manual
 
 mod options;
 mod translate;
@@ -40,11 +40,8 @@ oximo_solver::profile! {
     Indicator in [IndicatorSet] => after(IndicatorBigM);
     VariableVector in [Sos1, Sos2] => after(SosBinary);
     operators = all except [
-        Unary(Cbrt), Unary(Expm1), Unary(Log2), Unary(Log1p), Unary(Sin), Unary(Cos),
-        Unary(Tan), Unary(Asin), Unary(Acos), Unary(Atan), Unary(Sinh), Unary(Cosh),
-        Unary(Tanh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Unary(Floor), Unary(Ceil),
-        Unary(Trunc), Unary(Round), Unary(Fract), Unary(Entropy), Unary(NormCdf), Atan2, Min,
-        Max, Binary(Rem), Binary(SignPow), Binary(CEntropy),
+        Unary(Cbrt), Unary(Expm1), Unary(Log2), Unary(Log1p), Unary(Tan), Unary(Asin),
+        Unary(Acos), Unary(Sinh), Unary(Cosh), Unary(Asinh), Unary(Acosh), Unary(Atanh), Atan2,
     ];
 }
 
