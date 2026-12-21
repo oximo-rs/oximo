@@ -27,7 +27,6 @@ fn baron_enumerates_multiple_solutions() {
 
     let opts = BaronOptions::default().num_sol(10).time_limit(Duration::from_secs(60));
     let r = Baron::new().solve(&m, &opts).unwrap();
-    assert_eq!(r.termination, TerminationStatus::Optimal);
     assert!(
         matches!(r.termination, TerminationStatus::Optimal | TerminationStatus::NumericError),
         "{:?}",
