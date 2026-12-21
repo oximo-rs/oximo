@@ -13,7 +13,9 @@ use oximo_core::{
     AlgebraicConstraint, ConstraintId, Domain, ModelId, ModelMismatchError, Objective,
     ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId, SocForm, VarId,
 };
-use oximo_expr::{BinaryOp, CENTROPY_Z, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
+use oximo_expr::{
+    BinaryOp, CENTROPY_Z, EvalContext, ExprArena, ExprId, ExprNode, LinearTerms, ParamId, UnaryOp,
+};
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
     VarBoundKind,
@@ -738,6 +740,7 @@ fn write_bar_expr(
     enum Task {
         Node(ExprId),
         Text(&'static str),
+        Constant(f64),
         BinaryRight(ExprId, bool),
     }
     let mut pending = vec![Task::Node(id)];
@@ -745,6 +748,10 @@ fn write_bar_expr(
         let mut id = match task {
             Task::Text(text) => {
                 bar.push_str(text);
+                continue;
+            }
+            Task::Constant(value) => {
+                write_bar_constant(bar, value);
                 continue;
             }
             Task::BinaryRight(right, product) => {
@@ -854,7 +861,7 @@ fn write_bar_expr(
                     pending.extend([Task::Text(suffix), Task::Node(*child)]);
                 }
                 ExprNode::Binary(op, left, right) => {
-                    match op {
+                    let literal = match op {
                         BinaryOp::Rem => {
                             let divisor = constant_argument(arena, *right);
                             if !divisor.is_some_and(|c| c != 0.0 && c.is_finite()) {
@@ -864,6 +871,7 @@ fn write_bar_expr(
                                         .into(),
                                 ));
                             }
+                            divisor
                         }
                         BinaryOp::SignPow => {
                             let exponent = constant_argument(arena, *right);
@@ -874,9 +882,10 @@ fn write_bar_expr(
                                         .into(),
                                 ));
                             }
+                            exponent
                         }
-                        BinaryOp::CEntropy => {}
-                    }
+                        BinaryOp::CEntropy => None,
+                    };
                     bar.push_str(op.name());
                     bar.push('(');
 
@@ -886,7 +895,11 @@ fn write_bar_expr(
                     } else {
                         ")"
                     }));
-                    pending.extend([Task::Node(*right), Task::Text(", "), Task::Node(*left)]);
+                    pending.extend([
+                        literal.map_or(Task::Node(*right), Task::Constant),
+                        Task::Text(", "),
+                        Task::Node(*left),
+                    ]);
                 }
                 ExprNode::Min(children) | ExprNode::Max(children) => {
                     bar.push_str(if matches!(arena.get(id), ExprNode::Min(_)) {
@@ -930,13 +943,20 @@ const _: () = assert!(CENTROPY_Z == 1e-20);
 
 /// The value of a constant or parameter argument, as BARON reads it.
 fn constant_argument(arena: &ExprArena, id: ExprId) -> Option<f64> {
+    struct NoVariables;
+    impl EvalContext for NoVariables {
+        fn var(&self, _: VarId) -> Option<f64> {
+            None
+        }
+        fn param(&self, _: ParamId) -> Option<f64> {
+            None
+        }
+    }
     match arena.get(id) {
-        ExprNode::Const(c) => Some(*c),
-        ExprNode::Param(p) => Some(arena.param_value(*p)),
         ExprNode::Linear { coeffs, constant } if coeffs.iter().all(|(_, c)| *c == 0.0) => {
             Some(*constant)
         }
-        _ => None,
+        _ => oximo_expr::evaluate(arena, id, &NoVariables).ok(),
     }
 }
 
@@ -2132,6 +2152,16 @@ mod tests {
             let error = build_bar(&m, &BaronOptions::default()).unwrap_err();
             assert!(error.to_string().contains("nonzero constant"), "{error}");
         }
+    }
+
+    #[test]
+    fn constant_operands_are_folded() {
+        let m = Model::untyped("fold");
+        variable!(m, 1.0 <= x <= 5.0);
+        let two = Expr::constant(x.arena(), 4.0).sqrt();
+        objective!(m, Min, x.modulo(two));
+        let bar = render(&m);
+        assert!(bar.contains("mod(x0, 2)"), "{bar}");
     }
 
     #[test]
