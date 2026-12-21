@@ -8,7 +8,7 @@
 use gurobi_rs::Opcode;
 use gurobi_rs::prelude::*;
 use oximo_core::Sense;
-use oximo_expr::{ExprArena, ExprId, ExprNode, UnaryOp, VarId, extract_linear};
+use oximo_expr::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp, VarId, extract_linear};
 use oximo_solver::SolverError;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -634,9 +634,9 @@ fn probe_quadratic_node(
         }
         ExprNode::Unary(_, _)
         | ExprNode::Atan2(_, _)
+        | ExprNode::Binary(_, _, _)
         | ExprNode::Min(_)
-        | ExprNode::Max(_)
-        | ExprNode::Binary(_, _, _) => {
+        | ExprNode::Max(_) => {
             return Ok(cache_quadratic_none(ctx, id));
         }
     };
@@ -908,6 +908,14 @@ impl OperatorValidator {
     }
 }
 
+fn check_signpow_exponent(arena: &ExprArena, exponent: ExprId) -> Result<(), SolverError> {
+    if as_const(arena, exponent).is_some_and(|p| p >= 1.0 && p.is_finite()) {
+        Ok(())
+    } else {
+        Err(SolverError::Backend("Gurobi signpower requires a constant exponent >= 1".into()))
+    }
+}
+
 /// Reject an unsupported operator or constant zero denominator at `id`, then
 /// queue its children.
 fn check_node(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) -> Result<(), SolverError> {
@@ -944,11 +952,18 @@ fn check_node(arena: &ExprArena, id: ExprId, stack: &mut Vec<ExprId>) -> Result<
                 operator: "atan2",
             });
         }
-        ExprNode::Binary(op, _, _) => {
-            return Err(SolverError::UnsupportedNonlinearOperator {
-                backend: "Gurobi",
-                operator: op.name(),
-            });
+        ExprNode::Binary(op, a, b) => {
+            if !crate::supports_operator(oximo_solver::ExpressionOperator::Binary(*op)) {
+                return Err(SolverError::UnsupportedNonlinearOperator {
+                    backend: "Gurobi",
+                    operator: op.name(),
+                });
+            }
+            if *op == BinaryOp::SignPow {
+                check_signpow_exponent(arena, *b)?;
+            }
+            stack.push(*a);
+            stack.push(*b);
         }
         ExprNode::Const(_)
         | ExprNode::Var(_)
@@ -1145,6 +1160,12 @@ fn append_pending(
                     backend: "Gurobi",
                     operator: op.name(),
                 });
+            }
+            ExprNode::Binary(BinaryOp::SignPow, base, exp) => {
+                check_signpow_exponent(arena, *exp)?;
+                let op = tree.push(Opcode::SignPow, 0.0, parent)?;
+                pending.push((*exp, Some(op)));
+                pending.push((*base, Some(op)));
             }
             ExprNode::Binary(op, _, _) => {
                 return Err(SolverError::UnsupportedNonlinearOperator {

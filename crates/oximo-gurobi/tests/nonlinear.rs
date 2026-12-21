@@ -270,3 +270,26 @@ fn deep_deferred_sum_inside_exp_translates_on_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn native_signpower_matches_its_odd_root() {
+    // signpower(x, p) = -2 has the single root x = -2^(1/p).
+    for p in [1.0, 1.5, 3.0] {
+        let m = Model::untyped("signpower");
+        variable!(m, -10.0 <= x <= 10.0);
+        constraint!(m, root, x.signpow(p) == -2.0);
+        objective!(m, Min, x);
+        let result = Gurobi.solve(&m, &GurobiOptions::default().verbose(false)).unwrap();
+        assert_solved(&result);
+        let expected = -(2.0_f64.powf(1.0 / p));
+        assert!(close(result.objective().unwrap(), expected, 1e-5), "p = {p}: {result:?}");
+    }
+
+    // Gurobi's SIGNPOW opcode requires an exponent of at least one.
+    let m = Model::untyped("signpower_root");
+    variable!(m, -10.0 <= x <= 10.0);
+    constraint!(m, root, x.signpow(0.5) == -2.0);
+    objective!(m, Min, x);
+    let error = Gurobi.solve(&m, &GurobiOptions::default().verbose(false)).unwrap_err();
+    assert!(error.to_string().contains("exponent >= 1"), "{error}");
+}
