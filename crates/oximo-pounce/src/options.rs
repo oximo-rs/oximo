@@ -370,6 +370,8 @@ impl PounceOptions {
         (num, acceptable_progress_kappa, "acceptable_progress_kappa"),
         (num, dual_inf_scale_kappa, "dual_inf_scale_kappa"),
         (num, feral_inertia_pivot_floor, "feral_inertia_pivot_floor"),
+        (int, feral_num_threads, "feral_num_threads"),
+        (num, strict_progress_kappa, "strict_progress_kappa"),
         (bool, infeasibility_mu_strategy_retry, "infeasibility_mu_strategy_retry"),
         (bool, infeasibility_saddle_escape_retry, "infeasibility_saddle_escape_retry"),
         (bool, infeasibility_presolve_retry, "infeasibility_presolve_retry"),
@@ -408,6 +410,7 @@ impl PounceOptions {
         (num, sqp_qp_elastic_gamma, "sqp_qp_elastic_gamma"),
         (str, sqp_qp_anti_cycling, "sqp_qp_anti_cycling"),
         (bool, sqp_qp_certify_second_order, "sqp_qp_certify_second_order"),
+        (bool, sqp_qp_schur_stable_indefinite, "sqp_qp_schur_stable_indefinite"),
         (num, bound_relax_factor, "bound_relax_factor"),
         (num, constr_viol_tol, "constr_viol_tol"),
     );

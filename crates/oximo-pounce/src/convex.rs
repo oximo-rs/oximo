@@ -692,7 +692,7 @@ pub(crate) fn run(
                 _ => solve_qp_ipm(qp, &qp_opts, backend),
             };
             if presolve && warm.is_none() {
-                pounce_rs::convex::pounce_convex::presolve::solve_with_presolve(&problem.qp, solve)
+                solve_with_presolve(&problem.qp, &qp_opts, solve)
             } else {
                 solve(&problem.qp)
             }
@@ -703,7 +703,7 @@ pub(crate) fn run(
             let mut solve =
                 |qp: &QpProblem| solve_qp_active_set(qp, &qp_opts, &engine, &mut factory);
             if presolve {
-                pounce_rs::convex::pounce_convex::presolve::solve_with_presolve(&problem.qp, solve)
+                solve_with_presolve(&problem.qp, &qp_opts, solve)
             } else {
                 solve(&problem.qp)
             }
@@ -938,6 +938,27 @@ fn active_set_options(opts: &PounceOptions) -> ActiveSetOverrides {
         )
         .and_then(|v| u32::try_from(v).ok()),
         certify_second_order: bool_value(opts, "sqp_qp_certify_second_order"),
+        schur_stable_indefinite: bool_value(opts, "sqp_qp_schur_stable_indefinite"),
+    }
+}
+
+// TODO: return to `pounce_convex::presolve::solve_with_presolve` when pounce-rs v0.24 releases
+
+/// Presolve, solve the reduced QP, and postsolve.
+///
+/// Unlike POUNCE's `solve_with_presolve`, this skips the LP fold when `qp_crossover` is on,
+/// so crossover returns a vertex instead of a class average (POUNCE gh#1395).
+fn solve_with_presolve<S>(qp: &QpProblem, qp_opts: &QpOptions, solve: S) -> QpSolution
+where
+    S: FnOnce(&QpProblem) -> QpSolution,
+{
+    use pounce_rs::convex::pounce_convex::presolve::{
+        ImpliedBounds, PresolveOutcome, presolve_for,
+    };
+    match presolve_for(qp, None, ImpliedBounds::Drop, qp_opts) {
+        PresolveOutcome::Reduced(ps) => ps.postsolve(&solve(&ps.reduced)),
+        PresolveOutcome::Infeasible(_) => empty_solution(qp, QpStatus::PrimalInfeasible),
+        PresolveOutcome::Unbounded => empty_solution(qp, QpStatus::DualInfeasible),
     }
 }
 
