@@ -17,7 +17,7 @@ use oximo_core::{
     Objective, ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId,
     SosConstraint, SosMember, SosType, VarId,
 };
-use oximo_expr::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
+use oximo_expr::{BinaryOp, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp};
 use oximo_solver::{
     DualStatus, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
 };
@@ -1029,8 +1029,22 @@ fn analyze_gams_expressions(prepared: &LoweringContext<'_>) -> Result<bool, Solv
                         operator: op.name(),
                     });
                 }
-                nonsmooth |= *op == UnaryOp::Abs && depends_on_var[id.index()];
+                nonsmooth |=
+                    (op.is_nonsmooth() || op.is_discontinuous()) && depends_on_var[id.index()];
                 roots.push(*child);
+            }
+            ExprNode::Binary(op, a, b) => {
+                if !crate::Gams::static_profile()
+                    .supports_operator(oximo_solver::ExpressionOperator::Binary(*op))
+                {
+                    return Err(SolverError::UnsupportedNonlinearOperator {
+                        backend: "GAMS",
+                        operator: op.name(),
+                    });
+                }
+                nonsmooth |= op.is_discontinuous() && depends_on_var[id.index()];
+                roots.push(*a);
+                roots.push(*b);
             }
             ExprNode::Min(children) | ExprNode::Max(children) => {
                 nonsmooth |= depends_on_var[id.index()];
@@ -1038,12 +1052,6 @@ fn analyze_gams_expressions(prepared: &LoweringContext<'_>) -> Result<bool, Solv
             }
             ExprNode::Add(children) | ExprNode::Mul(children) => {
                 roots.extend(children.iter().copied());
-            }
-            ExprNode::Binary(op, _, _) => {
-                return Err(SolverError::UnsupportedNonlinearOperator {
-                    backend: "GAMS",
-                    operator: op.name(),
-                });
             }
             ExprNode::Pow(a, b) | ExprNode::Div(a, b) | ExprNode::Atan2(a, b) => {
                 roots.push(*a);
@@ -1614,9 +1622,9 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
                 gms.push(' ');
             }
             match arena.get(id) {
-                ExprNode::Const(c) => write!(gms, "{}", fmt(*c)).unwrap(),
+                ExprNode::Const(c) => write_gams_constant(gms, *c),
                 ExprNode::Var(v) => write!(gms, "v{}", v.index()).unwrap(),
-                ExprNode::Param(p) => write!(gms, "{}", fmt(arena.param_value(*p))).unwrap(),
+                ExprNode::Param(p) => write_gams_constant(gms, arena.param_value(*p)),
                 ExprNode::Linear { coeffs, constant } => {
                     gms.push('(');
                     write_linear(gms, &LinearTerms::borrowed(coeffs, *constant), true);
@@ -1701,8 +1709,20 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
                     }
                     pending.extend([Task::Text(")"), Task::Node(*child, false)]);
                 }
-                ExprNode::Binary(op, _, _) => {
-                    unreachable!("GAMS expression validation rejects {op}")
+                ExprNode::Binary(op, left, right) => {
+                    let (name, end) = match op {
+                        BinaryOp::Rem => ("mod(", ")"),
+                        BinaryOp::SignPow => ("signPower(", ")"),
+                        // Pin GAMS's `centropy` offset to oximo's.
+                        BinaryOp::CEntropy => ("centropy(", CENTROPY_SUFFIX),
+                    };
+                    gms.push_str(name);
+                    pending.extend([
+                        Task::Text(end),
+                        Task::Node(*right, false),
+                        Task::Text(", "),
+                        Task::Node(*left, false),
+                    ]);
                 }
                 ExprNode::Atan2(y, x) => {
                     gms.push_str("arctan2(");
@@ -1716,6 +1736,18 @@ fn write_gams_expr(gms: &mut String, arena: &ExprArena, id: ExprId, leading_spac
             }
             break;
         }
+    }
+}
+
+const CENTROPY_SUFFIX: &str = ", 1e-20)";
+const _: () = assert!(oximo_expr::CENTROPY_Z == 1e-20);
+
+/// GAMS reads `-2 ** x` as `-(2 ** x)`.
+fn write_gams_constant(gms: &mut String, value: f64) {
+    if value.is_sign_negative() {
+        write!(gms, "({})", fmt(value)).unwrap();
+    } else {
+        write!(gms, "{}", fmt(value)).unwrap();
     }
 }
 
@@ -1736,20 +1768,21 @@ fn gams_unary_name(op: UnaryOp) -> &'static str {
         UnaryOp::Sinh => "sinh",
         UnaryOp::Cosh => "cosh",
         UnaryOp::Tanh => "tanh",
+        UnaryOp::Floor => "floor",
+        UnaryOp::Ceil => "ceil",
+        UnaryOp::Trunc => "trunc",
+        UnaryOp::Round => "round",
+        UnaryOp::Fract => "frac",
+        UnaryOp::Entropy => "entropy",
+        // GAMS's `errorf` is the standard normal CDF.
+        UnaryOp::NormCdf => "errorf",
         UnaryOp::Neg | UnaryOp::Exp2 => unreachable!(),
         UnaryOp::Cbrt
         | UnaryOp::Expm1
         | UnaryOp::Log1p
         | UnaryOp::Asinh
         | UnaryOp::Acosh
-        | UnaryOp::Atanh
-        | UnaryOp::Floor
-        | UnaryOp::Ceil
-        | UnaryOp::Trunc
-        | UnaryOp::Round
-        | UnaryOp::Fract
-        | UnaryOp::Entropy
-        | UnaryOp::NormCdf => {
+        | UnaryOp::Atanh => {
             unreachable!("GAMS expression validation rejects {op}")
         }
     }
@@ -2722,6 +2755,34 @@ mod tests {
         let gms = render(&m, &GamsOptions::default());
         assert!(gms.contains("Solve oximo_m using DNLP minimizing v_obj;"), "got:\n{gms}");
         assert!(gms.contains("abs("), "expected abs(...) in objective:\n{gms}");
+    }
+
+    #[test]
+    fn baron_style_functions_emit_gams_intrinsics() {
+        let m = Model::untyped("intrinsics");
+        variable!(m, 0.5 <= x <= 5.0);
+        variable!(m, 0.5 <= y <= 5.0);
+        objective!(m, Min, x.entropy() + x.norm_cdf() + x.signpow(1.5) + x.centropy(y));
+        let gms = render(&m, &GamsOptions::default());
+        assert!(gms.contains("Solve oximo_m using NLP minimizing v_obj;"), "got:\n{gms}");
+
+        for expected in ["entropy(", "errorf(", "signPower(", "centropy("] {
+            assert!(gms.contains(expected), "missing {expected}:\n{gms}");
+        }
+        assert!(gms.contains(", 1e-20)"), "centropy offset:\n{gms}");
+    }
+
+    #[test]
+    fn step_functions_route_to_dnlp() {
+        let m = Model::untyped("steps");
+        variable!(m, -5.0 <= x <= 5.0);
+        objective!(m, Min, x.floor() + x.ceil() + x.trunc() + x.round() + x.fract() + x % 2.0);
+        let gms = render(&m, &GamsOptions::default());
+        assert!(gms.contains("Solve oximo_m using DNLP minimizing v_obj;"), "got:\n{gms}");
+
+        for expected in ["floor(", "ceil(", "trunc(", "round(", "frac(", "mod("] {
+            assert!(gms.contains(expected), "missing {expected}:\n{gms}");
+        }
     }
 
     #[test]
