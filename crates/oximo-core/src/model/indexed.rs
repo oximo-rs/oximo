@@ -148,7 +148,8 @@ impl ModelCore {
     ///
     /// # Panics
     ///
-    /// Panics if a per-key parameter name collides with one already registered.
+    /// Panics if a per-key parameter name collides with one already registered,
+    /// or if any value is not finite.
     #[doc(hidden)]
     pub fn __indexed_param<'a, K, F>(
         &'a self,
@@ -175,25 +176,16 @@ impl ModelCore {
         F: Fn(K) -> f64 + Send + Sync,
     {
         set.data().assert_distinct_keys();
-        let len = set.len();
-        if !indexed_parallel(len, forced_parallel, PAR_INDEXED_METADATA_THRESHOLD) {
-            self.parameters.borrow_mut().reserve(len);
-            self.param_names.borrow_mut().reserve(len);
-            self.arena.borrow_mut().__reserve_nodes(len);
-            let handles = set
-                .iter_ref()
-                .map(|key| {
-                    let name = format_index_name_small(&base, key);
-                    self.register_param(name, value(K::from_key_ref(key)))
-                })
-                .collect();
-            return IndexedFamily::new(set.data(), handles, self.id());
-        }
         let prepare = |key: IndexKeyRef<'_>| PendingParam {
             name: format_index_name_small(&base, key),
             value: value(K::from_key_ref(key)),
         };
-        let prepared: Vec<_> = set.par_iter_ref().map(prepare).collect();
+        let parallel = indexed_parallel(set.len(), forced_parallel, PAR_INDEXED_METADATA_THRESHOLD);
+        let prepared: Vec<_> = if parallel {
+            set.par_iter_ref().map(prepare).collect()
+        } else {
+            set.iter_ref().map(prepare).collect()
+        };
         let handles = self.register_params_batch(&prepared);
         drop(prepared);
         IndexedFamily::new(set.data(), handles, self.id())
@@ -1146,42 +1138,22 @@ impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
     /// Register one scalar variable per key and return the [`IndexedVar`] handle.
     ///
     /// # Panics
-    /// Panics if a scalar variable name collides with one already registered.
+    /// Panics if a scalar variable name collides with one already registered,
+    /// or if any bounds are invalid.
     pub fn build(self) -> IndexedVar<'a, K> {
         let Self { model, base_name, set, lb, ub, lb_by, ub_by, domain, parallel, _k, _t } = self;
         set.assert_distinct_keys();
-        let len = set.len();
-
-        if !indexed_parallel(len, parallel, PAR_INDEXED_METADATA_THRESHOLD) {
-            if len > 0 && len < PAR_INDEXED_METADATA_THRESHOLD {
-                model.variables.borrow_mut().reserve(len);
-                model.var_names.borrow_mut().reserve(len);
-                model.arena.borrow_mut().__reserve_nodes(len);
-            }
-
-            let handles = set
-                .key_refs()
-                .map(|key| {
-                    let scalar_name = format_index_name_small(&base_name, key);
-                    let lo = lb_by.as_ref().map_or(lb, |f| f(key));
-                    let hi = ub_by.as_ref().map_or(ub, |f| f(key));
-                    {
-                        let mut builder = model.__untyped_var(scalar_name);
-                        builder.lb = lo;
-                        builder.ub = hi;
-                        builder.domain(domain).build()
-                    }
-                })
-                .collect();
-            return IndexedFamily::new(&set, handles, model.id());
-        }
-
-        let prepare = |&key: &IndexKeyRef<'_>| PendingVar {
+        let prepare = |key: IndexKeyRef<'_>| PendingVar {
             name: format_index_name_small(&base_name, key),
             lb: lb_by.as_ref().map_or(lb, |f| f(key)),
             ub: ub_by.as_ref().map_or(ub, |f| f(key)),
         };
-        let prepared: Vec<_> = set.par_key_refs().map(|key| prepare(&key)).collect();
+        let parallel = indexed_parallel(set.len(), parallel, PAR_INDEXED_METADATA_THRESHOLD);
+        let prepared: Vec<_> = if parallel {
+            set.par_key_refs().map(prepare).collect()
+        } else {
+            set.key_refs().map(prepare).collect()
+        };
         let handles = model.register_vars_batch(&prepared, domain);
         drop(prepared);
         IndexedFamily::new(&set, handles, model.id())

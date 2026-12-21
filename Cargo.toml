@@ -60,7 +60,6 @@ rustc-hash       = "2.1"
 hashbrown        = { version = "0.17", default-features = false }
 thiserror        = "2.0"
 num-traits       = "0.2"
-parking_lot      = "0.12"
 highs            = "2.4"
 gurobi-rs        = { version = "1.2.0", features = ["gurobi13"] }
 mosek            = "11.2"

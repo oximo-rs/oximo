@@ -96,7 +96,7 @@ impl<'a, D: oximo_expr::Degree<Computed = Constant>> IntoBound<'a> for Expr<'a, 
             return Err(oximo_expr::ModelMismatchError::new(model, self.model_id()).into());
         }
         let id = self.param_id().ok_or(ModelError::InvalidHandle("bound parameter"))?;
-        if self.arena().borrow().try_param_value(id).is_none() {
+        if self.arena().borrow_mut().try_param_value(id).is_none() {
             return Err(ModelError::UnknownParam(id));
         }
         Ok(Bound::Parameter(id))

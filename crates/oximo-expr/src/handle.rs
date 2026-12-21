@@ -1,5 +1,5 @@
 use crate::arena::{Children, ExprArenaCell, ExprId, ExprNode, ModelId, ParamId, UnaryOp, VarId};
-use crate::classify::{ExprClass, classify_access};
+use crate::classify::{ExprClass, classify_access_mut};
 use crate::degree::PublicationState;
 use crate::degree::{
     Affine, Constant, Degree, Dynamic, MulDegree, Nonlinear, ParameterDegree, Quadratic,
@@ -59,8 +59,12 @@ pub enum ClassifiedExpr<'a> {
 }
 impl<'a> Expr<'a> {
     /// Construct a dynamic handle from a raw arena ID.
+    ///
+    /// # Panics
+    /// Panics if `id` is not a node of `arena`.
+    #[track_caller]
     pub fn new(id: ExprId, arena: &'a ExprArenaCell) -> Self {
-        arena.with_ref(|a| a.seal(id));
+        arena.seal_checked(id);
         Self::from_id(id, arena)
     }
 
@@ -192,9 +196,10 @@ impl<'a, D: Degree> Expr<'a, D> {
         }
     }
 
+    #[inline]
     pub(crate) fn seal(&self) {
         if self.needs_sealing() {
-            self.arena.with_ref(|arena| arena.seal(self.id));
+            self.arena.seal(self.id);
             if let Some(flag) = self.publication.flag() {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -209,9 +214,9 @@ impl<'a, D: Degree> Expr<'a, D> {
         self.publication.flag()
     }
 
-    pub(crate) fn seal_in(&self, arena: &dyn crate::arena::ArenaAccess) {
+    pub(crate) fn seal_in(&self, arena: &mut dyn crate::arena::ArenaAccess) {
         if self.needs_sealing() {
-            arena.seal(self.id);
+            arena.seal_mut(self.id);
             if let Some(flag) = self.publication.flag() {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             }
@@ -269,7 +274,7 @@ impl<'a, D: Degree> Expr<'a, D> {
     #[inline]
     pub fn into_id(self) -> ExprId {
         if self.needs_sealing() {
-            self.arena.with_ref(|arena| arena.seal(self.id));
+            self.arena.seal(self.id);
         }
         self.id
     }
@@ -704,7 +709,7 @@ impl<'a, D: Degree> Expr<'a, D> {
         if self.has_variable_id {
             return ExprClass::Linear;
         }
-        self.arena.with_ref(|arena| classify_access(arena, self.id))
+        self.arena.with_mut(|arena| classify_access_mut(arena, self.id))
     }
 }
 

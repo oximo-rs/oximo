@@ -66,6 +66,15 @@ impl ExprClassCache {
         Some(entry.1)
     }
 
+    /// Look up `id` without marking it as recently used.
+    pub(crate) fn peek(&self, id: ExprId) -> Option<Degree> {
+        if let Some(preparation) = &self.preparation {
+            return preparation.entries.get(&id).copied();
+        }
+
+        self.entries.iter().rev().find(|&&(root, _)| root == id).map(|&(_, class)| class)
+    }
+
     pub(crate) fn insert(&mut self, id: ExprId, class: Degree) {
         if let Some(preparation) = &mut self.preparation {
             if let Some(value) = preparation.entries.get_mut(&id) {
@@ -347,21 +356,40 @@ pub(crate) fn classify_access(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -
 }
 
 fn classify_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
-    let cacheable = matches!(
+    let cacheable = cacheable(arena, id);
+    let cached = if cacheable { arena.cached_degree(id) } else { None };
+    #[cfg(test)]
+    arena.record_classification(cacheable && cached.is_none());
+    cached.unwrap_or_else(|| compute_degree(arena, id))
+}
+
+/// [`classify_access`] with exclusive access.
+pub(crate) fn classify_access_mut(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    id: ExprId,
+) -> ExprClass {
+    let cacheable = cacheable(arena, id);
+    let cached = if cacheable { arena.cached_degree_mut(id) } else { None };
+
+    #[cfg(test)]
+    arena.record_classification(cacheable && cached.is_none());
+
+    cached.unwrap_or_else(|| compute_degree(arena, id)).class()
+}
+
+/// Whether the root's degree takes a traversal.
+fn cacheable(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
+    matches!(
         arena.get(id),
         ExprNode::Add(_)
             | ExprNode::Mul(_)
             | ExprNode::Pow(_, _)
             | ExprNode::Unary(UnaryOp::Neg, _)
-    );
-    let cached = if cacheable { arena.cached_degree(id) } else { None };
-    #[cfg(test)]
-    arena.record_classification(cacheable && cached.is_none());
+    )
+}
 
-    if let Some(value) = cached {
-        return value;
-    }
-
+/// Classify a root that is not cached, and cache compound results.
+fn compute_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
     // Finish small, shallow expressions without traversal metadata.
     // Remember compound results even when a cached child completes the shallow path.
     let small = match arena.get(id) {

@@ -1213,7 +1213,8 @@ pub(crate) fn add_with_ownership(
         let id = push_oversized_sum(arena, lhs, rhs);
         return ConstructionResult::from_arena(arena, id);
     }
-
+    // Borrow the nodes again since the lookup above needs exclusive access.
+    let (left_node, right_node) = (arena.get(lhs), arena.get(rhs));
     let mark_oversized = !left_add && !right_add && affine_add_exceeds_limit(left_node, right_node);
 
     let mut left = SmallLinear::new();
@@ -2210,8 +2211,8 @@ mod tests {
             ArenaAccess::push_owned(&mut self.arena, node)
         }
 
-        fn oversized_affine(&self, id: ExprId) -> bool {
-            ArenaAccess::oversized_affine(&self.arena, id)
+        fn oversized_affine(&mut self, id: ExprId) -> bool {
+            ArenaAccess::oversized_affine(&mut self.arena, id)
         }
 
         fn mark_oversized_affine(&mut self, id: ExprId) {

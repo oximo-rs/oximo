@@ -23,6 +23,7 @@ mod render;
 mod simplify;
 #[doc(hidden)]
 pub mod sum_support;
+mod sync;
 mod visit;
 
 pub use affine_builder::AffineBuilder;
