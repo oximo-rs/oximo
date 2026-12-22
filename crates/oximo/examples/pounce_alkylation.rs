@@ -114,7 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let opts = PounceOptions::default().tol(1e-5);
     #[cfg(feature = "pounce-enzyme")]
     let opts = PounceOptions::default();
-    let result = Pounce.solve(&m, &opts)?;
+    let result = m.solve(&opts)?;
 
     println!("status  = {:?}", result.termination);
     println!("profit  = {:.2} $/day", result.objective().unwrap_or(f64::NAN));

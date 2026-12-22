@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let artifacts = model.reformulate_indicators(IndicatorReformulationOptions::default())?;
     println!("generated rows for {} indicators", artifacts.len());
 
-    let result = Highs.solve(&model, &HighsOptions::default())?;
+    let result = model.solve(&HighsOptions::default())?;
     println!("termination = {:?}", result.termination);
     println!("produce = {:.6}", result.value_of(produce)?.unwrap_or_default());
     println!("quantity = {:.6}", result.value_of(quantity)?.unwrap_or_default());

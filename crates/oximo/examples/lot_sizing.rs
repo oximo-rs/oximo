@@ -94,7 +94,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .time_limit(std::time::Duration::from_secs(60))
             .mip_gap(1e-4)
             .verbose(true);
-        Gurobi.solve(&m, &opts)?
+        m.solve(&opts)?
     };
 
     #[cfg(all(feature = "highs", not(feature = "gurobi")))]
@@ -103,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .time_limit(std::time::Duration::from_secs(60))
             .mip_gap(1e-4)
             .verbose(true);
-        Highs.solve(&m, &opts)?
+        m.solve(&opts)?
     };
 
     println!("\nLot-Sizing Result");

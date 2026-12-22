@@ -119,7 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Maximize cumulative biogas, sum_{i,t} V_ii T_i with V = I (eq. 24, undiscounted).
     objective!(m, Max, sum!(kin[i, p] for i in tanks, p in periods));
 
-    let res = Clarabel.solve(&m, &ClarabelOptions::default())?;
+    let res = m.solve(&ClarabelOptions::default())?;
     assert_eq!(res.termination, TerminationStatus::Optimal);
 
     // Exactness metric E = max_{i,t} |r(S,X)-T|/r(S,X), with the Contois

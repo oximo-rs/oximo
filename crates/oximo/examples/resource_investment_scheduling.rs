@@ -636,7 +636,7 @@ fn solve_case(case: AcquisitionCase) -> Result<CaseSummary, Box<dyn std::error::
 
     let options =
         HighsOptions::default().time_limit(Duration::from_secs(320)).mip_gap(0.01).verbose(false);
-    let result = Highs.solve(&model, &options)?;
+    let result = model.solve(&options)?;
     if !result.has_solution() {
         return Err(format!(
             "{}: HiGHS terminated with {:?} and returned no feasible schedule",

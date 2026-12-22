@@ -32,7 +32,7 @@ fn minimum_trace() -> Result<(), Box<dyn std::error::Error>> {
     // and X[0, 0] * X[1, 1] >= 1. Their sum (the trace) is minimized.
     objective!(m, Min, X.trace());
 
-    let result = Clarabel.solve(&m, &ClarabelOptions::default())?;
+    let result = m.solve(&ClarabelOptions::default())?;
     println!("{}", result.report(&m)?);
 
     if let Some(primal) = result.value_of_matrix(&X)? {
@@ -61,7 +61,7 @@ fn largest_eigenvalue() -> Result<(), Box<dyn std::error::Error>> {
     let bound = psd_constraint!(m, eigenvalue_bound, &shifted);
     objective!(m, Min, t);
 
-    let result = Clarabel.solve(&m, &ClarabelOptions::default())?;
+    let result = m.solve(&ClarabelOptions::default())?;
     println!("A = {a}");
     println!("{}", result.report(&m)?);
     if let Some(value) = result.value_of(t)? {

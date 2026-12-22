@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let opts =
         BaronOptions::default().time_limit(Duration::from_secs(120)).num_sol(20).verbose(true);
-    let result = Baron::new().solve(&m, &opts)?;
+    let result = m.solve(&opts)?;
 
     println!("status = {:?}", result.termination);
     println!("solutions found = {}", result.result_count());

@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         choice_a + 2.0 * choice_b + 3.0 * choice_c + curve_0 + curve_1 + curve_2
     );
 
-    let result = Gurobi.solve(&model, &GurobiOptions::default())?;
+    let result = model.solve(&GurobiOptions::default())?;
     println!("termination = {:?}", result.termination);
     for (name, value) in [
         ("choice_a", result.value_of(choice_a)),

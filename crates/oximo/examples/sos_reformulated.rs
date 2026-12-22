@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reformulations = model.reformulate_sos(SosReformulationOptions::default())?;
     println!("reformulated {} SOS constraints", reformulations.len());
 
-    let result = Highs.solve(&model, &HighsOptions::default())?;
+    let result = model.solve(&HighsOptions::default())?;
     println!("termination = {:?}", result.termination);
     for (name, value) in [
         ("choice_a", result.value_of(choice_a)),
