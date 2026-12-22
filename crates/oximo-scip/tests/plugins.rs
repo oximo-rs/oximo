@@ -1,7 +1,7 @@
 #![expect(clippy::many_single_char_names, reason = "mathematical test models")]
 use oximo_core::prelude::*;
 use oximo_scip::*;
-use oximo_solver::{PersistentSolver, Solver, SolverError};
+use oximo_solver::{PersistentModel, PersistentSolver, Solver, SolverError};
 use std::{cell::Cell, cmp::Ordering, rc::Rc};
 
 fn options() -> ScipOptions {
@@ -270,4 +270,22 @@ fn concurrent_custom_plugins_are_rejected() {
     let (m, _, _) = model();
     let mut s = Scip::new().with_plugins(|_| Ok(()));
     assert!(s.solve(&m, &options().concurrent(true)).is_err());
+}
+
+#[test]
+fn a_configured_handle_binds_to_a_typed_model() {
+    let m = Model::<Scip>::new("configured");
+    variable!(m, 0.0 <= x <= 2.0);
+    objective!(m, Max, x);
+
+    let builds = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&builds);
+    let scip = Scip::new().with_plugins(move |_| {
+        counter.set(counter.get() + 1);
+        Ok(())
+    });
+    let mut solver = PersistentModel::new(&m, scip.persistent());
+    let result = solver.solve(&options()).unwrap();
+    assert!((result.objective().unwrap() - 2.0).abs() < 1e-6);
+    assert_eq!(builds.get(), 1);
 }
