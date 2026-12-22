@@ -1,0 +1,36 @@
+error[E0599]: the method `with_gdp` exists for struct `oximo_gdp::prelude::Model`, but its trait bounds were not satisfied
+ --> tests/ui/target_fail/untyped_with_gdp.rs:5:19
+  |
+5 |     let _ = model.with_gdp(BigM::default());
+  |                   ^^^^^^^^ method cannot be called on `oximo_gdp::prelude::Model` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/target.rs
+  |
+  | pub enum Untyped {}
+  | ---------------- doesn't satisfy `Untyped: oximo_solver::model_ext::DefaultBackend`
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | pub struct Model<T: Target = Untyped> {
+  | ------------------------------------- doesn't satisfy `_: Solver` or `oximo_gdp::prelude::Model: oximo_gdp::GdpSolverExt`
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/model.rs
+  |
+  | pub struct ModelCore {
+  | -------------------- doesn't satisfy `ModelCore: oximo_gdp::GdpSolverExt` or `ModelCore: oximo_solver::solver::Solver`
+  |
+  = note: the following trait bounds were not satisfied:
+          `oximo_gdp::prelude::Model: oximo_solver::solver::Solver`
+          which is required by `oximo_gdp::prelude::Model: oximo_gdp::GdpSolverExt`
+          `Untyped: oximo_solver::model_ext::DefaultBackend`
+          which is required by `&oximo_gdp::prelude::Model: oximo_gdp::GdpModelSolveExt`
+          `&oximo_gdp::prelude::Model: oximo_solver::solver::Solver`
+          which is required by `&oximo_gdp::prelude::Model: oximo_gdp::GdpSolverExt`
+          `&mut oximo_gdp::prelude::Model: oximo_solver::solver::Solver`
+          which is required by `&mut oximo_gdp::prelude::Model: oximo_gdp::GdpSolverExt`
+          `ModelCore: oximo_solver::solver::Solver`
+          which is required by `ModelCore: oximo_gdp::GdpSolverExt`
+          `&ModelCore: oximo_solver::solver::Solver`
+          which is required by `&ModelCore: oximo_gdp::GdpSolverExt`
+          `&mut ModelCore: oximo_solver::solver::Solver`
+          which is required by `&mut ModelCore: oximo_gdp::GdpSolverExt`

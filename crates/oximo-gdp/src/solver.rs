@@ -1,16 +1,22 @@
 //! Apply GDP reformulation at solve time without modifying backend options.
 
 use oximo_core::ModelCore;
+use std::marker::PhantomData;
 use std::ops::Range;
 
-use oximo_core::{ConstraintId, Model, ModelId, SocConstraintId, VarId};
+use oximo_core::target::{Covers, index};
+use oximo_core::{ConstraintId, Model, ModelId, SocConstraintId, Target, VarId};
 use oximo_solver::reconstruct::{
     ProjectionError, SourceCoordinates, SourceProjection, SourceProjectionPlan,
 };
-use oximo_solver::{PairSignature, Solver, SolverError, SolverProfile, SolverResult};
+use oximo_solver::{
+    DefaultBackend, PairSignature, PersistentModel, PersistentSolver, Solver, SolverError,
+    SolverProfile, SolverResult,
+};
 use thiserror::Error;
 
-use crate::{GdpConeOutput, GdpError, GdpReformulateExt, GdpReformulationOptions};
+use crate::reformulate::reformulate_in_place;
+use crate::{GdpConeOutput, GdpError, GdpReformulationOptions};
 
 /// Whether the backend takes explicit cones of kind `S` as they are, so the
 /// reformulation may keep them.
@@ -94,16 +100,17 @@ impl<S: Solver> GdpSolver<S> {
     /// backend result does not belong to this model or the captured coordinates
     /// no longer exist.
     ///
-    /// The model is untyped because the in-place reformulation adds pairs
-    /// that depend on the disjunct contents. For a typed model, convert it with
-    /// `Model::into_untyped`, or reformulate a copy with
-    /// [`GdpModelExt::to_reformulated_gdp_model`](crate::GdpModelExt::to_reformulated_gdp_model)
-    /// and solve that.
-    pub fn solve(
+    /// As in [`Solver::solve`], the model's target must cover this backend. The
+    /// pairs a reformulation generates depend on the disjunct contents, so the
+    /// backend checks them at solve time, also for typed models.
+    pub fn solve<T, I>(
         &mut self,
-        model: &Model,
+        model: &Model<T>,
         opts: &S::Options,
-    ) -> Result<SolverResult, GdpSolveError> {
+    ) -> Result<SolverResult, GdpSolveError>
+    where
+        T: Target + Covers<S, I>,
+    {
         let profile = self.solver.profile(opts);
         let soc = routes_natively::<oximo_core::SecondOrderCone>(&profile);
         let rotated = routes_natively::<oximo_core::RotatedSecondOrderCone>(&profile);
@@ -126,7 +133,7 @@ impl<S: Solver> GdpSolver<S> {
             }
         };
         let options = self.options.clone().with_cone_output(output);
-        model.reformulate_gdp(options)?;
+        reformulate_in_place(model, &options)?;
 
         // Without any in-place reformulation there are no generated
         // coordinates to remove, so the backend result is already in source
@@ -135,7 +142,7 @@ impl<S: Solver> GdpSolver<S> {
             && model.sos_reformulations().is_empty()
             && model.indicator_reformulations().is_empty()
         {
-            return Ok(self.solver.solve_core(model, opts)?);
+            return Ok(self.solver.solve(model, opts)?);
         }
 
         // Capture after reformulation so the first repeated solve hits the
@@ -146,15 +153,113 @@ impl<S: Solver> GdpSolver<S> {
             self.source = None;
         }
         let (_, plan) = self.source.get_or_insert_with(|| (key, source_plan(model)));
-        let result = self.solver.solve_core(model, opts)?;
+        let result = self.solver.solve(model, opts)?;
 
         Ok(SourceProjection::with_plan(model, plan).project(result)?)
+    }
+
+    /// The underlying solver.
+    pub fn inner(&self) -> &S {
+        &self.solver
+    }
+
+    /// The underlying solver, for operations specific to the backend such as
+    /// resetting a persistent handle.
+    pub fn inner_mut(&mut self) -> &mut S {
+        &mut self.solver
     }
 
     /// Recover the underlying solver, retaining its backend state.
     #[must_use]
     pub fn into_inner(self) -> S {
         self.solver
+    }
+}
+
+/// A typed model bound to the backend that solves it, reformulating pending GDP
+/// components before each solve.
+/// Construct it through [`GdpModelSolveExt::with_gdp`].
+///
+/// `S` is the target backend `B` or its persistent handle.
+#[derive(Debug)]
+pub struct GdpModelSolver<'a, B: Target, S, I> {
+    model: &'a Model<B>,
+    solver: GdpSolver<S>,
+    index: PhantomData<fn() -> I>,
+}
+
+impl<B: Target + Covers<S, I>, S: Solver, I> GdpModelSolver<'_, B, S, I> {
+    /// Reformulate pending GDP in place, solve, and project the result back to
+    /// source coordinates, as [`GdpSolver::solve`] does.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`GdpSolver::solve`].
+    pub fn solve(&mut self, opts: &S::Options) -> Result<SolverResult, GdpSolveError> {
+        self.solver.solve(self.model, opts)
+    }
+
+    /// The GDP solver. Its [`inner`](GdpSolver::inner) is the backend or its
+    /// persistent handle.
+    pub fn solver(&self) -> &GdpSolver<S> {
+        &self.solver
+    }
+
+    /// The GDP solver.
+    pub fn solver_mut(&mut self) -> &mut GdpSolver<S> {
+        &mut self.solver
+    }
+
+    /// Recover the GDP solver, retaining its backend state.
+    #[must_use]
+    pub fn into_solver(self) -> GdpSolver<S> {
+        self.solver
+    }
+}
+
+/// Solve-time GDP configuration for a model typed for one backend.
+///
+/// ```no_run
+/// # use oximo_core::prelude::*;
+/// # use oximo_gdp::{BigM, GdpModelSolveExt, GdpSolveError};
+/// # use oximo_solver::{DefaultBackend, SolverResult};
+/// fn solve_gdp<B: DefaultBackend>(
+///     model: &Model<B>,
+///     opts: &B::Options,
+/// ) -> Result<SolverResult, GdpSolveError> {
+///     model.with_gdp(BigM::default()).solve(opts)
+/// }
+/// ```
+///
+/// Also available on [`PersistentModel`].
+/// For untyped models and tuple targets, use [`GdpSolverExt::with_gdp`] on a solver.
+pub trait GdpModelSolveExt {
+    /// The model bound to its backend and the GDP options.
+    type Bound;
+
+    /// Select a GDP method, or pass options for per-disjunction overrides.
+    ///
+    /// Reformulation occurs in place when [`GdpModelSolver::solve`] is called.
+    /// Original model handles remain valid.
+    #[must_use]
+    fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound;
+}
+
+impl<'a, B: DefaultBackend> GdpModelSolveExt for &'a Model<B> {
+    type Bound = GdpModelSolver<'a, B, B, index::Itself>;
+
+    fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound {
+        let solver = GdpSolverExt::with_gdp(B::default(), options);
+        GdpModelSolver { model: self, solver, index: PhantomData }
+    }
+}
+
+impl<'a, B: PersistentSolver> GdpModelSolveExt for PersistentModel<'a, B> {
+    type Bound = GdpModelSolver<'a, B, B::Handle, index::Handle>;
+
+    fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound {
+        let (model, handle) = self.into_parts();
+        let solver = GdpSolverExt::with_gdp(handle, options);
+        GdpModelSolver { model, solver, index: PhantomData }
     }
 }
 

@@ -21,11 +21,13 @@ pub use oximo_core::{
 };
 pub use reformulate::*;
 pub use result::{BooleanValueError, GdpResultExt};
-pub use solver::{GdpSolveError, GdpSolver, GdpSolverExt};
+pub use solver::{GdpModelSolveExt, GdpModelSolver, GdpSolveError, GdpSolver, GdpSolverExt};
 
 pub mod prelude {
     pub use crate::reformulate::*;
     pub use crate::result::{BooleanValueError, GdpResultExt};
-    pub use crate::solver::{GdpSolveError, GdpSolver, GdpSolverExt};
+    pub use crate::solver::{
+        GdpModelSolveExt, GdpModelSolver, GdpSolveError, GdpSolver, GdpSolverExt,
+    };
     pub use oximo_core::prelude::*;
 }

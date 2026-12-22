@@ -729,12 +729,21 @@ impl<T: oximo_core::target::IsUntyped> GdpReformulateExt for Model<T> {
         &self,
         options: impl Into<GdpReformulationOptions>,
     ) -> Result<GdpReformulationReport, GdpError> {
-        let model = T::as_untyped(self);
-        let options = options.into();
-        let plan = PlanBuilder::build(model, &options)?;
-
-        Ok(plan.apply(model))
+        reformulate_in_place(self, &options.into())
     }
+}
+
+/// [`GdpReformulateExt::reformulate_gdp`] for any target.
+///
+/// The pairs added are not checked against `T`, so callers must
+// solve the result, which checks them.
+pub(crate) fn reformulate_in_place<T: oximo_core::Target>(
+    model: &Model<T>,
+    options: &GdpReformulationOptions,
+) -> Result<GdpReformulationReport, GdpError> {
+    let plan = PlanBuilder::build(model, options)?;
+
+    Ok(plan.apply(&model.__reformulation_writer()))
 }
 
 impl GdpModelExt for ModelCore {
@@ -755,7 +764,7 @@ impl GdpModelExt for ModelCore {
         let options = options.into();
         let plan = PlanBuilder::build(self, &options)?;
         let clone = Model::from(self.__gdp_clone());
-        plan.apply(&clone);
+        plan.apply(&clone.__reformulation_writer());
 
         Ok(ReformulatedModel::__from_model(clone))
     }

@@ -201,6 +201,7 @@ objectives, native indicators, PSD constraints, and SOS constraints are not supp
 | `model.reformulate_gdp(method_or_options)`                          | Transform pending GDP components in place; original handles remain valid.      |
 | `model.to_reformulated_gdp_model(method_or_options)`                | Transform an independent copy and retain the source for other data or methods. |
 | `solver.with_gdp(method_or_options).solve(&model, &solver_options)` | Reformulate in place, solve, and project the result to source coordinates.     |
+| `model.with_gdp(method_or_options).solve(&solver_options)`          | The same, for a model typed for one backend, such as `Model<Highs>`.           |
 
 Reformulate before exporting or using an ordinary solver call. Validation errors
 leave the model unchanged. Successful reformulation locks bounds and parameter
@@ -210,6 +211,9 @@ Retain an unreformulated source when comparing methods or changing dependent dat
 Repeated calls transform only pending components. Changing the method on an
 already transformed group requires a fresh source model. A backend failure after
 successful solve-time reformulation leaves that transformation applied.
+
+For repeated solves of a typed model, `model.persistent().with_gdp(method_or_options)`
+keeps the backend model resident between solves.
 
 ### Mixing methods
 

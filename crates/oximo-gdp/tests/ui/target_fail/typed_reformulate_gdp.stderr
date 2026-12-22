@@ -18,5 +18,5 @@ error[E0599]: the method `reformulate_gdp` exists for struct `oximo_core::Model<
 note: the trait `IsUntyped` must be implemented
   --> $WORKSPACE/crates/oximo-core/src/target.rs
    |
-   | pub trait IsUntyped: Target + Sized + private::Sealed {
+   | pub trait IsUntyped: Target + Sized + private::Sealed {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
