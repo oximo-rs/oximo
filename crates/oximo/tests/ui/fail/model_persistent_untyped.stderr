@@ -1,0 +1,21 @@
+error[E0599]: the method `persistent` exists for struct `oximo::Model`, but its trait bounds were not satisfied
+ --> tests/ui/fail/model_persistent_untyped.rs:5:19
+  |
+5 |     let _ = model.persistent();
+  |                   ^^^^^^^^^^ method cannot be called on `oximo::Model` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/target.rs
+  |
+  | pub enum Untyped {}
+  | ---------------- doesn't satisfy `Untyped: DefaultBackend` or `Untyped: oximo::PersistentSolver`
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | pub struct Model<T: Target = Untyped> {
+  | ------------------------------------- doesn't satisfy `oximo::Model: oximo::ModelPersistentExt`
+  |
+  = note: the following trait bounds were not satisfied:
+          `Untyped: DefaultBackend`
+          which is required by `oximo::Model: oximo::ModelPersistentExt`
+          `Untyped: oximo::PersistentSolver`
+          which is required by `oximo::Model: oximo::ModelPersistentExt`
