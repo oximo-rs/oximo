@@ -602,3 +602,37 @@ fn mps_columns_nonzero_count() {
         .collect();
     assert_eq!(data_lines.len(), 30, "expected 30 COLUMNS entries, got {}", data_lines.len());
 }
+
+#[test]
+fn typed_model_solves_with_its_target() {
+    let m = Model::<Highs>::new("model_solve");
+    variable!(m, x >= 0.0);
+    variable!(m, 0.0 <= y <= 4.0);
+    constraint!(m, c1, x + 2.0 * y <= 14.0);
+    constraint!(m, c2, x - y <= 2.0);
+    objective!(m, Max, 3.0 * x + 4.0 * y);
+
+    let opts = HighsOptions::default();
+    let direct = m.solve(&opts).unwrap();
+    let through_solver = Highs.solve(&m, &opts).unwrap();
+    assert_eq!(direct.termination, TerminationStatus::Optimal);
+    assert_eq!(direct.termination, through_solver.termination);
+    assert!((direct.objective().unwrap() - 34.0).abs() < 1e-6);
+    assert!((through_solver.objective().unwrap() - 34.0).abs() < 1e-6);
+    assert!((direct.value_of(x).unwrap().unwrap() - 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn typed_model_solve_keeps_solve_time_checks() {
+    let m = Model::<Highs>::new("model_solve_indicator");
+    variable!(m, 0.0 <= x <= 10.0);
+    variable!(m, z, Bin);
+    m.add_indicator_constraint("on", z, true, x.le(3.0));
+    objective!(m, Max, x - z);
+
+    let opts = HighsOptions::default();
+    let direct = m.solve(&opts).unwrap_err();
+    let through_solver = Highs.solve(&m, &opts).unwrap_err();
+    assert!(matches!(direct, SolverError::IncompatibleModel(_)), "{direct}");
+    assert_eq!(direct.to_string(), through_solver.to_string());
+}

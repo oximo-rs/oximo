@@ -1,0 +1,14 @@
+error[E0599]: the method `solve` exists for struct `oximo::Model<(Highs, Clarabel)>`, but its trait bounds were not satisfied
+ --> tests/ui/fail/model_solve_tuple.rs:6:19
+  |
+6 |     let _ = model.solve(&HighsOptions::default());
+  |                   ^^^^^ method cannot be called on `oximo::Model<(Highs, Clarabel)>` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | pub struct Model<T: Target = Untyped> {
+  | ------------------------------------- doesn't satisfy `_: ModelSolveExt`
+  |
+  = note: the following trait bounds were not satisfied:
+          `(Highs, Clarabel): DefaultBackend`
+          which is required by `oximo::Model<(Highs, Clarabel)>: oximo::ModelSolveExt`

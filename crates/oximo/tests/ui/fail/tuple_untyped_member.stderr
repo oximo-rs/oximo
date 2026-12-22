@@ -16,7 +16,7 @@ error[E0277]: the model's target does not include this solver
              Second<I>
              Third<I>
    = note: required for `(Highs, Untyped)` to implement `Covers<Clarabel, Second<oximo::oximo_core::target::index::Any>>`
-note: required by a bound in `solve`
+note: required by a bound in `oximo::Solver::solve`
   --> $WORKSPACE/crates/oximo-solver/src/solver.rs
    |
    | pub trait Solver {
