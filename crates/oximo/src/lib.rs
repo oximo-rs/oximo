@@ -8,7 +8,8 @@ root and by [`prelude`]:
 - Build models with [`Model`], [`variable!`], [`constraint!`], and [`objective!`].
 - Create indexed families with [`Set`], [`IndexedVar`], and [`IndexedParam`].
 - Compose algebraic expressions with [`Expr`], [`sum!`], [`min!`], and [`max!`].
-- Select a backend from [`solvers`] and solve through the [`Solver`] trait.
+- Select a backend from [`solvers`] and solve through the [`Solver`] trait,
+  or call [`model.solve(&options)`](ModelSolveExt::solve) on a model typed for one backend.
 - Check which function-in-set pairs each backend solves in [`support`], and
   type a model for a backend with `Model::<Highs>::new` to get compile errors
   for unsupported pairs.
@@ -81,14 +82,15 @@ pub mod prelude {
         GdpSolver, GdpSolverExt, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic,
     };
     pub use oximo_solver::{
-        CompatibilityReport, ConstraintEvaluation, DualStatus, ExpressionOperator, HasUniversal,
-        Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelReport, ModelRequirements,
-        PairSignature, ParameterSnapshot, PersistentSolver, PrimalStatus, Requirement,
-        RequirementAlternative, RequirementDiagnostic, RequirementEntity, RequirementEntry,
-        RequirementOrigin, RequirementSupport, RetargetError, SocDualRef, SocDuals, SocEvaluation,
-        SolutionIndexError, SolutionIter, SolutionKeys, SolutionPoint, SolutionValueId,
-        SolutionValues, SolutionValuesIter, Solver, SolverError, SolverProfile, SolverResult,
-        TerminationStatus, UniversalOptions, UniversalOptionsExt, VarBoundKind,
+        CompatibilityReport, ConstraintEvaluation, DefaultBackend, DualStatus, ExpressionOperator,
+        HasUniversal, Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelReport,
+        ModelRequirements, ModelSolveExt, PairSignature, ParameterSnapshot, PersistentSolver,
+        PrimalStatus, Requirement, RequirementAlternative, RequirementDiagnostic,
+        RequirementEntity, RequirementEntry, RequirementOrigin, RequirementSupport, RetargetError,
+        SocDualRef, SocDuals, SocEvaluation, SolutionIndexError, SolutionIter, SolutionKeys,
+        SolutionPoint, SolutionValueId, SolutionValues, SolutionValuesIter, Solver, SolverError,
+        SolverProfile, SolverResult, TerminationStatus, UniversalOptions, UniversalOptionsExt,
+        VarBoundKind,
     };
 
     #[cfg(feature = "highs")]
