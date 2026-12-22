@@ -77,20 +77,21 @@ pub mod prelude {
     #[cfg(feature = "gdp")]
     pub use oximo_gdp::{
         BigM, BigMValues, BooleanValueError, GdpError, GdpHullDomainContext, GdpHullScope,
-        GdpMethod, GdpModelExt, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary,
-        GdpReformulateExt, GdpReformulationOptions, GdpResultExt, GdpSizeLimits, GdpSolveError,
-        GdpSolver, GdpSolverExt, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic,
+        GdpMethod, GdpModelExt, GdpModelSize, GdpModelSolveExt, GdpModelSolver, GdpPlanningLimits,
+        GdpPlanningSummary, GdpReformulateExt, GdpReformulationOptions, GdpResultExt,
+        GdpSizeLimits, GdpSolveError, GdpSolver, GdpSolverExt, Hull, HullConeForm,
+        HullInclusivePolicy, HullQuadratic,
     };
     pub use oximo_solver::{
         CompatibilityReport, ConstraintEvaluation, DefaultBackend, DualStatus, ExpressionOperator,
-        HasUniversal, Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelReport,
-        ModelRequirements, ModelSolveExt, PairSignature, ParameterSnapshot, PersistentSolver,
-        PrimalStatus, Requirement, RequirementAlternative, RequirementDiagnostic,
-        RequirementEntity, RequirementEntry, RequirementOrigin, RequirementSupport, RetargetError,
-        SocDualRef, SocDuals, SocEvaluation, SolutionIndexError, SolutionIter, SolutionKeys,
-        SolutionPoint, SolutionValueId, SolutionValues, SolutionValuesIter, Solver, SolverError,
-        SolverProfile, SolverResult, TerminationStatus, UniversalOptions, UniversalOptionsExt,
-        VarBoundKind,
+        HasUniversal, Iis, IisReport, InfeasibilityDiagnosis, ModelFeatures, ModelPersistentExt,
+        ModelReport, ModelRequirements, ModelSolveExt, PairSignature, ParameterSnapshot,
+        PersistentModel, PersistentSolver, PrimalStatus, Requirement, RequirementAlternative,
+        RequirementDiagnostic, RequirementEntity, RequirementEntry, RequirementOrigin,
+        RequirementSupport, RetargetError, SocDualRef, SocDuals, SocEvaluation, SolutionIndexError,
+        SolutionIter, SolutionKeys, SolutionPoint, SolutionValueId, SolutionValues,
+        SolutionValuesIter, Solver, SolverError, SolverProfile, SolverResult, TerminationStatus,
+        UniversalOptions, UniversalOptionsExt, VarBoundKind,
     };
 
     #[cfg(feature = "highs")]

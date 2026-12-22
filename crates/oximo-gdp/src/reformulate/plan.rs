@@ -6,16 +6,17 @@ use super::{
     GdpError, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
     GdpSizeLimits,
 };
+use oximo_core::ModelCore;
 use oximo_core::gdp::{
     BooleanId, GdpBooleanMapping, GdpGeneratedConstraint, GdpPendingStarts, GdpReformulationReport,
     GdpReformulationReportData,
 };
+use oximo_core::reformulation::ReformulationWriter;
 use oximo_core::{
     Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, ParamId,
     ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
-use oximo_core::{Model, ModelCore};
 use oximo_expr::{QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -195,7 +196,7 @@ impl Cone {
     }
 
     /// Register the validated cone.
-    fn apply(self, model: &Model) {
+    fn apply(self, model: &ReformulationWriter<'_>) {
         let affine = |linear: Linear| {
             let mut arena = model.__sum_context().borrow_mut();
             let id = if linear.terms.is_empty() {
@@ -894,7 +895,7 @@ impl ValidatedPlan {
         }
     }
 
-    pub(super) fn apply(self, model: &Model) -> GdpReformulationReport {
+    pub(super) fn apply(self, model: &ReformulationWriter<'_>) -> GdpReformulationReport {
         let Self(plan) = self;
         let PlanBuilder {
             variables,
@@ -946,7 +947,7 @@ impl ValidatedPlan {
         model.__gdp_reserve(variables.len(), rows.len(), expression_nodes);
 
         for (id, name, domain, lower, upper) in variables {
-            let variable = model.__var(name).domain(domain).bounds(lower, upper).build();
+            let variable = model.var(name).domain(domain).bounds(lower, upper).build();
             assert_eq!(variable.var_id(), Some(id));
         }
 

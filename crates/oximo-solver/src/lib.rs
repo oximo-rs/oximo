@@ -47,7 +47,7 @@ pub mod status;
 
 pub use incremental::{Snapshot, snapshot};
 pub use infeasibility::{Iis, IisReport, InfeasibilityDiagnosis, VarBoundKind, is_infeasible};
-pub use model_ext::{DefaultBackend, ModelSolveExt};
+pub use model_ext::{DefaultBackend, ModelPersistentExt, ModelSolveExt, PersistentModel};
 pub use options::{HasUniversal, UniversalOptions, UniversalOptionsExt};
 pub use persistent::PersistentSolver;
 pub use result::{

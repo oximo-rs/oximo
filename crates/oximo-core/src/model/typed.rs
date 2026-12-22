@@ -67,7 +67,8 @@ use crate::{
 /// require `T: Supports<F, S>`. [`ModelCore`], accessed through [`Deref`],
 /// only reads the model, updates parameters and bounds, and activates or
 /// deactivates rows. In-place reformulations require support for every pair
-/// they emit. [`Model::retarget`] checks existing pairs when changing targets.
+/// they emit.
+/// Solving a GDP model with `with_gdp` is checked when solving.
 pub struct Model<T: Target = Untyped> {
     core: ModelCore,
     target: PhantomData<fn() -> T>,

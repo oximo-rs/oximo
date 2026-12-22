@@ -636,3 +636,37 @@ fn typed_model_solve_keeps_solve_time_checks() {
     assert!(matches!(direct, SolverError::IncompatibleModel(_)), "{direct}");
     assert_eq!(direct.to_string(), through_solver.to_string());
 }
+
+#[test]
+fn persistent_model_matches_cold_solves_across_edits() {
+    let m = Model::<Highs>::new("model_persistent");
+    param!(m, price = 1.0);
+    variable!(m, 0.0 <= x <= 10.0);
+    variable!(m, 0.0 <= y <= 10.0);
+    constraint!(m, cap, x + y <= 12.0);
+    objective!(m, Max, price * x + 2.0 * y);
+
+    let opts = HighsOptions::default();
+    let mut solver = m.persistent();
+    let mut check = |expected: f64| {
+        let warm = solver.solve(&opts).unwrap();
+        let cold = m.solve(&opts).unwrap();
+        assert_eq!(warm.termination, TerminationStatus::Optimal);
+        assert!((warm.objective().unwrap() - expected).abs() < 1e-6);
+        assert!((cold.objective().unwrap() - expected).abs() < 1e-6);
+    };
+    check(22.0);
+
+    price.set_param_value(3.0).unwrap();
+    check(34.0);
+
+    constraint!(m, limit, x <= 4.0);
+    check(28.0);
+
+    solver.solver_mut().reset();
+    let rebuilt = solver.solve(&opts).unwrap();
+    assert!((rebuilt.objective().unwrap() - 28.0).abs() < 1e-6);
+
+    let mut handle = solver.into_solver();
+    assert!((handle.solve(&m, &opts).unwrap().objective().unwrap() - 28.0).abs() < 1e-6);
+}

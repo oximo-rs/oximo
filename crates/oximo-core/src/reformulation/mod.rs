@@ -18,9 +18,12 @@ pub(crate) mod helpers;
 mod indicator;
 mod model;
 mod sos;
+mod writer;
 
 pub use display::ReformulationDisplay;
 pub use error::ReformulationError;
 pub use indicator::{IndicatorReformulationArtifacts, IndicatorReformulationOptions};
 pub use model::ReformulatedModel;
 pub use sos::{SosReformulationArtifacts, SosReformulationOptions};
+#[doc(hidden)]
+pub use writer::ReformulationWriter;

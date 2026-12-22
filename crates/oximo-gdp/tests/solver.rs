@@ -809,3 +809,67 @@ fn backends_with_only_standard_cones_get_exact_standard_cones() {
     assert_eq!(solver.cones, [3]);
     assert_eq!(solver.heads, [SocKind::Standard; 3]);
 }
+
+oximo_solver::profile! {
+    #[derive(Debug, Default)]
+    struct OverridingMip {
+        overridden: usize,
+    }
+    name = "overriding MIP";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+impl Solver for OverridingMip {
+    type Options = ();
+
+    fn name(&self) -> &str {
+        "overriding"
+    }
+
+    fn profile(&self, (): &()) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
+        std::borrow::Cow::Borrowed(Self::static_profile())
+    }
+
+    fn solve<T, I>(&mut self, model: &Model<T>, opts: &()) -> Result<SolverResult, SolverError>
+    where
+        T: oximo_core::Target + oximo_core::target::Covers<Self, I>,
+    {
+        self.overridden += 1;
+        self.solve_core(model.core(), opts)
+    }
+
+    fn solve_core(&mut self, model: &ModelCore, opts: &()) -> Result<SolverResult, SolverError> {
+        self.validate_model(model, opts).into_result()?;
+        Ok(SolverResult { model_id: model.id(), ..SolverResult::default() })
+    }
+}
+
+#[test]
+fn typed_models_solve_through_an_overridden_solve() {
+    let model = Model::<OverridingMip>::new("typed GDP");
+    variable!(model, 0.0 <= x <= 10.0);
+    let low = disjunct!(model, low, |d| {
+        constraint!(d, x <= 2.0);
+    });
+    let high = disjunct!(model, high, |d| {
+        constraint!(d, x >= 5.0);
+    });
+    disjunction!(model, [low, high]);
+    objective!(model, Max, x);
+
+    let mut solver = OverridingMip::default().with_gdp(BigM::default());
+    solver.solve(&model, &()).unwrap();
+    assert!(!model.has_unreformulated_gdp());
+
+    solver.solve(&model, &()).unwrap();
+    assert_eq!(solver.into_inner().overridden, 2);
+
+    let plain = Model::<OverridingMip>::new("no GDP");
+    objective!(plain, Feasibility);
+    let mut bound = plain.with_gdp(BigM::default());
+    let result = bound.solve(&()).unwrap();
+    assert_eq!(result.model_id(), plain.id());
+    assert_eq!(bound.into_solver().into_inner().overridden, 1);
+}

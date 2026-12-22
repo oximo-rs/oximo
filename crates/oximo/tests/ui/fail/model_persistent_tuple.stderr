@@ -1,0 +1,16 @@
+error[E0599]: the method `persistent` exists for struct `oximo::Model<(Highs, Clarabel)>`, but its trait bounds were not satisfied
+ --> tests/ui/fail/model_persistent_tuple.rs:6:19
+  |
+6 |     let _ = model.persistent();
+  |                   ^^^^^^^^^^ method cannot be called on `oximo::Model<(Highs, Clarabel)>` due to unsatisfied trait bounds
+  |
+ ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs
+  |
+  | pub struct Model<T: Target = Untyped> {
+  | ------------------------------------- doesn't satisfy `_: ModelPersistentExt`
+  |
+  = note: the following trait bounds were not satisfied:
+          `(Highs, Clarabel): DefaultBackend`
+          which is required by `oximo::Model<(Highs, Clarabel)>: oximo::ModelPersistentExt`
+          `(Highs, Clarabel): oximo::PersistentSolver`
+          which is required by `oximo::Model<(Highs, Clarabel)>: oximo::ModelPersistentExt`

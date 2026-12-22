@@ -62,23 +62,17 @@ pub enum Untyped {}
 impl Target for Untyped {}
 
 /// Implemented only by [`Untyped`] for operations without a compile-time pair.
+///
+/// Extension traits can use `T: IsUntyped` to restrict methods to untyped models
+/// and report the missing bound on typed models.
 #[diagnostic::on_unimplemented(
     message = "this operation needs an untyped model, not one targeting `{Self}`",
     label = "carries no compile-time function-in-set pair",
     note = "call `Model::into_untyped` first, or use the typed registration methods"
 )]
-pub trait IsUntyped: Target + Sized + private::Sealed {
-    /// Identifies `Model<Untyped>`.
-    /// Lets extension traits use `T: IsUntyped` to restrict methods to
-    /// untyped models and report the missing bound on typed models.
-    fn as_untyped(model: &crate::Model<Self>) -> &crate::Model<Untyped>;
-}
+pub trait IsUntyped: Target + Sized + private::Sealed {}
 
-impl IsUntyped for Untyped {
-    fn as_untyped(model: &crate::Model<Self>) -> &crate::Model<Untyped> {
-        model
-    }
-}
+impl IsUntyped for Untyped {}
 
 /// A solve-time condition attached to a [`NativeIf`] route.
 pub trait Condition: 'static {

@@ -381,3 +381,86 @@ fn sos_then_hull_solve_preserves_original_values_without_leaking_auxiliaries() {
         }
     }
 }
+
+#[cfg(feature = "highs")]
+macro_rules! unit_selection {
+    ($model:ident, $flow:ident, $large:ident, $penalty:ident) => {
+        param!($model, $penalty = 2.0);
+        variable!($model, 0.0 <= $flow <= 10.0);
+        variable!($model, 0.0 <= used <= 1.0);
+        let small = disjunct!($model, small, |d| {
+            constraint!(d, $flow <= 3.0);
+            constraint!(d, used == 0.0);
+        });
+        let $large = disjunct!($model, large, |d| {
+            constraint!(d, 5.0 <= $flow <= 8.0);
+            constraint!(d, used == 1.0);
+        });
+        disjunction!($model, [small, $large]);
+        objective!($model, Max, $flow - $penalty * used);
+    };
+}
+
+#[cfg(feature = "highs")]
+#[test]
+fn typed_model_with_gdp_matches_the_untyped_solve() {
+    use oximo::{GdpMethod, HighsOptions, solvers::Highs};
+
+    let opts = HighsOptions::default();
+    for method in [GdpMethod::from(BigM::default()), GdpMethod::from(Hull::default())] {
+        let typed = Model::<Highs>::new("typed units");
+        unit_selection!(typed, flow, large, penalty);
+        let direct = typed.with_gdp(method).solve(&opts).unwrap();
+        assert!((direct.objective().unwrap() - 6.0).abs() < 1e-6);
+        assert!((direct.value_of(flow).unwrap().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(direct.boolean_value_of(large).unwrap(), Some(true));
+
+        let typed = Model::<Highs>::new("typed units through the solver");
+        unit_selection!(typed, flow, large, penalty);
+        let through_solver = Highs.with_gdp(method).solve(&typed, &opts).unwrap();
+        assert!((through_solver.value_of(flow).unwrap().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(through_solver.boolean_value_of(large).unwrap(), Some(true));
+
+        let untyped = Model::untyped("untyped units");
+        unit_selection!(untyped, flow, large, penalty);
+        let result = Highs.with_gdp(method).solve(&untyped, &opts).unwrap();
+        assert!((result.objective().unwrap() - 6.0).abs() < 1e-6);
+        assert!((result.value_of(flow).unwrap().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(result.boolean_value_of(large).unwrap(), Some(true));
+        assert_eq!(direct.primal().unwrap().len(), result.primal().unwrap().len());
+    }
+}
+
+#[cfg(feature = "highs")]
+#[test]
+fn persistent_model_with_gdp_matches_cold_solves_across_a_parameter_change() {
+    use oximo::{HighsOptions, solvers::Highs};
+
+    let opts = HighsOptions::default();
+    let model = Model::<Highs>::new("resident units");
+    unit_selection!(model, flow, large, penalty);
+    let mut resident = model.persistent().with_gdp(BigM::default());
+
+    for (value, objective, selected) in [(2.0, 6.0, true), (7.0, 3.0, false), (1.0, 7.0, true)] {
+        penalty.set_param_value(value).unwrap();
+        let warm = resident.solve(&opts).unwrap();
+        let cold = model.with_gdp(BigM::default()).solve(&opts).unwrap();
+        for result in [warm, cold] {
+            assert!((result.objective().unwrap() - objective).abs() < 1e-6);
+            assert_eq!(result.boolean_value_of(large).unwrap(), Some(selected));
+        }
+    }
+    assert_eq!(model.gdp_reformulations().len(), 1);
+
+    resident.solver_mut().inner_mut().reset();
+    assert!(format!("{:?}", resident.solver().inner()).contains("resident: false"));
+
+    let rebuilt = resident.solve(&opts).unwrap();
+    assert!((rebuilt.objective().unwrap() - 7.0).abs() < 1e-6);
+    assert!(format!("{:?}", resident.solver().inner()).contains("resident: true"));
+
+    let handle = resident.into_solver().into_inner();
+    let mut rebound = PersistentModel::new(&model, handle).with_gdp(BigM::default());
+    assert!(format!("{:?}", rebound.solver().inner()).contains("resident: true"));
+    assert!((rebound.solve(&opts).unwrap().objective().unwrap() - 7.0).abs() < 1e-6);
+}
