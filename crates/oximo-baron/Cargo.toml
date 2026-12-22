@@ -17,6 +17,7 @@ oximo-expr.workspace = true
 oximo-core.workspace = true
 oximo-solver.workspace = true
 rustc-hash.workspace = true
+tempfile.workspace = true
 rayon = { workspace = true, optional = true }
 
 [lints]

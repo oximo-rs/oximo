@@ -2384,6 +2384,7 @@ dependencies = [
  "oximo-solver",
  "rayon",
  "rustc-hash",
+ "tempfile",
 ]
 
 [[package]]
@@ -2435,6 +2436,7 @@ dependencies = [
  "oximo-solver",
  "rayon",
  "rustc-hash",
+ "tempfile",
  "thiserror 2.0.18",
 ]
 

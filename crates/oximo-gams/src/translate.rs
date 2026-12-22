@@ -6,11 +6,8 @@ use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, io};
-
-static SOLVE_ID: AtomicU64 = AtomicU64::new(0);
 
 use oximo_core::{
     AlgebraicConstraint, ConstraintId, Domain, IndicatorConstraint, ModelId, ModelSignature,
@@ -90,15 +87,13 @@ pub fn solve(
     )?;
 
     // - Temp directory
-    // Combine timestamp with a per-process atomic counter so concurrent
-    // invocations (e.g. parallel threads) never share a directory.
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let id = SOLVE_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("oximo_gams_{ts}_{id}"));
-    fs::create_dir_all(&tmp_dir)
+    // Created atomically under a random name, so concurrent solves never share
+    // a directory, even across processes. Removed on drop.
+    let tmp = tempfile::Builder::new()
+        .prefix("oximo_gams_")
+        .tempdir()
         .map_err(|e| SolverError::Backend(format!("cannot create temp dir: {e}")))?;
+    let tmp_dir = tmp.path();
 
     let sol_path = tmp_dir.join("solution.txt");
     write_solution_puts(&mut gms, vars.len(), constraints, &soc_forms);
@@ -126,12 +121,11 @@ pub fn solve(
     if !verbose {
         cmd.arg("lo=0");
     }
-    cmd.current_dir(&tmp_dir);
+    cmd.current_dir(tmp_dir);
 
     // When verbose, inherit stdio so that GAMS writes directly to the terminal in
     // real time. When silent, capture output so errors can be surfaced later.
     let launch_err = |e: io::Error| {
-        let _ = fs::remove_dir_all(&tmp_dir);
         if e.kind() == io::ErrorKind::NotFound {
             SolverError::Backend(format!(
                 "GAMS executable '{gams_exec}' not found. \
@@ -189,7 +183,7 @@ pub fn solve(
                     .is_some_and(|values| values.iter().all(|value| value.is_finite()))
         }) {
             let (pool, ignored) =
-                read_solution_pool(&tmp_dir, gams_exec, sense, &parameters, vars.len());
+                read_solution_pool(tmp_dir, gams_exec, sense, &parameters, vars.len());
             if ignored != 0 {
                 let log = result.raw_log.get_or_insert_with(String::new);
                 if !log.is_empty() {
@@ -212,7 +206,6 @@ pub fn solve(
         // No solution file. GAMS must have failed before the Solve statement
         // (compilation error, license error, etc.).  Fall back to the listing.
         let listing = fs::read_to_string(tmp_dir.join("model.lst")).unwrap_or_default();
-        let _ = fs::remove_dir_all(&tmp_dir);
         let report = summarize_listing(&listing);
         let detail = if exit_ok {
             format!("GAMS did not produce a solution file.\n{report}")
@@ -222,7 +215,6 @@ pub fn solve(
         return Err(SolverError::Backend(detail));
     };
 
-    let _ = fs::remove_dir_all(&tmp_dir);
     result.solver_name = Some(gams_solver_label(opts));
     result.model_id = model.id();
     require_active_dual_evidence(&mut result, active_dual_rows(constraints), socs);
@@ -2040,15 +2032,11 @@ mod tests {
         objective!(model, Min, t);
 
         let script = render(&model, &GamsOptions::default());
-        let dir = std::env::temp_dir().join(format!(
-            "oximo_gams_activity_{}_{}",
-            std::process::id(),
-            SOLVE_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
         fs::write(dir.join("activity.gms"), script).unwrap();
         let output = std::process::Command::new("gams")
-            .current_dir(&dir)
+            .current_dir(dir)
             .args(["activity.gms", "action=c", "lo=0"])
             .output()
             .unwrap();

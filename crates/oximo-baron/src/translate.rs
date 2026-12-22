@@ -5,7 +5,6 @@ use oximo_solver::reconstruct::{finalize_result, require_active_dual_evidence};
 use std::borrow::Cow;
 use std::fmt::Write as FmtWrite;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use std::{fs, io};
 
@@ -24,8 +23,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::BaronOptions;
 use crate::options::write_options;
-
-static SOLVE_ID: AtomicU64 = AtomicU64::new(0);
 
 const RES_NAME: &str = "res.lst";
 const TIM_NAME: &str = "tim.lst";
@@ -153,15 +150,13 @@ struct BaronRun {
 /// the `baron` executable is missing, or BARON produced no times file (a syntax or
 /// license error that never reached the solve).
 fn run_baron(bar: &str, opts: &BaronOptions, exec: Option<&str>) -> Result<BaronRun, SolverError> {
-    // - Temp directory. Combine a timestamp with a per-process atomic counter so
-    //   concurrent invocations never share a directory.
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let id = SOLVE_ID.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("oximo_baron_{ts}_{id}"));
-    fs::create_dir_all(&tmp_dir)
+    // - Temp directory. Created atomically under a random name, so concurrent
+    //   solves never share a directory, even across processes. Removed on drop.
+    let tmp = tempfile::Builder::new()
+        .prefix("oximo_baron_")
+        .tempdir()
         .map_err(|e| SolverError::Backend(format!("cannot create temp dir: {e}")))?;
+    let tmp_dir = tmp.path();
 
     let bar_path = tmp_dir.join(BAR_NAME);
     fs::write(&bar_path, bar)
@@ -175,10 +170,9 @@ fn run_baron(bar: &str, opts: &BaronOptions, exec: Option<&str>) -> Result<Baron
     let started = Instant::now();
     let mut cmd = std::process::Command::new(baron_exec);
     cmd.arg(BAR_NAME);
-    cmd.current_dir(&tmp_dir);
+    cmd.current_dir(tmp_dir);
 
     let launch_err = |e: io::Error| {
-        let _ = fs::remove_dir_all(&tmp_dir);
         if e.kind() == io::ErrorKind::NotFound {
             SolverError::Backend(format!(
                 "BARON executable '{baron_exec}' not found. \
@@ -215,7 +209,6 @@ fn run_baron(bar: &str, opts: &BaronOptions, exec: Option<&str>) -> Result<Baron
     let tim_path = tmp_dir.join(TIM_NAME);
     if !tim_path.exists() {
         // BARON never reached the solve (syntax/license error). Surface its log.
-        let _ = fs::remove_dir_all(&tmp_dir);
         let detail = raw_log.unwrap_or_else(|| {
             if exit_ok {
                 "BARON produced no times file and emitted no output.".to_string()
@@ -230,7 +223,6 @@ fn run_baron(bar: &str, opts: &BaronOptions, exec: Option<&str>) -> Result<Baron
         .map_err(|e| SolverError::Backend(format!("cannot read times file: {e}")))?;
     let res = fs::read_to_string(tmp_dir.join(RES_NAME)).unwrap_or_default();
 
-    let _ = fs::remove_dir_all(&tmp_dir);
     Ok(BaronRun { tim, res, elapsed, raw_log })
 }
 
