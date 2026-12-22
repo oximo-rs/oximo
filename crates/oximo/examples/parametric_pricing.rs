@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Re-bind `p1` to the current price
         p1.set_param_value(price).unwrap();
 
-        let result = Highs.solve(&m, &HighsOptions::default())?;
+        let result = m.solve(&HighsOptions::default())?;
         assert_eq!(result.termination, TerminationStatus::Optimal);
 
         let x1v = result.value_of(x1)?.unwrap_or(0.0);

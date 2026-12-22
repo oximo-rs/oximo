@@ -119,12 +119,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .time_limit(std::time::Duration::from_secs(60))
             .solver(GamsSolverConfig::Cplex(GamsCplexOptions::default()))
             .verbose(true);
-        let mut solver = Gams::new();
-        solver.solve(&m, &opts)?
+        m.solve(&opts)?
     };
 
     #[cfg(all(feature = "highs", not(feature = "gams")))]
-    let result = Highs.solve(&m, &HighsOptions::default().verbose(true))?;
+    let result = m.solve(&HighsOptions::default().verbose(true))?;
 
     println!("Status : {:?}", result.termination);
     if let Some(obj) = result.objective() {

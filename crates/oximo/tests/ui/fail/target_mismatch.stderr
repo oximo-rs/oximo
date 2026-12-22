@@ -20,7 +20,7 @@ help: the following other types implement trait `SolverHandle`
    | impl oximo_core::target::SolverHandle for ClarabelPersistent {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ClarabelPersistent`
    = note: required for `Highs` to implement `Covers<Clarabel, Handle>`
-note: required by a bound in `solve`
+note: required by a bound in `oximo::Solver::solve`
   --> $WORKSPACE/crates/oximo-solver/src/solver.rs
    |
    | pub trait Solver {

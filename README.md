@@ -39,8 +39,7 @@ constraint!(m, meet[t in 0..3],
     sum!(production[p, t] for p in 0..2) >= demand[t]);
 objective!(m, Min, sum!(production[p, t] for p in 0..2, t in 0..3));
 
-let mut solver = Highs;
-let result = solver.solve(&m, &HighsOptions::default())?;
+let result = m.solve(&HighsOptions::default())?;
 println!("objective = {:?}", result.objective());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

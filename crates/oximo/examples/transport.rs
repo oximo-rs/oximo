@@ -24,8 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     constraint!(m, c3, x <= y + 2.0);
     objective!(m, Max, 3.0 * x + 4.0 * y);
 
-    let mut solver = Highs;
-    let result = solver.solve(&m, &HighsOptions::default().verbose(true))?;
+    let result = m.solve(&HighsOptions::default().verbose(true))?;
 
     print!("{}", result.report(&m)?);
     Ok(())

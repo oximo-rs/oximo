@@ -29,17 +29,12 @@
 
 #[cfg(any(feature = "gams", feature = "gurobi"))]
 mod model {
-    use oximo::core::target::Covers;
     use oximo::core::target::bundles::{AffineObjective, AffineRows, Integers, NonlinearRows};
     use oximo::prelude::*;
 
-    fn solve_and_report<S, I>(
-        label: &str,
-        mut solver: S,
-        opts: &S::Options,
-    ) -> Result<(), Box<dyn std::error::Error>>
+    fn solve_and_report<S>(label: &str, opts: &S::Options) -> Result<(), Box<dyn std::error::Error>>
     where
-        S: Solver + AffineRows + NonlinearRows + Integers + AffineObjective + Covers<S, I>,
+        S: DefaultBackend + AffineRows + NonlinearRows + Integers + AffineObjective,
     {
         let m = Model::<S>::new("procsel");
 
@@ -72,7 +67,7 @@ mod model {
             11.0 * c1 - 3.5 * y1 - y2 - 1.5 * y3 - b2 - 1.2 * b3 - 1.8 * (a2 + a3) - 7.0 * bp
         );
 
-        let result = solver.solve(&m, opts)?;
+        let result = m.solve(opts)?;
 
         if let Some(obj) = result.objective() {
             println!("--- {label} ---");
@@ -124,7 +119,7 @@ mod model {
             .time_limit(Duration::from_secs(120))
             .solver(GamsSolverConfig::Baron(GamsBaronOptions::default().eps_r(1e-4)))
             .verbose(true);
-        solve_and_report("GAMS + BARON", Gams::new(), &opts)
+        solve_and_report::<Gams>("GAMS + BARON", &opts)
     }
 
     #[cfg(feature = "gurobi")]
@@ -133,7 +128,7 @@ mod model {
         use std::time::Duration;
 
         let opts = GurobiOptions::default().time_limit(Duration::from_secs(120));
-        solve_and_report("Gurobi", Gurobi, &opts)
+        solve_and_report::<Gurobi>("Gurobi", &opts)
     }
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {

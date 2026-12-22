@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     indicator_constraint!(model, shutdown, enabled == 0 => production == 0.0);
     objective!(model, Max, production - 2.0 * enabled);
 
-    let result = Gurobi.solve(&model, &GurobiOptions::default())?;
+    let result = model.solve(&GurobiOptions::default())?;
     println!("enabled = {}", result.value_of(enabled)?.unwrap_or_default());
     println!("production = {}", result.value_of(production)?.unwrap_or_default());
     Ok(())
