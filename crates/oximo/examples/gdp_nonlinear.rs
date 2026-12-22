@@ -25,7 +25,7 @@ use oximo::prelude::*;
 use oximo::{ScipOptions, solvers::Scip};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::untyped("nonlinear choices");
+    let model = Model::<Scip>::new("nonlinear choices");
 
     variable!(model, 0.0 <= x <= 3.0);
     variable!(model, 0.0 <= cost <= 0.25);
@@ -42,8 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     disjunction!(model, operating_mode, [low, high]);
     objective!(model, Max, x - cost);
 
-    let result =
-        Scip::default().with_gdp(BigM::default()).solve(&model, &ScipOptions::default())?;
+    let result = model.with_gdp(BigM::default()).solve(&ScipOptions::default())?;
 
     println!("termination: {:?}", result.termination);
     println!("objective: {:?}", result.objective());

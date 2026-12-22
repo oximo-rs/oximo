@@ -36,7 +36,7 @@ use oximo::prelude::*;
 use oximo::{ScipOptions, solvers::Scip};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let model = Model::untyped("shifted nonlinear Hull");
+    let model = Model::<Scip>::new("shifted nonlinear Hull");
 
     variable!(model, 1.0 <= flow <= 4.0);
     let active = disjunct!(model, active, |d| {
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let hull =
         GdpReformulationOptions::new(Hull::default()).with_hull_reference_coordinate(flow, 1.0);
-    let result = Scip::default().with_gdp(hull).solve(&model, &ScipOptions::default())?;
+    let result = model.with_gdp(hull).solve(&ScipOptions::default())?;
 
     println!(
         "termination: {:?}, flow: {:?}, active: {:?}",
