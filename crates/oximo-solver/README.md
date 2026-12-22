@@ -30,9 +30,26 @@ let result = Highs.solve(&m, &HighsOptions::default())?;
 println!("objective = {:?}", result.objective());
 ```
 
-Each backend has its own options type, so your editor only offers the
-settings that backend understands. The common ones (time limit, threads,
-verbosity) are shared; see [Universal options](#universal-options).
+A model typed for one backend can also be solved directly with
+`m.solve(&HighsOptions::default())`:
+
+```rust
+use oximo_core::prelude::*;
+use oximo_solver::{DefaultBackend, ModelSolveExt, SolverError, SolverResult};
+
+fn solve_twice<B: DefaultBackend>(
+    model: &Model<B>,
+    quick: &B::Options,
+    precise: &B::Options,
+) -> Result<SolverResult, SolverError> {
+    let first = model.solve(quick)?;
+    if first.has_solution() { Ok(first) } else { model.solve(precise) }
+}
+```
+
+Each call uses a new default solver. Call `solve` on the solver when it
+is configured, persistent, or not named by the model's type (untyped models and
+tuple targets).
 
 ### Typed and untyped models
 

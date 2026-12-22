@@ -25,6 +25,7 @@ pub use requirements::{
 };
 pub mod incremental;
 pub mod infeasibility;
+pub mod model_ext;
 pub mod options;
 pub mod persistent;
 pub mod prepare;
@@ -46,6 +47,7 @@ pub mod status;
 
 pub use incremental::{Snapshot, snapshot};
 pub use infeasibility::{Iis, IisReport, InfeasibilityDiagnosis, VarBoundKind, is_infeasible};
+pub use model_ext::{DefaultBackend, ModelSolveExt};
 pub use options::{HasUniversal, UniversalOptions, UniversalOptionsExt};
 pub use persistent::PersistentSolver;
 pub use result::{
