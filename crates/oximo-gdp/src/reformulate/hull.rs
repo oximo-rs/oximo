@@ -1769,23 +1769,7 @@ impl Compiler<'_> {
         settings: Hull,
         substitution: &mut Substitution,
     ) -> Result<PerspectiveRow, GdpError> {
-        let mut transformed = Linear::default();
-        transformed = transformed.add(substitution.guard.clone().scaled(terms.constant));
-
-        for &(v, c) in terms.coeffs.iter() {
-            if let Some(&copy) = substitution.copies.get(&v) {
-                transformed.terms.push((copy, c));
-                transformed = transformed.add(
-                    substitution
-                        .guard
-                        .clone()
-                        .scaled(c * substitution.references.get(&v).copied().unwrap_or(0.0)),
-                );
-            } else {
-                transformed.terms.push((v, c));
-            }
-        }
-
+        let mut transformed = lifted(substitution, terms);
         let mut parts = Vec::with_capacity(residual.len());
 
         for term in residual {
@@ -2097,13 +2081,7 @@ impl Compiler<'_> {
         diagnostic: (&SmolStr, BoundSide, f64),
     ) -> Result<Linear, GdpError> {
         let guard = &substitution.guard;
-        let transformed = transformed.get_or_insert_with(|| {
-            let mut transformed = guard.clone().scaled(terms.constant);
-            for &(v, c) in terms.coeffs.iter() {
-                transformed = transformed.add(lifted(substitution, v).scaled(c));
-            }
-            transformed
-        });
+        let transformed = transformed.get_or_insert_with(|| lifted(substitution, terms));
         checked_affine(
             &mut self.arena,
             transformed.clone().add(guard.clone().scaled(-bound)),
@@ -3212,10 +3190,22 @@ fn reference_expansion(
     Ok(expansion)
 }
 
-/// The unshifted copy `u = z + r*y` of a copied coordinate.
-fn lifted(substitution: &Substitution, v: VarId) -> Linear {
-    let reference = substitution.references.get(&v).copied().unwrap_or(0.0);
-    Linear::variable(substitution.copies[&v]).add(substitution.guard.clone().scaled(reference))
+/// `terms` with its constant on the guard and each copied coordinate replaced by
+/// its unshifted copy `z + r*y`.
+fn lifted(substitution: &Substitution, terms: &LinearTerms<'_>) -> Linear {
+    let mut shift = terms.constant;
+    let mut coordinates = Vec::with_capacity(terms.coeffs.len());
+    for &(v, c) in terms.coeffs.iter() {
+        if let Some(&copy) = substitution.copies.get(&v) {
+            shift += c * substitution.references.get(&v).copied().unwrap_or(0.0);
+            coordinates.push((copy, c));
+        } else {
+            coordinates.push((v, c));
+        }
+    }
+
+    let guard = substitution.guard.clone().scaled(shift);
+    guard.add(Linear { constant: 0.0, terms: coordinates })
 }
 
 impl Products {

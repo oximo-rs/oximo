@@ -53,6 +53,44 @@ fn distinct_coordinates(width: usize) -> (Model, GdpReformulationOptions) {
     (model, Hull::default().into())
 }
 
+/// Affine rows with `width` variables each, one of them two-sided per branch.
+fn dense(groups: usize, width: u32, reference: f64) -> (Model, GdpReformulationOptions) {
+    let model = Model::untyped("dense affine Hull rows");
+
+    let mut options = GdpReformulationOptions::new(Hull::default());
+    for group in 0..groups {
+        let x: Vec<_> = (0..width)
+            .map(|i| model.__var(format!("x{group}_{i}")).bounds(0.0, 4.0).build())
+            .collect();
+        let branches: Vec<_> = (0..2)
+            .map(|branch| {
+                let b = model.add_boolean(format!("b{group}_{branch}"));
+                for row in 0..4 {
+                    let body =
+                        x.iter().zip(0..).skip(1).fold(1.0 * x[0], |sum, (&xi, i)| {
+                            sum + f64::from(1 + (i + row) % 7) * xi
+                        });
+                    let bound = f64::from(width);
+                    let name = format!("r{row}");
+                    if row == 0 {
+                        b.context().add_constraint(name, body.eq(bound));
+                    } else {
+                        b.context().add_constraint(name, body.le(bound));
+                    }
+                }
+                b
+            })
+            .collect();
+
+        disjunction!(model, branches);
+        if reference != 0.0 {
+            options = options.with_hull_reference_coordinates(x.iter().map(|&xi| (xi, reference)));
+        }
+    }
+
+    (model, options)
+}
+
 fn shared(rows: usize) -> (Model, GdpReformulationOptions) {
     let model = Model::untyped("shared Hull DAG");
 
@@ -207,6 +245,8 @@ fn build_case(name: &str) -> (Model, GdpReformulationOptions) {
         "wide_1000" => tree(1, 1, 1000, false),
         "deep_500" => tree(1, 500, 2, false),
         "shared_1000" => shared(1000),
+        "dense_100x50" => dense(100, 50, 0.0),
+        "dense_reference_100x50" => dense(100, 50, 1.0),
         "inclusive_8" => inclusive(8),
         "inclusive_depth_6" => inclusive_depth(6),
         _ => {
@@ -280,6 +320,8 @@ fn hull(criterion: &mut Criterion) {
         "distinct_4000",
         "deep_500",
         "shared_1000",
+        "dense_100x50",
+        "dense_reference_100x50",
         "inclusive_8",
         "inclusive_depth_6",
         "nested_inclusive_100",
