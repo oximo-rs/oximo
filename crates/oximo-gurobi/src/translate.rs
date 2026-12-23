@@ -863,7 +863,18 @@ fn constraints_are_feasible(built: &Built) -> Result<bool, SolverError> {
     remove_definitions!(Nonlinear, get_nlconstrs);
     copy.set_objective(LinExpr::new(), ModelSense::Minimize).map_err(map_gurobi_err)?;
     copy.optimize().map_err(map_gurobi_err)?;
-    Ok(copy.get_attr(attr::SolCount).map_err(map_gurobi_err)? > 0)
+    if copy.get_attr(attr::SolCount).map_err(map_gurobi_err)? > 0 {
+        return Ok(true);
+    }
+    let termination = map_status(copy.get_attr(attr::Status).map_err(map_gurobi_err)?);
+    if termination.is_infeasible() {
+        return Ok(false);
+    }
+
+    Err(SolverError::Backend(format!(
+        "cannot compute an IIS: checking whether the constraints are feasible without the \
+         nonlinear objective stopped without a verdict ({termination:?})"
+    )))
 }
 
 /// Read the IIS membership attributes off a model on which `computeIIS` has already

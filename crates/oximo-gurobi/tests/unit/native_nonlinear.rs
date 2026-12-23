@@ -73,6 +73,37 @@ fn a_shared_subexpression_needs_one_column() {
 }
 
 #[test]
+fn iis_feasibility_check_names_the_limit_that_stopped_it() {
+    let model = Model::untyped("limited check");
+    variable!(model, -2.0 <= x <= -1.0);
+    objective!(model, Min, x.log());
+
+    let mut built = built(&model);
+    built.model.set_param(gurobi_rs::param::DualReductions, 0).unwrap();
+    built.model.optimize().unwrap();
+    assert_eq!(built.model.get_attr(attr::Status).unwrap(), gurobi_rs::Status::Infeasible);
+    assert!(constraints_are_feasible(&built).unwrap());
+
+    built.model.set_param(gurobi_rs::param::TimeLimit, 0.0).unwrap();
+    for error in [
+        constraints_are_feasible(&built).unwrap_err(),
+        compute_iis_resident(&mut built).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("(TimeLimit)"), "error = {error}");
+    }
+}
+
+#[test]
+fn iis_feasibility_check_reports_proven_infeasibility() {
+    let model = Model::untyped("infeasible check");
+    variable!(model, 1.0 <= x <= 2.0);
+    constraint!(model, impossible, x >= 3.0);
+    objective!(model, Min, x.log());
+
+    assert!(!constraints_are_feasible(&built(&model)).unwrap());
+}
+
+#[test]
 fn two_sided_rows_share_one_defined_column() {
     let model = Model::untyped("native range");
     variable!(model, 0.0 <= x <= 2.0);
