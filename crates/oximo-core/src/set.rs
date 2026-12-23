@@ -8,6 +8,7 @@ use hashbrown::hash_table::Entry;
 use num_traits::PrimInt;
 use rayon::prelude::*;
 use rustc_hash::FxHasher;
+use smallvec::SmallVec;
 use smol_str::SmolStr;
 
 // Note: I used `Box<[IndexKey]>` over:
@@ -1385,7 +1386,7 @@ impl SetData {
         let parts = coords
             .iter()
             .map(|&c| i64::try_from(c).ok().map(IndexKey::Int))
-            .collect::<Option<Box<[IndexKey]>>>()?;
+            .collect::<Option<SmallVec<[IndexKey; 4]>>>()?;
 
         self.position(IndexKeyRef::Tuple(&parts))
     }

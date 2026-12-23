@@ -215,7 +215,12 @@ fn get_at_out_of_range_coordinates_is_none_on_sparse_grids() {
     let s = &Set::from_ints([0, 2]) * &Set::range(0..2usize);
     variable!(m, x[(i, j) in s] >= 0.0);
     assert!(!x.is_dense());
-    assert!(x.get_at([2, 1]).is_some());
+    for (i, j) in [(0, 0), (0, 1), (2, 0), (2, 1)] {
+        let via_key = x[(i, j)];
+        assert_eq!(via_key.var_id(), x.at([i, j]).var_id());
+        assert_eq!(via_key.var_id(), x[[i, j]].var_id());
+        assert_eq!(via_key.var_id(), x.get_at([i, j]).unwrap().var_id());
+    }
     assert!(x.get_at([1, 0]).is_none());
     assert!(x.get_at([usize::MAX, 0]).is_none());
     assert!(x.get_at([usize::MAX]).is_none());
