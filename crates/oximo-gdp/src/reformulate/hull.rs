@@ -2760,7 +2760,7 @@ impl Compiler<'_> {
             let mut rows = Vec::new();
             for (j, &b) in branches.iter().enumerate() {
                 if mask & (1 << j) != 0 {
-                    selected_sums[j] = selected_sums[j].clone().add(guard.clone());
+                    selected_sums[j].terms.push((weight, 1.0));
                     self.plan.record_row_expansions(blocks[b.index()].len())?;
                     rows.extend(blocks[b.index()].iter().cloned());
                 } else {
