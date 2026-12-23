@@ -706,11 +706,7 @@ pub(crate) fn run(
             let mut factory = backend;
             let mut solve =
                 |qp: &QpProblem| solve_qp_active_set(qp, &qp_opts, &engine, &mut factory);
-            if presolve {
-                solve_with_presolve(&problem.qp, solve)
-            } else {
-                solve(&problem.qp)
-            }
+            if presolve { solve_with_presolve(&problem.qp, solve) } else { solve(&problem.qp) }
         }
         Route::Socp => run_socp(problem, &qp_opts, presolve, warm),
         Route::Nlp => unreachable!("NLP route passed to convex runner"),
