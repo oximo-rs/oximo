@@ -1,6 +1,9 @@
 use oximo_core::prelude::*;
-use oximo_core::{FunctionRepresentationRef, ModelId, ScalarFunctionData, SemanticFunction};
-use oximo_expr::{ExprId, ExprIdRemap};
+use oximo_core::{
+    FunctionRepresentationRef, FunctionValue, IndicatorFunctionData, IndicatorSet, ModelId,
+    ScalarFunctionData, SemanticFunction, SetValue, SymmetricAffineData, VectorAffineData,
+};
+use oximo_expr::{ExprId, ExprIdRemap, ExprNode, extract_linear};
 
 struct MustNotLower<'a>(Expr<'a, Affine>);
 
@@ -179,4 +182,104 @@ fn indicators_preserve_the_declared_function_and_check_its_ownership() {
     let function =
         record.pair.function.downcast_ref::<oximo_core::IndicatorFunctionData>().unwrap();
     assert!(function.consequent.downcast_ref::<ScalarView>().is_some());
+}
+
+/// Model calls made while a sum is still being built.
+#[derive(Clone, Copy, Debug)]
+enum Beside {
+    Algebraic,
+    Indicator,
+    IndicatorRange,
+    ParamValue,
+    SocUpdate,
+    PsdUpdate,
+    SocPair,
+    PsdPair,
+    IndicatorPair,
+}
+
+#[test]
+fn sums_grow_in_place_beside_other_model_calls() {
+    for beside in [
+        Beside::Algebraic,
+        Beside::Indicator,
+        Beside::IndicatorRange,
+        Beside::ParamValue,
+        Beside::SocUpdate,
+        Beside::PsdUpdate,
+        Beside::SocPair,
+        Beside::PsdPair,
+        Beside::IndicatorPair,
+    ] {
+        let model = Model::untyped("accumulate");
+        variable!(model, x[i in 0..200]);
+        variable!(model, on, Binary);
+        param!(model, p = 2.0);
+        let soc = model.add_soc_constraint("soc", [x[0]], x[1]);
+        let psd =
+            model.add_psd_constraint("psd", SymmetricMatrix::from_upper_triangle(1, [x[0] + 1.0]));
+
+        let mut sum = 1.0 * x[0];
+        for i in 1..200 {
+            match beside {
+                Beside::Algebraic => {
+                    constraint!(model, x[i] <= 4.0);
+                }
+                Beside::Indicator => {
+                    indicator_constraint!(model, on == 1 => x[i] + x[0] <= 4.0);
+                }
+                Beside::IndicatorRange => {
+                    indicator_constraint!(model, on == 1 => 1.0 <= x[i] + x[0] <= 4.0);
+                }
+                Beside::ParamValue => {
+                    assert_eq!(model.param_value(p.param_id().unwrap()), 2.0);
+                    assert_eq!(model.param_value_of(p).unwrap(), Some(2.0));
+                }
+                Beside::SocUpdate => {
+                    let components = vec![x[i].id(), (x[i] + 1.0).id()].into();
+                    let function = VectorAffineData { model_id: model.id(), components };
+                    model.set_constraint_function(soc, function).unwrap();
+                }
+                Beside::PsdUpdate => {
+                    let matrix = SymmetricMatrix::from_upper_triangle(1, [(x[i] + 1.0).id()]);
+                    let function = SymmetricAffineData { model_id: model.id(), matrix };
+                    model.set_constraint_function(psd, function).unwrap();
+                }
+                Beside::SocPair => {
+                    let components = vec![x[i].id(), (x[i] + 1.0).id()].into();
+                    let function = VectorAffineData { model_id: model.id(), components };
+                    let set = SecondOrderCone { dimension: 2 };
+                    model.add_constraint(format!("soc{i}"), Constraint::new(function, set));
+                }
+                Beside::PsdPair => {
+                    let matrix = SymmetricMatrix::from_upper_triangle(1, [(x[i] + 1.0).id()]);
+                    let function = SymmetricAffineData { model_id: model.id(), matrix };
+                    let set = PositiveSemidefiniteCone { side_dimension: 1 };
+                    model.add_constraint(format!("psd{i}"), Constraint::new(function, set));
+                }
+                Beside::IndicatorPair => {
+                    let function = IndicatorFunctionData {
+                        model_id: model.id(),
+                        trigger: on.var_id().unwrap(),
+                        consequent: FunctionValue::new(ScalarFunctionData::from_expression(x[i])),
+                    };
+                    let set = IndicatorSet {
+                        active_value: true,
+                        consequent: SetValue::new(LessThan(4.0)),
+                    };
+                    model.add_constraint(format!("on{i}"), Constraint::new(function, set));
+                }
+            }
+
+            sum = sum + 3.0 * x[i];
+        }
+
+        objective!(model, Min, sum);
+        let arena = model.arena();
+        let terms = extract_linear(&arena, model.objective().as_ref().unwrap().expr).unwrap();
+        assert_eq!(terms.coeffs.len(), 200);
+
+        let sums = arena.nodes().iter().filter(|node| matches!(node, ExprNode::Add(_))).count();
+        assert_eq!(sums, 1, "{beside:?}");
+    }
 }

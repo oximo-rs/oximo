@@ -246,10 +246,6 @@ impl ModelCore {
     }
 
     /// Validate an erased pair and register its native view with its original semantics.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "ownership preflight and shape-specific registration form one atomic boundary"
-    )]
     pub(super) fn register_semantic_pair(
         &self,
         name: SmolStr,
@@ -257,12 +253,7 @@ impl ModelCore {
     ) -> SemanticConstraintId {
         assert_eq!(pair.function.model_id(), self.id(), "function belongs to a different model");
 
-        {
-            let arena = self.arena.borrow();
-            pair.function.visit_expressions(&mut |id| {
-                assert!(id.index() < arena.len(), "function contains an invalid expression ID");
-            });
-        }
+        self.assert_function_roots(&pair.function);
 
         if let Some((lower, upper)) = pair.set.scalar_bounds() {
             validate_bounds(lower, upper);
@@ -282,14 +273,7 @@ impl ModelCore {
             NativeConstraintRef::Soc { components, dimension, kind } => {
                 crate::soc::assert_soc_dimension(kind, dimension);
                 assert_eq!(components.len(), dimension, "SOC dimension mismatch");
-                {
-                    let arena = self.arena.borrow();
-                    assert!(
-                        components.iter().all(|&root| oximo_expr::classify(&arena, root)
-                            == oximo_expr::ExprClass::Linear),
-                        "SOC components must be affine"
-                    );
-                }
+                assert!(self.all_affine(components), "SOC components must be affine");
                 assert!(
                     !self.soc_names().contains_key(&name),
                     "SOC name {name:?} already registered"
@@ -308,17 +292,7 @@ impl ModelCore {
             }
             NativeConstraintRef::Psd { matrix, dimension } => {
                 assert_eq!(matrix.side_dimension(), dimension, "PSD cone dimension mismatch");
-                {
-                    let arena = self.arena.borrow();
-                    assert!(
-                        matrix
-                            .upper_triangle()
-                            .iter()
-                            .all(|&root| oximo_expr::classify(&arena, root)
-                                == oximo_expr::ExprClass::Linear),
-                        "PSD components must be affine"
-                    );
-                }
+                assert!(self.all_affine(matrix.upper_triangle()), "PSD components must be affine");
                 assert!(
                     !self.psd_names().contains_key(&name),
                     "PSD name {name:?} already registered"
@@ -808,7 +782,7 @@ impl ModelCore {
         function: impl crate::Function<Owned = F>,
     ) -> Result<(), crate::ConstraintUpdateError> {
         self.ensure_model_id(handle.model_id())?;
-        let function = function.semantic_data();
+        let function = crate::FunctionValue::new(function.semantic_data());
         self.ensure_model_id(function.model_id())?;
         self.assert_function_roots(&function);
 
@@ -820,7 +794,7 @@ impl ModelCore {
             "handle signature mismatch"
         );
 
-        record.pair.function = crate::FunctionValue::new(function);
+        record.pair.function = function;
 
         match (handle.id(), record.pair.native_constraint()) {
             (
@@ -838,11 +812,7 @@ impl ModelCore {
                 Some(NativeConstraintRef::Soc { components, dimension, .. }),
             ) => {
                 check_dimension(dimension, components.len())?;
-                assert!(
-                    components.iter().all(|&root| oximo_expr::classify(&self.arena.borrow(), root)
-                        == oximo_expr::ExprClass::Linear),
-                    "SOC function must be affine"
-                );
+                assert!(self.all_affine(components), "SOC function must be affine");
                 let mut rows = self.soc_constraints.borrow_mut();
                 // The typed handle fixes the set, so the cone kind is unchanged.
                 rows[id.index()].set_components(record.pair.function.soc_components(components));
@@ -852,14 +822,7 @@ impl ModelCore {
                 Some(NativeConstraintRef::Psd { matrix, dimension }),
             ) => {
                 check_dimension(dimension, matrix.side_dimension())?;
-                assert!(
-                    matrix
-                        .upper_triangle()
-                        .iter()
-                        .all(|&root| oximo_expr::classify(&self.arena.borrow(), root)
-                            == oximo_expr::ExprClass::Linear),
-                    "PSD function must be affine"
-                );
+                assert!(self.all_affine(matrix.upper_triangle()), "PSD function must be affine");
                 self.psd_constraints.borrow_mut()[id.index()].matrix = matrix.clone();
             }
             (
@@ -923,10 +886,7 @@ impl ModelCore {
         );
         assert_eq!(consequent.model_id(), self.id(), "foreign indicator consequent");
         let lhs = scalar_root(consequent).expect("indicator consequent must be scalar");
-        assert!(
-            oximo_expr::classify(&self.arena.borrow(), lhs) == oximo_expr::ExprClass::Linear,
-            "indicator consequent must be affine"
-        );
+        assert!(self.all_affine(&[lhs]), "indicator consequent must be affine");
         lhs
     }
 
@@ -1021,11 +981,28 @@ fn check_dimension(expected: usize, actual: usize) -> Result<(), crate::Constrai
 }
 
 impl ModelCore {
-    /// Check that every expression root referenced by the function exists in this arena.
-    fn assert_function_roots(&self, function: &impl crate::SemanticFunction) {
-        let arena = self.arena.borrow();
-        function.visit_expressions(&mut |id| {
-            assert!(id.index() < arena.len(), "invalid expression ID");
-        });
+    /// Check that every expression root referenced by the function exists in this arena,
+    /// and publish it.
+    fn assert_function_roots(&self, function: &crate::FunctionValue) {
+        let mut roots = smallvec::SmallVec::<[oximo_expr::ExprId; 4]>::new();
+        function.visit_expressions(&mut |id| roots.push(id));
+
+        let known = {
+            let arena = self.arena.borrow_mut();
+            let known = roots.iter().all(|id| id.index() < arena.len());
+            if known {
+                roots.iter().for_each(|&id| arena.seal(id));
+            }
+            known
+        };
+        assert!(known, "function contains an invalid expression ID");
+    }
+
+    /// Whether every published root is affine.
+    pub(super) fn all_affine(&self, roots: &[oximo_expr::ExprId]) -> bool {
+        let arena = self.arena.borrow_mut();
+        roots
+            .iter()
+            .all(|&root| oximo_expr::classify(&arena, root) == oximo_expr::ExprClass::Linear)
     }
 }

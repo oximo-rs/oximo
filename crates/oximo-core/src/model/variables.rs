@@ -594,7 +594,8 @@ impl ModelCore {
     ///
     /// Panics if `id` does not belong to a parameter registered on this model.
     pub fn param_value(&self, id: ParamId) -> f64 {
-        self.arena.borrow().param_value(id)
+        let value = self.arena.borrow_mut().try_param_value(id);
+        value.expect("unknown parameter ID")
     }
 
     /// Current value of the parameter referenced by handle `p`. Returns

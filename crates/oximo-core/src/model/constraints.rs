@@ -1424,7 +1424,7 @@ impl ModelCore {
     ) -> IndicatorConstraintId {
         let (lower, upper) = bounds;
         validate_bounds(lower, upper);
-        let class = classify(&self.arena.borrow(), lhs);
+        let class = classify(&self.arena.borrow_mut(), lhs);
         assert!(class == ExprClass::Linear, "indicator consequent must be affine, got {class:?}");
         let mut names = self.indicator_names_mut();
         assert!(
@@ -1497,10 +1497,7 @@ impl ModelCore {
         upper: f64,
     ) -> PendingIndicator {
         validate_bounds(lower, upper);
-        assert!(
-            classify(&self.arena.borrow(), lhs) == ExprClass::Linear,
-            "indicator consequent must be affine"
-        );
+        assert!(self.all_affine(&[lhs]), "indicator consequent must be affine");
         PendingIndicator {
             alternative: false,
             name,
