@@ -47,7 +47,8 @@ pub use options::{
 pub use reader::{read_nl, read_nl_file};
 
 use oximo_core::ModelCore;
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::error::IoError;
@@ -174,14 +175,21 @@ pub fn to_nl_string_with(model: &ModelCore, opts: &WriteOptions) -> Result<Strin
 /// Returns [`IoError`] on I/O failure or model-content errors.
 pub fn write_nl_files(model: &ModelCore, stub: &Path, opts: &WriteOptions) -> Result<(), IoError> {
     model.ensure_gdp_reformulated().map_err(|_| IoError::UnreformulatedGdp)?;
-    let nl_path = stub.with_extension("nl");
-    {
-        let mut f = std::fs::File::create(&nl_path)?;
-        write_nl_with(model, &mut f, opts)?;
-    }
+    write_file(&stub.with_extension("nl"), |f| write_nl_with(model, f, opts))?;
     if opts.aux_files {
         write_aux_files(model, stub, opts.nonfinite_strings)?;
     }
+    Ok(())
+}
+
+/// Create `path` and write it through a buffer, reporting errors from the final flush.
+fn write_file(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), IoError>,
+) -> Result<(), IoError> {
+    let mut f = BufWriter::new(File::create(path)?);
+    write(&mut f)?;
+    f.flush()?;
     Ok(())
 }
 
@@ -203,9 +211,7 @@ fn write_aux_files(model: &ModelCore, stub: &Path, nonfinite_strings: bool) -> R
     )?;
     let perm = permute::Permutation::build(&vars, &analysis);
 
-    let row_path = stub.with_extension("row");
-    {
-        let mut f = std::fs::File::create(&row_path)?;
+    write_file(&stub.with_extension("row"), |f| {
         for &orig in &perm.con_order {
             writeln!(f, "{}", constraints[orig].name)?;
         }
@@ -215,13 +221,12 @@ fn write_aux_files(model: &ModelCore, stub: &Path, nonfinite_strings: bool) -> R
         if objective.is_some() {
             writeln!(f, "{}", model.name)?;
         }
-    }
-    let col_path = stub.with_extension("col");
-    {
-        let mut f = std::fs::File::create(&col_path)?;
+        Ok(())
+    })?;
+    write_file(&stub.with_extension("col"), |f| {
         for &vid in &perm.var_order {
             writeln!(f, "{}", vars[vid.index()].name)?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }

@@ -162,6 +162,34 @@ fn aux_files_sidecar() {
 }
 
 #[test]
+fn files_larger_than_the_write_buffer_are_complete() {
+    let m = Model::untyped("large");
+    variable!(m, x[i in 0..2000] >= 0.0);
+    constraint!(m, cap[i in 0..2000], 2.0 * x[i] <= 4.0);
+    objective!(m, Min, sum!(x[i] for i in 0..2000));
+
+    let dir = TempDir::new().expect("tempdir");
+    let stub = dir.path().join("large");
+    for mut opts in [WriteOptions::ascii_lean(), WriteOptions::binary()] {
+        opts.aux_files = true;
+        write_nl_files(&m, &stub, &opts).expect("files");
+
+        let mut expected = Vec::new();
+        write_nl_with(&m, &mut expected, &opts).expect("write");
+        assert!(expected.len() > 16 * 1024);
+        assert!(std::fs::read(stub.with_extension("nl")).expect("nl") == expected);
+
+        let row = std::fs::read_to_string(stub.with_extension("row")).expect("row");
+        assert_eq!(row.lines().count(), 2001);
+        assert!(row.ends_with("cap[1999]\nlarge\n"));
+
+        let col = std::fs::read_to_string(stub.with_extension("col")).expect("col");
+        assert_eq!(col.lines().count(), 2000);
+        assert!(col.ends_with("x[1999]\n"));
+    }
+}
+
+#[test]
 fn f_segment_hook() {
     let m = simple_lp();
     let mut opts = WriteOptions::ascii_lean();
