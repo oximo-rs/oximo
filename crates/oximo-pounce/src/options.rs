@@ -367,6 +367,8 @@ impl PounceOptions {
         (bool, objective_noise_wolfe, "objective_noise_wolfe"),
         (bool, solve_quality_audit, "solve_quality_audit"),
         (bool, square_system_recovery, "square_system_recovery"),
+        (str, hessian_diagonal_scaling, "hessian_diagonal_scaling"),
+        (num, hessian_diagonal_scaling_span, "hessian_diagonal_scaling_span"),
         (num, acceptable_progress_kappa, "acceptable_progress_kappa"),
         (num, dual_inf_scale_kappa, "dual_inf_scale_kappa"),
         (num, feral_inertia_pivot_floor, "feral_inertia_pivot_floor"),
@@ -401,6 +403,7 @@ impl PounceOptions {
         (bool, qp_equilibrate, "qp_equilibrate"),
         (bool, qp_crossover, "qp_crossover"),
         (int, qp_gondzio_corr, "qp_gondzio_corr"),
+        (str, qp_kkt_col_elim, "qp_kkt_col_elim"),
         (str, qp_certificate, "qp_certificate"),
         (bool, feral_infeasibility_scaling_retry, "feral_infeasibility_scaling_retry"),
         // Active-set QP tuning shared by direct QP and NLP-SQP routes.

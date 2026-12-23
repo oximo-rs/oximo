@@ -1289,3 +1289,110 @@ fn persistent_handle_solves_model_typed_for_pounce() {
     let result = solver.solve(&m, &PounceOptions::default()).unwrap();
     assert_close(result.objective().unwrap(), 0.0, 1e-6, "objective");
 }
+
+#[test]
+fn unbounded_direction_needs_a_feasible_point() {
+    for (total, expected) in
+        [(2.0, TerminationStatus::Infeasible), (1.0, TerminationStatus::Unbounded)]
+    {
+        let model = Model::untyped("free improving column");
+        variable!(model, x >= 0.0);
+        variable!(model, y >= 0.0);
+        variable!(model, z >= 0.0);
+        variable!(model, w >= 0.0);
+        constraint!(model, xy, x + y <= 1.0);
+        constraint!(model, yz, y + z <= 1.0);
+        constraint!(model, xz, x + z <= 1.0);
+        constraint!(model, sum, x + y + z >= total);
+        objective!(model, Max, w);
+
+        for selection in [
+            PounceSolverSelection::QpIpm,
+            PounceSolverSelection::QpActiveSet,
+            PounceSolverSelection::Socp,
+        ] {
+            let options = PounceOptions::default().solver_selection(selection);
+            let cold = Pounce.solve(&model, &options).unwrap();
+            assert_eq!(cold.termination, expected, "{selection:?}, total >= {total}");
+            let resident = Pounce.persistent().solve(&model, &options).unwrap();
+            assert_eq!(resident.termination, expected, "persistent {selection:?}, {total}");
+        }
+    }
+}
+
+#[test]
+fn unbounded_direction_needs_a_point_inside_the_cone() {
+    // `|(x, y)| <= t` with `x, y >= 1` needs `t >= sqrt(2)`.
+    for (radius, expected) in
+        [(1.2, TerminationStatus::Infeasible), (2.0, TerminationStatus::Unbounded)]
+    {
+        let model = Model::untyped("free improving column with a cone");
+        variable!(model, x >= 1.0);
+        variable!(model, y >= 1.0);
+        variable!(model, 0.0 <= t <= radius);
+        variable!(model, w >= 0.0);
+        soc_constraint!(model, cone, [x, y] <= t);
+        objective!(model, Max, w);
+
+        let options = PounceOptions::default();
+        assert_eq!(Pounce.solve(&model, &options).unwrap().termination, expected, "t <= {radius}");
+        let resident = Pounce.persistent().solve(&model, &options).unwrap();
+        assert_eq!(resident.termination, expected, "persistent, t <= {radius}");
+    }
+}
+
+#[test]
+fn interchangeable_columns_solve_to_a_vertex() {
+    let m = Model::untyped("identical columns");
+    variable!(m, 0.0 <= a <= 1.0);
+    variable!(m, 0.0 <= b <= 1.0);
+    variable!(m, 0.0 <= c <= 1.0);
+    constraint!(m, cover, a + b + c >= 1.0);
+    objective!(m, Min, a + b + c);
+
+    for options in [
+        PounceOptions::default().solver_selection(PounceSolverSelection::QpIpm).qp_crossover(true),
+        PounceOptions::default().solver_selection(PounceSolverSelection::QpActiveSet),
+    ] {
+        let result = Pounce.solve(&m, &options).unwrap();
+        assert_close(result.objective().unwrap(), 1.0, 1e-7, "objective");
+        let mut point = [a, b, c].map(|v| result.value_of(v).unwrap().unwrap());
+        point.sort_by(f64::total_cmp);
+        for (got, want) in point.into_iter().zip([0.0, 0.0, 1.0]) {
+            assert_close(got, want, 1e-7, "vertex coordinate");
+        }
+    }
+}
+
+#[test]
+fn hessian_diagonal_scaling_options_are_validated() {
+    let m = Model::untyped("hessian_diagonal_scaling");
+    variable!(m, -5.0 <= x <= 5.0);
+    objective!(m, Min, (x - 2.0).powi(2));
+
+    let nlp = || PounceOptions::default().solver_selection(PounceSolverSelection::Nlp);
+    for mode in ["auto", "no"] {
+        let options = nlp().hessian_diagonal_scaling(mode).hessian_diagonal_scaling_span(1e6);
+        let result = Pounce.solve(&m, &options).unwrap();
+        assert_close(result.value_of(x).unwrap().unwrap(), 2.0, 1e-6, mode);
+    }
+    assert!(Pounce.solve(&m, &nlp().hessian_diagonal_scaling("always")).is_err());
+    assert!(Pounce.solve(&m, &nlp().hessian_diagonal_scaling_span(0.5)).is_err());
+}
+
+#[test]
+fn limited_memory_escapes_a_saddle_using_the_exact_hessian() {
+    let m = Model::untyped("symmetric saddle");
+    variable!(m, 0.0 <= x <= 4.0, initial = 0.0);
+    variable!(m, 0.0 <= y <= 4.0, initial = 0.0);
+    constraint!(m, sum, x + y == 2.0);
+    objective!(m, Min, x * y);
+
+    let options = PounceOptions::default()
+        .solver_selection(PounceSolverSelection::Nlp)
+        .set("hessian_approximation", "limited-memory");
+    let cold = Pounce.solve(&m, &options).unwrap();
+    assert_close(cold.objective().unwrap(), 0.0, 1e-6, "objective");
+    let resident = Pounce.persistent().solve(&m, &options).unwrap();
+    assert_close(resident.objective().unwrap(), 0.0, 1e-6, "persistent objective");
+}

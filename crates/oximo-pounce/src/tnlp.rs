@@ -690,6 +690,11 @@ impl<O: DerivativeOracle> TNLP for OximoTnlp<O> {
         true
     }
 
+    /// Exact Hessians come from the model's algebra.
+    fn hessian_from_algebra(&self) -> bool {
+        self.search_curvature.is_none() && self.oracle.borrow().has_exact_hessian()
+    }
+
     fn finalize_solution(&mut self, sol: Solution<'_>, _ip_data: &IpoptData, _ip_cq: &IpoptCq) {
         let reduced = sol.z_l.iter().zip(sol.z_u).map(|(&zl, &zu)| zl - zu).collect::<Vec<f64>>();
         self.captured = Some(Captured {

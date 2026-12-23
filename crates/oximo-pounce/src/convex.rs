@@ -11,6 +11,11 @@ use oximo_expr::LinearTerms;
 use oximo_solver::prepare::LoweringContext;
 use oximo_solver::{DualStatus, SolverError, SolverResult, TerminationStatus};
 use pounce_rs::IpoptApplication;
+use pounce_rs::convex::pounce_convex::KktColElim;
+use pounce_rs::convex::pounce_convex::pipeline::{feasibility_options, solve_presolved};
+use pounce_rs::convex::pounce_convex::presolve::{
+    PresolveOutcome, confirm_unbounded, presolve_conic, solve_with_presolve,
+};
 use pounce_rs::convex::{
     ActiveSetOverrides, ConeSpec, ConvexPresolveSession, QpOptions, QpProblem, QpSolution,
     QpStatus, QpWarmStart, Triplet, solve_qp_active_set, solve_qp_ipm, solve_qp_ipm_warm,
@@ -687,14 +692,13 @@ pub(crate) fn run(
     let presolve = presolve_enabled(opts);
     match route {
         Route::QpIpm => {
-            let solve = |qp: &QpProblem| match warm {
+            let qp = &problem.qp;
+            match warm {
                 Some(w) if same_warm_shape(qp, w) => solve_qp_ipm_warm(qp, &qp_opts, w, backend),
+                None if presolve => {
+                    solve_presolved(qp, &qp_opts, |qp, opts| solve_qp_ipm(qp, opts, backend)).0
+                }
                 _ => solve_qp_ipm(qp, &qp_opts, backend),
-            };
-            if presolve && warm.is_none() {
-                solve_with_presolve(&problem.qp, &qp_opts, solve)
-            } else {
-                solve(&problem.qp)
             }
         }
         Route::QpActiveSet => {
@@ -703,7 +707,7 @@ pub(crate) fn run(
             let mut solve =
                 |qp: &QpProblem| solve_qp_active_set(qp, &qp_opts, &engine, &mut factory);
             if presolve {
-                solve_with_presolve(&problem.qp, &qp_opts, solve)
+                solve_with_presolve(&problem.qp, solve)
             } else {
                 solve(&problem.qp)
             }
@@ -728,7 +732,6 @@ fn run_socp(
     if !presolve {
         return solve_socp_ipm(&problem.qp, &problem.cones, opts, backend);
     }
-    use pounce_rs::convex::pounce_convex::presolve::{PresolveOutcome, presolve_conic};
     match presolve_conic(&problem.qp, &problem.cones) {
         PresolveOutcome::Reduced(ps) => {
             let reduced_cones = ps.reduced_cones(&problem.cones);
@@ -736,7 +739,22 @@ fn run_socp(
             ps.postsolve(&reduced)
         }
         PresolveOutcome::Infeasible(_) => empty_solution(&problem.qp, QpStatus::PrimalInfeasible),
-        PresolveOutcome::Unbounded => empty_solution(&problem.qp, QpStatus::DualInfeasible),
+        PresolveOutcome::Unbounded => {
+            confirm_unbounded(
+                &problem.qp,
+                |twin| presolve_conic(twin, &problem.cones),
+                |qp, reduction| {
+                    let opts = feasibility_options(opts, opts.time_limit);
+                    match reduction {
+                        Some(ps) => {
+                            solve_socp_ipm(qp, &ps.reduced_cones(&problem.cones), &opts, backend)
+                        }
+                        None => solve_socp_ipm(qp, &problem.cones, &opts, backend),
+                    }
+                },
+            )
+            .sol
+        }
     }
 }
 
@@ -912,6 +930,13 @@ pub(crate) fn qp_options(opts: &PounceOptions) -> QpOptions {
     if let Some(value) = int_value(opts, "qp_gondzio_corr") {
         out.gondzio_max_corr = usize::try_from(value).unwrap_or(0);
     }
+    if let Some(value) = str_value(opts, "qp_kkt_col_elim") {
+        out.kkt_col_elim = match value.to_ascii_lowercase().as_str() {
+            "yes" => KktColElim::Yes,
+            "no" => KktColElim::No,
+            _ => KktColElim::Auto,
+        };
+    }
     out.time_limit = opts.universal.time_limit;
     out.collect_iterates = opts.universal.verbose == Some(true);
     out
@@ -939,26 +964,6 @@ fn active_set_options(opts: &PounceOptions) -> ActiveSetOverrides {
         .and_then(|v| u32::try_from(v).ok()),
         certify_second_order: bool_value(opts, "sqp_qp_certify_second_order"),
         schur_stable_indefinite: bool_value(opts, "sqp_qp_schur_stable_indefinite"),
-    }
-}
-
-// TODO: return to `pounce_convex::presolve::solve_with_presolve` when pounce-rs v0.24 releases
-
-/// Presolve, solve the reduced QP, and postsolve.
-///
-/// Unlike POUNCE's `solve_with_presolve`, this skips the LP fold when `qp_crossover` is on,
-/// so crossover returns a vertex instead of a class average (POUNCE gh#1395).
-fn solve_with_presolve<S>(qp: &QpProblem, qp_opts: &QpOptions, solve: S) -> QpSolution
-where
-    S: FnOnce(&QpProblem) -> QpSolution,
-{
-    use pounce_rs::convex::pounce_convex::presolve::{
-        ImpliedBounds, PresolveOutcome, presolve_for,
-    };
-    match presolve_for(qp, None, ImpliedBounds::Drop, qp_opts) {
-        PresolveOutcome::Reduced(ps) => ps.postsolve(&solve(&ps.reduced)),
-        PresolveOutcome::Infeasible(_) => empty_solution(qp, QpStatus::PrimalInfeasible),
-        PresolveOutcome::Unbounded => empty_solution(qp, QpStatus::DualInfeasible),
     }
 }
 
@@ -1321,6 +1326,22 @@ mod tests {
             validate_convex_options(&PounceOptions::default().set("qp_gondzio_corr", -1)).is_err()
         );
         validate_convex_options(&opts).unwrap();
+    }
+
+    #[test]
+    fn kkt_column_elimination_reaches_the_solver_options() {
+        assert_eq!(qp_options(&PounceOptions::default()).kkt_col_elim, KktColElim::Auto);
+        for (value, expected) in [
+            ("auto", KktColElim::Auto),
+            ("yes", KktColElim::Yes),
+            ("YES", KktColElim::Yes),
+            ("no", KktColElim::No),
+        ] {
+            let opts = PounceOptions::default().qp_kkt_col_elim(value);
+            validate_options(&opts).unwrap();
+            assert_eq!(qp_options(&opts).kkt_col_elim, expected, "{value}");
+        }
+        assert!(validate_options(&PounceOptions::default().qp_kkt_col_elim("always")).is_err());
     }
 
     #[test]
