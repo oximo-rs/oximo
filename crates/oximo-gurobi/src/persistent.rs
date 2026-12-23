@@ -47,6 +47,18 @@ pub struct GurobiPersistent {
     updates: usize,
 }
 
+#[cfg(test)]
+impl GurobiPersistent {
+    pub(crate) fn has_nonlinear_objective(&self) -> bool {
+        let built = &self.state.as_ref().expect("a resident model").built;
+        built.model.get_nl_objective().unwrap().is_some()
+    }
+
+    pub(crate) fn updates(&self) -> usize {
+        self.updates
+    }
+}
+
 impl std::fmt::Debug for GurobiPersistent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GurobiPersistent").field("resident", &self.state.is_some()).finish()
@@ -406,6 +418,7 @@ mod tests {
                 native.get_attr(attr::NumVars).unwrap(),
                 native.get_attr(attr::NumConstrs).unwrap(),
                 native.get_attr(attr::NumGenConstrs).unwrap(),
+                native.get_attr(attr::NumNLConstrs).unwrap(),
             );
             assert_eq!(*counts.get_or_insert(current), current, "native groups must stay bounded");
         }

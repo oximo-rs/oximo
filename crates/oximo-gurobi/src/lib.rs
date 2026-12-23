@@ -12,8 +12,8 @@ mod upload;
 pub use translate::benchmark_support;
 
 pub use gurobi_rs::callback::{Callback, CallbackLocation, CallbackMask, CbResult, Where};
-pub use gurobi_rs::{GRB_METHOD_PDHG, Opcode, Status};
-pub use options::{GurobiOptions, GurobiPresolve};
+pub use gurobi_rs::{Opcode, Status};
+pub use options::{GurobiMethod, GurobiOptimalityTarget, GurobiOptions, GurobiPresolve};
 pub use persistent::GurobiPersistent;
 pub use translate::solve;
 

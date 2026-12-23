@@ -1,8 +1,10 @@
 //! Live Gurobi tests for QP, NLP, and MINLP models.
 
 use oximo_core::prelude::*;
-use oximo_gurobi::{Gurobi, GurobiOptions};
-use oximo_solver::{InfeasibilityDiagnosis, Solver, UniversalOptionsExt};
+use oximo_gurobi::{Gurobi, GurobiMethod, GurobiOptimalityTarget, GurobiOptions};
+use oximo_solver::{
+    InfeasibilityDiagnosis, PersistentSolver, Solver, TerminationStatus, UniversalOptionsExt,
+};
 
 fn close(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() < tol
@@ -188,6 +190,77 @@ fn nonlinear_iis_maps_generated_abs_definition() {
 
     let iis = Gurobi.compute_iis(&m, &GurobiOptions::default()).expect("compute nonlinear IIS");
     assert!(iis.constraints.contains(&conflict.row_id()));
+}
+
+#[test]
+fn nonlinear_iis_maps_native_rows() {
+    let m = Model::untyped("nl_iis_native");
+    variable!(m, 0.0 <= x <= 1.0);
+    let slack = constraint!(m, slack, x.sin() <= 2.0);
+    let conflict = constraint!(m, impossible, x.exp() + x >= 10.0);
+    objective!(m, Min, x);
+
+    let iis = Gurobi.compute_iis(&m, &GurobiOptions::default()).expect("compute nonlinear IIS");
+    assert!(iis.constraints.contains(&conflict.row_id()));
+    assert!(!iis.constraints.contains(&slack.row_id()));
+}
+
+#[test]
+fn trees_without_variables_solve() {
+    let m = Model::untyped("nl_constant_tree");
+    variable!(m, 0.0 <= x <= 1.0);
+    param!(m, p = 1.0);
+    constraint!(m, constant, m.__constant(1.0) * p.exp() <= 3.0);
+    objective!(m, Min, p.exp() + 0.0 * x);
+
+    let r = Gurobi.solve(&m, &GurobiOptions::default()).expect("solve");
+    assert_solved(&r);
+    assert!(close(r.objective().unwrap(), 1.0_f64.exp(), 1e-6));
+}
+
+#[test]
+fn undefined_nonlinear_objective_is_named_in_the_iis_error() {
+    let m = Model::untyped("nl_undefined_objective");
+    variable!(m, -2.0 <= x <= -1.0);
+    objective!(m, Min, x.log());
+
+    let err = Gurobi.compute_iis(&m, &GurobiOptions::default()).expect_err("no minimal IIS");
+    assert!(err.to_string().contains("constraints are feasible"), "err = {err}");
+
+    let mut solver = Gurobi.persistent();
+    solver.solve(&m, &GurobiOptions::default()).expect("solve");
+    for _ in 0..2 {
+        let err = solver.compute_iis().expect_err("no minimal IIS");
+        assert!(err.to_string().contains("constraints are feasible"), "err = {err}");
+    }
+}
+
+#[test]
+fn undefined_objective_definitions_are_named_in_the_iis_error() {
+    let m = Model::untyped("nl_undefined_shared");
+    variable!(m, -2.0 <= x <= -1.0);
+    variable!(m, 1.0 <= y <= 2.0);
+    let shared = x.log();
+    for body in [shared.clone() * y + shared, x.log().abs()] {
+        m.__minimize(body + 3.0 * y);
+        let err = Gurobi.compute_iis(&m, &GurobiOptions::default()).expect_err("no IIS");
+        assert!(err.to_string().contains("constraints are feasible"), "err = {err}");
+    }
+}
+
+#[test]
+fn local_solves_report_no_best_bound() {
+    let m = Model::untyped("nl_local");
+    variable!(m, 0.1 <= x <= 4.0);
+    objective!(m, Max, x.log() - x * x);
+
+    let options = GurobiOptions::default()
+        .method(GurobiMethod::NlBarrier)
+        .optimality_target(GurobiOptimalityTarget::Local);
+    let r = Gurobi.solve(&m, &options).expect("solve");
+    assert_eq!(r.termination, TerminationStatus::LocallyOptimal);
+    assert!(r.has_solution());
+    assert_eq!((r.best_bound, r.gap), (None, None));
 }
 
 #[test]

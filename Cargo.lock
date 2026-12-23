@@ -567,26 +567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cstr-enum"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64cf55825ac0b0e8120bdd2cd8f4849ff8f59d049e6808168a4c0853cc3813fe"
-dependencies = [
- "cstr-enum-derive",
-]
-
-[[package]]
-name = "cstr-enum-derive"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea5208e0c141483a14e4a1844b2859a410cef6a00a6c5fbf58bd1e791e31144e"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
 name = "csv"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1482,18 +1462,18 @@ checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
 
 [[package]]
 name = "guro-sys"
-version = "1.2.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b32d98b8fcbd9a678431e9355a110a28433499eafead0625d485778b75b5c0d3"
+checksum = "2c5341efd06f4ca29815fb6a9eee0383e618fefae8c4fc960d1d4873ce8000fd"
 dependencies = [
  "anyhow",
 ]
 
 [[package]]
 name = "gurobi-macro"
-version = "1.2.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a093046d0046d5a062496486fa6ab4d647cc610d9aac022e3f76892cb7adad6"
+checksum = "a3016395f99ba8acbc48fce06293cea788cf163123eab1bdcf39ddebb5ed713c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1502,19 +1482,17 @@ dependencies = [
 
 [[package]]
 name = "gurobi-rs"
-version = "1.2.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9a06c756eb037cb4d015be81438eff1b28271285f70cbd630341f0428b005aa"
+checksum = "7df772f65548b8940030c8a25486021fc3aea9b2b04079c68d6c292b785301aa"
 dependencies = [
  "anyhow",
- "cfg-if",
- "cstr-enum",
  "csv",
- "fnv",
  "guro-sys",
  "gurobi-macro",
  "proc-macro2",
  "quote",
+ "rustc-hash",
  "serde",
  "serde_json",
 ]
