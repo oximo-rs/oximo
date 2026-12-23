@@ -1111,7 +1111,7 @@ pub(crate) fn merge_unique(
     let single;
     let (linear, quadratic, offset) = match right {
         NumericLeaf::Affine(coeffs, c) => {
-            if !coeffs.windows(2).all(|w| w[0].0.0 < w[1].0.0) {
+            if !monotonic_variables(coeffs) {
                 return merge_unique(
                     left,
                     slots,
@@ -1675,6 +1675,46 @@ mod tests {
             assert_eq!(left.quadratic(), expected_quadratic);
             assert_eq!(left.constant().to_bits(), 5.0_f64.to_bits());
         }
+    }
+
+    #[test]
+    fn unique_merge_accepts_any_affine_order_and_folds_duplicates() {
+        let start = || {
+            QuadraticTerms::from_coefficients(
+                vec![(VarId(0), VarId(0), 1.0)],
+                vec![(VarId(1), 1.0), (VarId(2), 3.0)],
+                0.5,
+            )
+            .unwrap()
+        };
+        let (one, two, three) = ((VarId(1), 4.0), (VarId(2), 1.5), (VarId(3), 5.0));
+        for coeffs in [
+            &[one, two, three][..],
+            &[three, two, one],
+            &[two, three, one],
+            &[three, (VarId(2), 1.0), (VarId(2), 0.5), one],
+            &[(VarId(3), 2.0), two, one, (VarId(3), 3.0)],
+        ] {
+            let mut left = start();
+            let mut slots = QuadraticSlots::default();
+            merge_unique(&mut left, &mut slots, NumericLeaf::Affine(coeffs, 2.0), -2.0).unwrap();
+
+            let mut linear = left.linear().to_vec();
+            linear.sort_by_key(|&(v, _)| v.0);
+            assert_eq!(linear, [(VarId(1), -7.0), (VarId(3), -10.0)], "{coeffs:?}");
+            assert_eq!(left.quadratic(), start().quadratic());
+            assert_eq!(left.constant().to_bits(), (-3.5_f64).to_bits());
+        }
+
+        let overflow = [(VarId(3), 1e308), (VarId(3), 1e308), (VarId(1), 1.0)];
+        let mut left = start();
+        let mut slots = QuadraticSlots::default();
+        assert!(
+            merge_unique(&mut left, &mut slots, NumericLeaf::Affine(&overflow, 2.0), 1.0).is_none()
+        );
+        assert_eq!(left.linear(), start().linear());
+        assert_eq!(left.quadratic(), start().quadratic());
+        assert_eq!(left.constant().to_bits(), 0.5_f64.to_bits());
     }
 
     #[test]
