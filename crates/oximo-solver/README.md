@@ -8,8 +8,8 @@ This crate defines the contract that backend crates implement. End users interac
 
 ```toml
 [dependencies]
-oximo-solver = "0.7.0"
-oximo-core   = "0.7.0"
+oximo-solver = "0.9.0"
+oximo-core   = "0.9.0"
 ```
 
 ## Solving a model

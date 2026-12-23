@@ -10,7 +10,7 @@ the platform `bin` directory when it is not in MOSEK's default location.
 
 ```toml
 [dependencies]
-oximo = { version = "0.7.0", features = ["mosek"] }
+oximo = { version = "0.9.0", features = ["mosek"] }
 
 # Optional when using MOSEK enumeration constants in option builders:
 mosek = "11.2"

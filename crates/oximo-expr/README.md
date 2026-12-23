@@ -194,7 +194,7 @@ To use this crate directly (e.g. for a custom backend):
 
 ```toml
 [dependencies]
-oximo-expr = "0.7.0"
+oximo-expr = "0.9.0"
 ```
 
 ## License

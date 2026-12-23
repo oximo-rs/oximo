@@ -10,7 +10,7 @@ Enable the `highs` feature on the umbrella `oximo` crate:
 
 ```toml
 [dependencies]
-oximo = { version = "0.7.0", features = ["highs"] }
+oximo = { version = "0.9.0", features = ["highs"] }
 ```
 
 ## Quick example

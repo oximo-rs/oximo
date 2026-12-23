@@ -99,13 +99,13 @@ solved depends on the selected backend:
 | `pounce-enzyme`           | POUNCE with exact Enzyme derivatives (nightly)               | no      |
 | `scip`                    | SCIP (bundled)                                               | no      |
 | `scip-system`             | SCIP via a system installation (set `SCIPOPTDIR`)            | no      |
-| `gdp`                     | GDP modeling, logic, and Big-M reformulation                 | no      |
+| `gdp`                     | GDP modeling, logic, and reformulation                       | no      |
 
 For example, use HiGHS for a bundled LP/MILP/QP solver:
 
 ```toml
 [dependencies]
-oximo = { version = "0.7", features = ["highs"] }
+oximo = { version = "0.9", features = ["highs"] }
 ```
 
 Licensed or external backends may require an installed solver, environment

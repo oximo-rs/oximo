@@ -9,14 +9,14 @@ Bundled SCIP binaries are enabled by default:
 
 ```toml
 [dependencies]
-oximo = { version = "0.7", features = ["scip"] }
+oximo = { version = "0.9", features = ["scip"] }
 ```
 
 For an existing SCIP installation, disable default features and use `system`:
 
 ```toml
 [dependencies]
-oximo-scip = { version = "0.7", default-features = false, features = ["system"] }
+oximo-scip = { version = "0.9", default-features = false, features = ["system"] }
 ```
 
 The system build discovers SCIP through `SCIPOPTDIR`, `CONDA_PREFIX`, or the

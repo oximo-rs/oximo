@@ -13,7 +13,7 @@ Enable the `clarabel` feature on the umbrella `oximo` crate:
 
 ```toml
 [dependencies]
-oximo = { version = "0.7.0", features = ["clarabel"] }
+oximo = { version = "0.9.0", features = ["clarabel"] }
 ```
 
 The optional `faer` feature adds the [faer](https://crates.io/crates/faer)

@@ -27,7 +27,7 @@ Enable the `gams` feature on the umbrella `oximo` crate:
 
 ```toml
 [dependencies]
-oximo = { version = "0.7.0", features = ["gams"] }
+oximo = { version = "0.9.0", features = ["gams"] }
 ```
 
 ## Quick example
