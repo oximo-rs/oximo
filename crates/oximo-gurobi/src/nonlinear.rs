@@ -1,4 +1,7 @@
-//! Lower nonlinear oximo expressions onto Gurobi 13 expression trees.
+//! Lower nonlinear oximo expressions onto Gurobi expression trees.
+//!
+//! A nonlinear `<=`, `>=` or `==` row becomes one native tree.
+//! An objective is split into a polynomial part and a tree for its other terms.
 //!
 //! Each constraint records a [`Recipe`] of auxiliary columns and definitions over
 //! symbolic [`Col`]umns, so rows can be lowered in parallel.
@@ -14,8 +17,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::translate::{GurobiRow, map_gurobi_err};
 use crate::upload::{
-    Batch, GeneralRow, LinearRows, Name, Names, QuadRows, Split, add_columns, chunked, chunked_mut,
-    cname_of, concat, merge_terms, native_sense,
+    Batch, GeneralRow, LinearRows, Name, Names, NativeTree, NlRow, QuadRows, Split, add_columns,
+    chunked, chunked_mut, cname_of, concat, merge_terms, native_sense,
 };
 
 /// A column referenced while lowering.
@@ -23,6 +26,17 @@ use crate::upload::{
 pub(crate) enum Col {
     Model(u32),
     Aux(u32),
+}
+
+impl Col {
+    /// The native index once auxiliary columns start at `first_aux`, for
+    /// columns already checked to fit in Gurobi's `i32` range.
+    pub(crate) fn native(self, first_aux: i32) -> i32 {
+        match self {
+            Self::Model(v) => i32::try_from(v).expect("checked model column"),
+            Self::Aux(k) => first_aux + i32::try_from(k).expect("checked auxiliary column"),
+        }
+    }
 }
 
 /// `constant + sum(coeff * col)`.
@@ -55,6 +69,7 @@ pub(crate) enum GeneratedConstraint {
     Linear(Constr),
     Quadratic(QConstr),
     General(GenConstr),
+    Nonlinear(NLConstr),
 }
 
 /// A name `aux_{tag}_{n}` whose `n` is local to the recipe until flushed.
@@ -117,12 +132,10 @@ enum Definition {
         arguments: Vec<Col>,
         is_min: bool,
     },
-    /// Tree whose `Variable` nodes at `columns[i].0` refer to `columns[i].1`.
+    /// `tree == 0`
     Nl {
         name: AuxName,
-        result: Col,
         tree: TreeBuilder,
-        columns: Vec<(usize, Col)>,
     },
 }
 
@@ -142,10 +155,32 @@ impl Recipe {
     }
 }
 
-/// A lowered expression together with the definitions it depends on.
+/// How a nonlinear root is represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootForm {
+    /// One expression tree, for a root used exactly once.
+    Tree,
+    /// An auxiliary column, which several rows can share.
+    Column,
+}
+
+/// The value of a lowered root.
+pub(crate) enum Root {
+    Expr(LoweredExpr),
+    Tree(TreeBuilder),
+}
+
+/// A lowered root together with the definitions it depends on.
 pub(crate) struct Lowered {
     pub recipe: Recipe,
-    pub value: LoweredExpr,
+    pub value: Root,
+}
+
+/// A lowered objective `polynomial + tree`.
+pub(crate) struct LoweredObjective {
+    pub recipe: Recipe,
+    pub polynomial: Quad,
+    pub tree: Option<TreeBuilder>,
 }
 
 pub(crate) struct LoweringCtx {
@@ -160,9 +195,7 @@ pub(crate) struct LoweringCtx {
 /// Traversal buffers (lowering many rows reuses their capacity).
 #[derive(Debug, Default)]
 struct Scratch {
-    seen: FxHashSet<ExprId>,
-    order: Vec<ExprId>,
-    stack: Vec<(ExprId, bool)>,
+    references: Vec<ExprId>,
     affine: FxHashMap<ExprId, Option<bool>>,
     probes: Vec<Probe>,
     region: Vec<(ExprId, bool)>,
@@ -398,7 +431,6 @@ fn try_quadratic(
         region: std::mem::take(&mut ctx.scratch.region),
         ..Scratch::default()
     };
-    scratch.affine.clear();
     scratch.probes.clear();
     let probed = probe_quadratic(arena, id, ctx, &mut scratch);
     ctx.scratch.affine = scratch.affine;
@@ -675,43 +707,38 @@ fn for_each_child(node: &ExprNode, f: &mut impl FnMut(ExprId)) {
     }
 }
 
-/// Path counts from `root` to each node of its subtree.
+/// How many operands across the subtrees of `roots` refer to each node, counting
+/// each root once more.
 fn reference_counts(
     arena: &ExprArena,
-    root: ExprId,
+    roots: &[ExprId],
     scratch: &mut Scratch,
     counts: &mut FxHashMap<ExprId, usize>,
 ) {
-    let Scratch { seen, order, stack, .. } = scratch;
-    seen.clear();
-    order.clear();
+    let stack = &mut scratch.references;
     stack.clear();
-    stack.push((root, false));
-    while let Some((id, expanded)) = stack.pop() {
-        if expanded {
-            order.push(id);
-            continue;
+    counts.clear();
+    for &root in roots {
+        let count = counts.entry(root).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            stack.push(root);
         }
-        if !seen.insert(id) {
-            continue;
-        }
-        stack.push((id, true));
-        for_each_child(arena.get(id), &mut |child| stack.push((child, false)));
     }
 
-    counts.clear();
-    counts.insert(root, 1_usize);
-    for &id in order.iter().rev() {
-        let count = counts.get(&id).copied().unwrap_or(0);
+    while let Some(id) = stack.pop() {
         for_each_child(arena.get(id), &mut |child| {
-            let entry = counts.entry(child).or_insert(0);
-            *entry = entry.saturating_add(count);
+            let count = counts.entry(child).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                stack.push(child);
+            }
         });
     }
 }
 
 #[derive(Debug)]
-struct TreeBuilder {
+pub(crate) struct TreeBuilder {
     opcode: Vec<i32>,
     data: Vec<f64>,
     parent: Vec<i32>,
@@ -752,6 +779,23 @@ impl TreeBuilder {
         self.parent.push(parent);
         Ok(index)
     }
+
+    /// The n-ary `opcode` node to put operands of `parent` under, which is
+    /// `parent` itself when it already applies `opcode`.
+    fn push_nary(&mut self, opcode: Opcode, parent: Option<usize>) -> Result<usize, SolverError> {
+        match parent {
+            Some(index) if self.opcode[index] == opcode as i32 => Ok(index),
+            _ => self.push(opcode, 0.0, parent),
+        }
+    }
+
+    /// Fill in the native index of every `Variable` node.
+    pub(crate) fn into_native(mut self, column: impl Fn(Col) -> i32) -> NativeTree {
+        for (position, col) in self.columns {
+            self.data[position] = f64::from(column(col));
+        }
+        NativeTree { opcode: self.opcode, data: self.data, parent: self.parent }
+    }
 }
 
 fn as_const(arena: &ExprArena, id: ExprId) -> Option<f64> {
@@ -762,9 +806,9 @@ fn as_const(arena: &ExprArena, id: ExprId) -> Option<f64> {
     }
 }
 
-// Emit the same left-associated binary operator spine as the recursive
-// translator, then schedule its operands in reverse for preorder traversal.
-fn append_fold(
+/// Apply the n-ary `opcode` to `ids`, scheduling them in reverse for preorder
+/// traversal.
+fn append_operands(
     ids: &[ExprId],
     opcode: Opcode,
     identity: f64,
@@ -778,71 +822,70 @@ fn append_fold(
         }
         [id] => pending.push((*id, parent)),
         _ => {
-            let mut operators = Vec::with_capacity(ids.len() - 1);
-            let mut current_parent = tree.push(opcode, 0.0, parent)?;
-            operators.push(current_parent);
-            for _ in 1..ids.len() - 1 {
-                current_parent = tree.push(opcode, 0.0, Some(current_parent))?;
-                operators.push(current_parent);
-            }
-            for (i, &id) in ids.iter().enumerate().rev() {
-                let op = operators[(ids.len() - 1 - i).min(ids.len() - 2)];
-                pending.push((id, Some(op)));
-            }
+            let operator = tree.push_nary(opcode, parent)?;
+            pending.extend(ids.iter().rev().map(|&id| (id, Some(operator))));
         }
     }
     Ok(())
 }
 
-enum LinearPart {
-    Constant(f64),
-    Term(Col, f64),
-}
-
-fn append_linear_parts(
-    parts: &[LinearPart],
+/// Push `coefficient * factors`, leaving out a coefficient of one.
+#[expect(clippy::float_cmp, reason = "only an exact one can be left out")]
+fn append_term(
+    ctx: &LoweringCtx,
+    coefficient: f64,
+    factors: &[VarId],
     parent: Option<usize>,
     tree: &mut TreeBuilder,
-) -> Result<usize, SolverError> {
-    fn append_part(
-        part: &LinearPart,
-        parent: Option<usize>,
-        tree: &mut TreeBuilder,
-    ) -> Result<usize, SolverError> {
-        match part {
-            LinearPart::Constant(c) => tree.push(Opcode::Constant, *c, parent),
-            LinearPart::Term(var, coeff) => {
-                let op = tree.push(Opcode::Multiply, 0.0, parent)?;
-                tree.push(Opcode::Constant, *coeff, Some(op))?;
-                tree.push_col(*var, Some(op))
-            }
-        }
+) -> Result<(), SolverError> {
+    let scaled = coefficient != 1.0;
+    let parent = if factors.len() + usize::from(scaled) > 1 {
+        Some(tree.push_nary(Opcode::Multiply, parent)?)
+    } else {
+        parent
+    };
+
+    if scaled {
+        tree.push(Opcode::Constant, coefficient, parent)?;
     }
 
-    match parts {
-        [] => tree.push(Opcode::Constant, 0.0, parent),
-        [part] => append_part(part, parent, tree),
-        _ => {
-            let mut operators = Vec::with_capacity(parts.len() - 1);
-            let mut current_parent = tree.push(Opcode::Plus, 0.0, parent)?;
-            operators.push(current_parent);
-            for _ in 1..parts.len() - 1 {
-                current_parent = tree.push(Opcode::Plus, 0.0, Some(current_parent))?;
-                operators.push(current_parent);
-            }
-
-            append_part(&parts[0], Some(current_parent), tree)?;
-            if parts.len() > 2 {
-                append_part(&parts[1], Some(current_parent), tree)?;
-                for (part, op) in
-                    parts[2..parts.len() - 1].iter().zip(operators.iter().rev().skip(1))
-                {
-                    append_part(part, Some(*op), tree)?;
-                }
-            }
-            append_part(&parts[parts.len() - 1], Some(operators[0]), tree)
-        }
+    for &variable in factors {
+        tree.push_col(ctx.variable(variable)?, parent)?;
     }
+
+    Ok(())
+}
+
+/// Push `constant + sum(c * x) + sum(c * x * y)` as one n-ary sum.
+fn append_polynomial(
+    ctx: &LoweringCtx,
+    constant: f64,
+    linear: &[(VarId, f64)],
+    quadratic: &[(VarId, VarId, f64)],
+    parent: Option<usize>,
+    tree: &mut TreeBuilder,
+) -> Result<(), SolverError> {
+    let terms = linear.len() + quadratic.len();
+    let has_constant = constant != 0.0 || terms == 0;
+    let parent = if terms + usize::from(has_constant) > 1 {
+        Some(tree.push_nary(Opcode::Plus, parent)?)
+    } else {
+        parent
+    };
+
+    if has_constant {
+        tree.push(Opcode::Constant, constant, parent)?;
+    }
+
+    for &(a, b, coefficient) in quadratic {
+        append_term(ctx, coefficient, &[a, b], parent, tree)?;
+    }
+
+    for &(variable, coefficient) in linear {
+        append_term(ctx, coefficient, &[variable], parent, tree)?;
+    }
+
+    Ok(())
 }
 
 fn materialize_lowered(ctx: &mut LoweringCtx, value: LoweredExpr) -> Col {
@@ -1059,43 +1102,20 @@ fn append_pending(
                 tree.push_col(ctx.variable(*v)?, parent)?;
             }
             ExprNode::Linear { coeffs, constant } => {
-                let mut terms = Vec::with_capacity(coeffs.len() + usize::from(*constant != 0.0));
-                if *constant != 0.0 {
-                    terms.push(LinearPart::Constant(*constant));
-                }
-                for &(var, coeff) in coeffs {
-                    let v = ctx.variable(var)?;
-                    terms.push(LinearPart::Term(v, coeff));
-                }
-                append_linear_parts(&terms, parent, tree)?;
+                append_polynomial(ctx, *constant, coeffs, &[], parent, tree)?;
             }
             ExprNode::Quadratic(q) => {
-                let mut next = parent;
-                for (a, b, c) in q.quadratic().iter().copied() {
-                    let plus = tree.push(Opcode::Plus, 0.0, next)?;
-                    let product = tree.push(Opcode::Multiply, 0.0, Some(plus))?;
-                    tree.push(Opcode::Constant, c, Some(product))?;
-                    let pair = tree.push(Opcode::Multiply, 0.0, Some(product))?;
-                    for v in [a, b] {
-                        tree.push_col(ctx.variable(v)?, Some(pair))?;
-                    }
-                    next = Some(plus);
-                }
-                let mut terms = vec![LinearPart::Constant(q.constant())];
-                for &(v, c) in q.linear() {
-                    terms.push(LinearPart::Term(ctx.variable(v)?, c));
-                }
-                append_linear_parts(&terms, next, tree)?;
+                append_polynomial(ctx, q.constant(), q.linear(), q.quadratic(), parent, tree)?;
             }
             ExprNode::Unary(UnaryOp::Neg, inner) => {
                 let op = tree.push(Opcode::Uminus, 0.0, parent)?;
                 pending.push((*inner, Some(op)));
             }
             ExprNode::Add(children) => {
-                append_fold(children, Opcode::Plus, 0.0, parent, tree, pending)?;
+                append_operands(children, Opcode::Plus, 0.0, parent, tree, pending)?;
             }
             ExprNode::Mul(children) => {
-                append_fold(children, Opcode::Multiply, 1.0, parent, tree, pending)?;
+                append_operands(children, Opcode::Multiply, 1.0, parent, tree, pending)?;
             }
             ExprNode::Pow(base, exp) => {
                 let op = tree.push(Opcode::Pow, 0.0, parent)?;
@@ -1184,13 +1204,15 @@ fn append_pending(
     Ok(())
 }
 
+/// Define a column by `f(x) - column == 0`.
 fn native_expr(ctx: &mut LoweringCtx, arena: &ExprArena, id: ExprId) -> Result<Col, SolverError> {
     let result = ctx.new_aux("nl", f64::NEG_INFINITY, f64::INFINITY);
     let mut tree = TreeBuilder::new(Some(id));
-    append_tree(ctx, arena, id, None, &mut tree)?;
+    let minus = tree.push(Opcode::Minus, 0.0, None)?;
+    append_tree(ctx, arena, id, Some(minus), &mut tree)?;
+    tree.push_col(result, Some(minus))?;
     let name = ctx.next_name("nl_def");
-    let columns = std::mem::take(&mut tree.columns);
-    ctx.recipe.definitions.push(Definition::Nl { name, result, tree, columns });
+    ctx.recipe.definitions.push(Definition::Nl { name, tree });
     ctx.materialized.insert(id, result);
     Ok(result)
 }
@@ -1199,27 +1221,28 @@ fn native_expr(ctx: &mut LoweringCtx, arena: &ExprArena, id: ExprId) -> Result<C
 fn materialize_dependencies(
     ctx: &mut LoweringCtx,
     arena: &ExprArena,
-    root: ExprId,
-) -> Result<Col, SolverError> {
+    roots: &[ExprId],
+    root_required: bool,
+) -> Result<(), SolverError> {
     let mut seen = std::mem::take(&mut ctx.scratch.dependency_seen);
     let mut pending = std::mem::take(&mut ctx.scratch.dependencies);
     seen.clear();
     pending.clear();
-    let visited = visit_dependencies(ctx, arena, root, &mut seen, &mut pending);
+    let visited = visit_dependencies(ctx, arena, roots, root_required, &mut seen, &mut pending);
     ctx.scratch.dependency_seen = seen;
     ctx.scratch.dependencies = pending;
-    visited?;
-    materialized_argument(ctx, root)
+    visited
 }
 
 fn visit_dependencies(
     ctx: &mut LoweringCtx,
     arena: &ExprArena,
-    root: ExprId,
+    roots: &[ExprId],
+    root_required: bool,
     seen: &mut FxHashSet<ExprId>,
     pending: &mut Vec<(ExprId, bool, bool)>,
 ) -> Result<(), SolverError> {
-    pending.push((root, true, false));
+    pending.extend(roots.iter().rev().map(|&root| (root, root_required, false)));
     while let Some((id, required, finish)) = pending.pop() {
         if finish {
             materialize_shared(ctx, arena, id)?;
@@ -1253,6 +1276,7 @@ fn visit_dependencies(
     Ok(())
 }
 
+/// Lower `id` to a polynomial or, when it is not one, to a column.
 pub(crate) fn lower(
     arena: &ExprArena,
     id: ExprId,
@@ -1261,8 +1285,27 @@ pub(crate) fn lower(
     if let Some(value) = try_quadratic(arena, id, ctx)? {
         return Ok(value);
     }
-    reference_counts(arena, id, &mut ctx.scratch, &mut ctx.reference_counts);
-    Ok(LoweredExpr::Var(materialize_dependencies(ctx, arena, id)?))
+    reference_counts(arena, &[id], &mut ctx.scratch, &mut ctx.reference_counts);
+    materialize_dependencies(ctx, arena, &[id], true)?;
+    Ok(LoweredExpr::Var(materialized_argument(ctx, id)?))
+}
+
+/// Lower `id` to a polynomial or, when it is not one, to an expression tree.
+fn lower_native(arena: &ExprArena, id: ExprId, ctx: &mut LoweringCtx) -> Result<Root, SolverError> {
+    if let Some(value) = try_quadratic(arena, id, ctx)? {
+        return Ok(Root::Expr(value));
+    }
+
+    reference_counts(arena, &[id], &mut ctx.scratch, &mut ctx.reference_counts);
+    materialize_dependencies(ctx, arena, &[id], false)?;
+    if let Some(&column) = ctx.materialized.get(&id) {
+        return Ok(Root::Expr(LoweredExpr::Var(column)));
+    }
+
+    let mut tree = TreeBuilder::new(None);
+    append_tree(ctx, arena, id, None, &mut tree)?;
+
+    Ok(Root::Tree(tree))
 }
 
 impl LoweringCtx {
@@ -1272,23 +1315,115 @@ impl LoweringCtx {
         &mut self,
         arena: &ExprArena,
         root: ExprId,
+        form: RootForm,
     ) -> Result<Lowered, SolverError> {
         self.quadratic_cache.clear();
         self.materialized.clear();
         self.reference_counts.clear();
-        let value = lower(arena, root, self);
+        self.scratch.affine.clear();
+        let value = match form {
+            RootForm::Column => lower(arena, root, self).map(Root::Expr),
+            RootForm::Tree => lower_native(arena, root, self),
+        };
         let recipe = std::mem::take(&mut self.recipe);
         Ok(Lowered { recipe, value: value? })
     }
 }
 
-/// Lower `root` into a recipe with a fresh context.
-pub(crate) fn lower_root(
+/// One term `+id` or, when `negated`, `-id` of an objective.
+#[derive(Clone, Copy, Debug)]
+struct Addend {
+    id: ExprId,
+    negated: bool,
+}
+
+/// Split an objective into the polynomial terms of its sum and the other terms.
+fn split_objective(
+    arena: &ExprArena,
+    root: ExprId,
+    ctx: &mut LoweringCtx,
+) -> Result<(Quad, Vec<Addend>), SolverError> {
+    if let Some(value) = try_quadratic(arena, root, ctx)? {
+        let mut polynomial = Quad::default();
+        add_signed(&mut polynomial, value, false);
+        return Ok((polynomial, Vec::new()));
+    }
+
+    reference_counts(arena, &[root], &mut ctx.scratch, &mut ctx.reference_counts);
+    let mut polynomial = Quad::default();
+    let mut nonlinear = Vec::new();
+    let mut pending = vec![Addend { id: root, negated: false }];
+    while let Some(addend) = pending.pop() {
+        let Addend { id, negated } = addend;
+        let shared = ctx.reference_counts[&id] > 1;
+        match arena.get(id) {
+            ExprNode::Add(children) if !shared => {
+                pending.extend(children.iter().rev().map(|&id| Addend { id, negated }));
+            }
+            ExprNode::Unary(UnaryOp::Neg, inner) if !shared => {
+                pending.push(Addend { id: *inner, negated: !negated });
+            }
+            _ => match try_quadratic(arena, id, ctx)? {
+                Some(value) => add_signed(&mut polynomial, value, negated),
+                None => nonlinear.push(addend),
+            },
+        }
+    }
+
+    Ok((polynomial, nonlinear))
+}
+
+/// Add `value` or, when `negated`, `-value` to `total`.
+fn add_signed(total: &mut Quad, value: LoweredExpr, negated: bool) {
+    let value = if negated { try_scale(value, -1.0) } else { value };
+    let lin = match value {
+        LoweredExpr::Quadratic(quad) => {
+            total.terms.extend(quad.terms);
+            quad.lin
+        }
+        other => into_linexpr(other),
+    };
+    total.lin.constant += lin.constant;
+    total.lin.terms.extend(lin.terms);
+}
+
+/// Lower an objective to `polynomial + tree`.
+pub(crate) fn lower_objective(
     arena: &ExprArena,
     root: ExprId,
     n_vars: usize,
-) -> Result<Lowered, SolverError> {
-    LoweringCtx::new(n_vars).lower_root(arena, root)
+) -> Result<LoweredObjective, SolverError> {
+    let mut ctx = LoweringCtx::new(n_vars);
+    let (mut polynomial, mut nonlinear) = split_objective(arena, root, &mut ctx)?;
+    if nonlinear.is_empty() {
+        return Ok(LoweredObjective { recipe: ctx.recipe, polynomial, tree: None });
+    }
+
+    let roots: Vec<_> = nonlinear.iter().map(|addend| addend.id).collect();
+    reference_counts(arena, &roots, &mut ctx.scratch, &mut ctx.reference_counts);
+    materialize_dependencies(&mut ctx, arena, &roots, false)?;
+    nonlinear.retain(|&Addend { id, negated }| {
+        let column = ctx.materialized.get(&id);
+        if let Some(&column) = column {
+            add_signed(&mut polynomial, LoweredExpr::Var(column), negated);
+        }
+        column.is_none()
+    });
+
+    let tree = if nonlinear.is_empty() {
+        None
+    } else {
+        let mut tree = TreeBuilder::new(None);
+        let sum =
+            if nonlinear.len() > 1 { Some(tree.push(Opcode::Plus, 0.0, None)?) } else { None };
+        for Addend { id, negated } in nonlinear {
+            let parent = if negated { Some(tree.push(Opcode::Uminus, 0.0, sum)?) } else { sum };
+            append_tree(&mut ctx, arena, id, parent, &mut tree)?;
+        }
+        Some(tree)
+    };
+
+    Ok(LoweredObjective { recipe: ctx.recipe, polynomial, tree })
 }
 
 /// The comparison rows a lowered constraint body takes part in.
@@ -1301,6 +1436,15 @@ pub(crate) struct RowSpec<'a> {
 }
 
 impl RowSpec<'_> {
+    /// A tree when the body appears in exactly one native row.
+    pub(crate) fn root_form(&self) -> RootForm {
+        let once = match self.single {
+            Some((_, rhs)) => rhs.is_finite(),
+            None => self.lower.is_finite() != self.upper.is_finite(),
+        };
+        if once { RootForm::Tree } else { RootForm::Column }
+    }
+
     /// Visit native rows `(name, sense, rhs)`, skipping infinite sides. A
     /// single row keeps the constraint name; two-sided rows are suffixed `_{i}`.
     pub(crate) fn each_row<E>(
@@ -1359,6 +1503,8 @@ struct RowCounts {
     quadratic: usize,
     quadratic_definitions: usize,
     general: usize,
+    nonlinear: usize,
+    nonlinear_definitions: usize,
 }
 
 /// Native buffers for a run of consecutive items.
@@ -1367,6 +1513,7 @@ struct NativeChunk {
     linear: LinearRows,
     quadratic: QuadRows,
     general: Vec<GeneralRow>,
+    nonlinear: Vec<NlRow>,
     counts: Vec<RowCounts>,
 }
 
@@ -1375,6 +1522,7 @@ impl Batch for NativeChunk {
         self.linear.append(other.linear)?;
         self.quadratic.append(other.quadratic)?;
         self.general.extend(other.general);
+        self.nonlinear.extend(other.nonlinear);
         self.counts.extend(other.counts);
         Ok(())
     }
@@ -1389,24 +1537,10 @@ fn push_native(
     aux_base: i32,
 ) -> Result<(), SolverError> {
     // `flush` checked that every model and auxiliary column fits in i32.
-    let column = |col: Col| -> i32 {
-        match col {
-            Col::Model(v) => i32::try_from(v).expect("checked model column"),
-            Col::Aux(k) => aux_base + i32::try_from(k).expect("checked auxiliary column"),
-        }
-    };
-    let linear = |lin: &Lin, scale: f64| {
-        lin.terms.iter().map(move |&(col, c)| (column(col), scale * c)).collect::<Vec<_>>()
-    };
-    let quadratic = |quad: &Quad, scale: f64| {
-        quad.terms
-            .iter()
-            .map(move |&(a, b, c)| (column(a), column(b), scale * c))
-            .collect::<Vec<_>>()
-    };
+    let column = |col: Col| col.native(aux_base);
 
-    let (linear_start, quadratic_start, general_start) =
-        (chunk.linear.len(), chunk.quadratic.len(), chunk.general.len());
+    let (linear_start, quadratic_start) = (chunk.linear.len(), chunk.quadratic.len());
+    let (general_start, nonlinear_start) = (chunk.general.len(), chunk.nonlinear.len());
     for definition in std::mem::take(&mut lowered.recipe.definitions) {
         match definition {
             Definition::Linear { name, result, value } => {
@@ -1441,35 +1575,45 @@ fn push_native(
                     is_min,
                 });
             }
-            Definition::Nl { name, result, mut tree, columns } => {
-                for (position, col) in columns {
-                    tree.data[position] = f64::from(column(col));
-                }
-                chunk.general.push(GeneralRow::Nl {
-                    name: cname_of(name.native(name_base))?,
-                    result: column(result),
-                    opcode: tree.opcode,
-                    data: tree.data,
-                    parent: tree.parent,
-                });
-            }
+            Definition::Nl { name, tree } => chunk.nonlinear.push(NlRow {
+                name: cname_of(name.native(name_base))?,
+                tree: tree.into_native(column),
+                sense: ConstrSense::Equal,
+                rhs: 0.0,
+            }),
         }
     }
     let linear_definitions = chunk.linear.len() - linear_start;
     let quadratic_definitions = chunk.quadratic.len() - quadratic_start;
+    let nonlinear_definitions = chunk.nonlinear.len() - nonlinear_start;
 
     if let Some(spec) = spec {
         spec.each_row(|name, sense, rhs| {
             let sense = native_sense(sense);
-            match &lowered.value {
+            let value = match &mut lowered.value {
+                Root::Expr(value) => value,
+                Root::Tree(tree) => {
+                    debug_assert!(spec.root_form() == RootForm::Tree, "a tree is used by one row");
+                    let tree = std::mem::replace(tree, TreeBuilder::new(None));
+                    chunk.nonlinear.push(NlRow {
+                        name: cname_of(name)?,
+                        tree: tree.into_native(column),
+                        sense,
+                        rhs,
+                    });
+                    return Ok(());
+                }
+            };
+            match value {
                 LoweredExpr::Linear(e) => {
-                    chunk.linear.push(name, linear(e, 1.0), sense, rhs - e.constant)?;
+                    let terms = e.terms.iter().map(|&(col, c)| (column(col), c));
+                    chunk.linear.push(name, terms, sense, rhs - e.constant)?;
                 }
                 LoweredExpr::Var(v) => chunk.linear.push(name, [(column(*v), 1.0)], sense, rhs)?,
                 LoweredExpr::Quadratic(q) => chunk.quadratic.push(
                     name,
-                    linear(&q.lin, 1.0),
-                    quadratic(q, 1.0),
+                    q.lin.terms.iter().map(|&(col, c)| (column(col), c)),
+                    q.terms.iter().map(|&(a, b, c)| (column(a), column(b), c)),
                     sense,
                     rhs - q.lin.constant,
                 )?,
@@ -1483,6 +1627,8 @@ fn push_native(
         quadratic: chunk.quadratic.len() - quadratic_start,
         quadratic_definitions,
         general: chunk.general.len() - general_start,
+        nonlinear: chunk.nonlinear.len() - nonlinear_start,
+        nonlinear_definitions,
     });
     Ok(())
 }
@@ -1578,6 +1724,12 @@ pub(crate) fn flush(
         .map(|row| row.upload(model))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter();
+    let mut nonlinear = native
+        .nonlinear
+        .iter()
+        .map(|row| row.upload(model))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter();
 
     let mut flushed = Vec::with_capacity(items.len());
     for (i, counts) in native.counts.into_iter().enumerate() {
@@ -1598,6 +1750,13 @@ pub(crate) fn flush(
             }
         }
         generated.extend(general.by_ref().take(counts.general).map(GeneratedConstraint::General));
+        for (k, handle) in nonlinear.by_ref().take(counts.nonlinear).enumerate() {
+            if k < counts.nonlinear_definitions {
+                generated.push(GeneratedConstraint::Nonlinear(handle));
+            } else {
+                rows.push(GurobiRow::Nl(handle));
+            }
+        }
         let start = aux_offsets[i];
         let variables = aux[start..start + items[i].0.recipe.aux.len()].to_vec();
         flushed.push(Flushed { rows, generated, variables });
@@ -1676,7 +1835,7 @@ mod tests {
                     let value = lower(&arena, root, &mut ctx).unwrap();
                     assert!(matches!(value, LoweredExpr::Var(_)));
                     assert!(ctx.materialized.contains_key(&argument));
-                    let lowered = Lowered { recipe: ctx.into_recipe(), value };
+                    let lowered = Lowered { recipe: ctx.into_recipe(), value: Root::Expr(value) };
                     flush(&mut model, &mut [(lowered, None)], &mut counter, Split::SERIAL).unwrap();
                 }
             }
@@ -1743,35 +1902,116 @@ mod tests {
         }
     }
 
-    #[test]
-    fn binary_fold_preserves_grouping_and_parent_order() {
-        // Large cancelling terms distinguish a left fold from regrouping.
-        let values = [1e16, -1e16, 1.0, 2.0, 3.0];
-        let ids: Vec<_> = (0..5).map(ExprId).collect();
+    /// The tree of `id`, whose variables are model columns, as `(opcode, data, parent)`.
+    fn native_tree(arena: &ExprArena, id: ExprId, n_vars: usize) -> Vec<(i32, f64, i32)> {
         let mut tree = TreeBuilder::new(None);
-        let mut pending = Vec::new();
-        append_fold(&ids, Opcode::Plus, 0.0, None, &mut tree, &mut pending).unwrap();
-        while let Some((id, parent)) = pending.pop() {
-            tree.push(Opcode::Constant, values[id.index()], parent).unwrap();
-        }
-        assert_eq!(tree.parent, [-1, 0, 1, 2, 3, 3, 2, 1, 0]);
-        let mut evaluated = tree.data.clone();
-        for i in (1..evaluated.len()).rev() {
-            let parent = usize::try_from(tree.parent[i]).unwrap();
-            evaluated[parent] += evaluated[i];
-        }
-        assert_eq!(evaluated[0], 6.0);
+        append_tree(&mut LoweringCtx::new(n_vars), arena, id, None, &mut tree).unwrap();
+        let NativeTree { opcode, data, parent } = tree.into_native(|col| col.native(0));
+        opcode.into_iter().zip(data).zip(parent).map(|((op, data), up)| (op, data, up)).collect()
+    }
 
+    #[test]
+    fn sums_and_products_become_one_operator_in_operand_order() {
+        const VARIABLE: i32 = Opcode::Variable as i32;
+        const CONSTANT: i32 = Opcode::Constant as i32;
         for (opcode, identity) in [(Opcode::Plus, 0.0), (Opcode::Multiply, 1.0)] {
-            let mut tree = TreeBuilder::new(None);
-            append_fold(&[], opcode, identity, None, &mut tree, &mut pending).unwrap();
-            assert_eq!(tree.data, [identity]);
-            assert_eq!(tree.parent, [-1]);
-            let mut tree = TreeBuilder::new(None);
-            append_fold(&ids[..1], opcode, identity, None, &mut tree, &mut pending).unwrap();
-            assert_eq!(tree.opcode, [] as [i32; 0]);
-            assert_eq!(pending.pop(), Some((ids[0], None)));
+            let mut arena = ExprArena::new();
+            let xs: Vec<_> = (0..3).map(|i| arena.var(VarId(i))).collect();
+            let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, xs[1]));
+            let node = |ids: Vec<ExprId>| match opcode {
+                Opcode::Plus => ExprNode::Add(ids.into()),
+                _ => ExprNode::Mul(ids.into()),
+            };
+            let many = arena.push(node(vec![xs[0], sine, xs[2]]));
+            let one = arena.push(node(vec![xs[2]]));
+            let none = arena.push(node(vec![]));
+            assert_eq!(
+                native_tree(&arena, many, 3),
+                [
+                    (opcode as i32, 0.0, -1),
+                    (VARIABLE, 0.0, 0),
+                    (Opcode::Sin as i32, 0.0, 0),
+                    (VARIABLE, 1.0, 2),
+                    (VARIABLE, 2.0, 0),
+                ]
+            );
+            assert_eq!(native_tree(&arena, one, 3), [(VARIABLE, 2.0, -1)]);
+            assert_eq!(native_tree(&arena, none, 3), [(CONSTANT, identity, -1)]);
         }
+    }
+
+    #[test]
+    fn nested_sums_and_products_share_one_operator() {
+        const VARIABLE: i32 = Opcode::Variable as i32;
+        const CONSTANT: i32 = Opcode::Constant as i32;
+        const PLUS: i32 = Opcode::Plus as i32;
+        const MULTIPLY: i32 = Opcode::Multiply as i32;
+        let mut arena = ExprArena::new();
+        let xs: Vec<_> = (0..3).map(|i| arena.var(VarId(i))).collect();
+        let affine = arena.push(ExprNode::Linear {
+            coeffs: vec![(VarId(0), 2.0), (VarId(1), 1.0)],
+            constant: 5.0,
+        });
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, xs[2]));
+        let sum = arena.push(ExprNode::Add(vec![affine, sine].into()));
+        assert_eq!(
+            native_tree(&arena, sum, 3),
+            [
+                (PLUS, 0.0, -1),
+                (CONSTANT, 5.0, 0),
+                (MULTIPLY, 0.0, 0),
+                (CONSTANT, 2.0, 2),
+                (VARIABLE, 0.0, 2),
+                (VARIABLE, 1.0, 0),
+                (Opcode::Sin as i32, 0.0, 0),
+                (VARIABLE, 2.0, 6),
+            ]
+        );
+
+        let inner = arena.push(ExprNode::Mul(vec![xs[0], xs[1]].into()));
+        let product = arena.push(ExprNode::Mul(vec![inner, xs[2]].into()));
+        assert_eq!(
+            native_tree(&arena, product, 3),
+            [(MULTIPLY, 0.0, -1), (VARIABLE, 0.0, 0), (VARIABLE, 1.0, 0), (VARIABLE, 2.0, 0)]
+        );
+    }
+
+    #[test]
+    fn polynomial_trees_leave_out_unit_coefficients_and_zero_constants() {
+        const VARIABLE: i32 = Opcode::Variable as i32;
+        const CONSTANT: i32 = Opcode::Constant as i32;
+        const PLUS: i32 = Opcode::Plus as i32;
+        const MULTIPLY: i32 = Opcode::Multiply as i32;
+        let (x, y) = (VarId(0), VarId(1));
+        let ctx = LoweringCtx::new(2);
+        let polynomial = |constant, linear: &[_], quadratic: &[_]| {
+            let mut tree = TreeBuilder::new(None);
+            append_polynomial(&ctx, constant, linear, quadratic, None, &mut tree).unwrap();
+            let NativeTree { opcode, data, parent } = tree.into_native(|col| col.native(0));
+            let nodes = opcode.into_iter().zip(data).zip(parent);
+            nodes.map(|((op, data), up)| (op, data, up)).collect::<Vec<_>>()
+        };
+        assert_eq!(polynomial(0.0, &[], &[]), [(CONSTANT, 0.0, -1)]);
+        assert_eq!(polynomial(0.0, &[(y, 1.0)], &[]), [(VARIABLE, 1.0, -1)]);
+        assert_eq!(
+            polynomial(0.0, &[], &[(x, y, 1.0)]),
+            [(MULTIPLY, 0.0, -1), (VARIABLE, 0.0, 0), (VARIABLE, 1.0, 0)]
+        );
+        assert_eq!(
+            polynomial(5.0, &[(x, 1.0), (y, -2.0)], &[(x, x, 3.0)]),
+            [
+                (PLUS, 0.0, -1),
+                (CONSTANT, 5.0, 0),
+                (MULTIPLY, 0.0, 0),
+                (CONSTANT, 3.0, 2),
+                (VARIABLE, 0.0, 2),
+                (VARIABLE, 0.0, 2),
+                (VARIABLE, 0.0, 0),
+                (MULTIPLY, 0.0, 0),
+                (CONSTANT, -2.0, 7),
+                (VARIABLE, 1.0, 7),
+            ]
+        );
     }
 
     #[test]
@@ -1857,7 +2097,7 @@ mod tests {
                 }
                 let before = ctx.recipe.definitions.len();
                 let first = lower(&arena, shared, &mut ctx).unwrap();
-                assert_eq!(ctx.recipe.definitions.len() - before, 2_000);
+                assert_eq!(ctx.recipe.definitions.len() - before, 1_001);
                 let before = ctx.recipe.definitions.len();
                 let second = lower(&arena, shared, &mut ctx).unwrap();
                 assert_eq!(ctx.recipe.definitions.len(), before);
@@ -1868,7 +2108,7 @@ mod tests {
 
                 // Every recorded definition uploads against native indices.
                 let definitions = ctx.recipe.definitions.len();
-                let lowered = Lowered { recipe: ctx.into_recipe(), value: first };
+                let lowered = Lowered { recipe: ctx.into_recipe(), value: Root::Expr(first) };
                 let flushed =
                     flush(&mut model, &mut [(lowered, None)], &mut 0, Split::SERIAL).unwrap();
                 assert_eq!(flushed[0].generated.len(), definitions);
@@ -1906,7 +2146,10 @@ mod tests {
                     let name = ["r0", "r1", "r2"][i];
                     let spec =
                         RowSpec { name, single: Some((Sense::Le, 1.0)), lower: 0.0, upper: 0.0 };
-                    (lower_root(&arena, root, 2).unwrap(), Some(spec))
+                    (
+                        LoweringCtx::new(2).lower_root(&arena, root, RootForm::Tree).unwrap(),
+                        Some(spec),
+                    )
                 })
                 .collect();
             let mut counter = 5;
@@ -1929,16 +2172,12 @@ mod tests {
 
         let expected: Vec<String> = (0..3)
             .flat_map(|row| {
-                let base = 5 + 6 * row;
-                [
-                    format!("aux_affine_{base}"),
-                    format!("aux_abs_{}", base + 2),
-                    format!("aux_nl_{}", base + 4),
-                ]
+                let base = 5 + 4 * row;
+                [format!("aux_affine_{base}"), format!("aux_abs_{}", base + 2)]
             })
             .collect();
         assert_eq!(names, expected);
-        assert_eq!(counter, 5 + 3 * 6);
+        assert_eq!(counter, 5 + 3 * 4);
         assert_eq!(indices, (2..2 + i32::try_from(names.len()).unwrap()).collect::<Vec<_>>());
     }
 }

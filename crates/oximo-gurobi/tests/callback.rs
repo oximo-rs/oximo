@@ -1,4 +1,4 @@
-//! Live callback-surface tests for the Gurobi 13 backend.
+//! Live callback-surface tests for the Gurobi backend.
 
 use oximo_core::prelude::*;
 use oximo_gurobi::{

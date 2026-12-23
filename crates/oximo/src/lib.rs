@@ -101,8 +101,8 @@ pub mod prelude {
     #[cfg(feature = "gurobi")]
     #[cfg_attr(docsrs, doc(cfg(feature = "gurobi")))]
     pub use oximo_gurobi::{
-        Callback, CallbackLocation, CallbackMask, CbResult, GRB_METHOD_PDHG, GurobiOptions,
-        GurobiPersistent, GurobiPresolve, Opcode, Status, Where,
+        Callback, CallbackLocation, CallbackMask, CbResult, GurobiMethod, GurobiOptimalityTarget,
+        GurobiOptions, GurobiPersistent, GurobiPresolve, Opcode, Status, Where,
     };
 
     #[cfg(feature = "mosek")]

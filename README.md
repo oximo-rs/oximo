@@ -63,7 +63,7 @@ The modeling layer supports a range of algebraic optimization problems. The avai
 | ------------------------- | ------------------------------------------------------------ | ------- |
 | `io`                      | NL, MPS, and LP file readers and writers                     | yes     |
 | `highs`                   | HiGHS solver (bundled, requires a C/C++ compiler)            | no      |
-| `gurobi`                  | Gurobi v13+ solver (requires licensed install)               | no      |
+| `gurobi`                  | Gurobi v14+ solver (requires licensed install)               | no      |
 | `mosek`                   | MOSEK 11.2 solver                                            | no      |
 | `gams`                    | GAMS bridge                                                  | no      |
 | `baron`                   | BARON - global non-convex solver (requires licensed install) | no      |
@@ -92,7 +92,7 @@ The modeling layer supports a range of algebraic optimization problems. The avai
 | `oximo-io`       | MPS, LP and NL readers and writers                        |
 | `oximo-gdp`      | GDP modeling, logic, and reformulation                    |
 | `oximo-highs`    | HiGHS backend                                             |
-| `oximo-gurobi`   | Gurobi 13  backend                                        |
+| `oximo-gurobi`   | Gurobi 14  backend                                        |
 | `oximo-mosek`    | MOSEK 11.2 backend                                        |
 | `oximo-gams`     | GAMS writer and backend                                   |
 | `oximo-baron`    | BARON writer and backend                                  |

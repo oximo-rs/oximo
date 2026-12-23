@@ -2,10 +2,10 @@
 
 Gurobi backend for [oximo](https://github.com/oximo-rs/oximo).
 
-Uses the [`gurobi-rs`](https://crates.io/crates/gurobi-rs) crate with its `gurobi13` feature.
+Uses the [`gurobi-rs`](https://crates.io/crates/gurobi-rs) crate with its `gurobi14` feature.
 
-Gurobi 13.0+ is required.
-Nonlinear expressions are represented by Gurobi 13 preorder expression trees with checked opcode/data/parent arrays.
+Gurobi 14.0+ is required.
+Nonlinear objectives and `<=`, `>=` and `==` rows are passed to Gurobi as native expression trees.
 `NonConvex = 2` is enabled automatically when needed.
 
 ## Requirements
@@ -18,14 +18,14 @@ Nonlinear expressions are represented by Gurobi 13 preorder expression trees wit
 
 ```sh
 # Linux example
-export GUROBI_HOME=/opt/gurobi1302/linux64
+export GUROBI_HOME=/opt/gurobi1400/linux64
 export LD_LIBRARY_PATH=$GUROBI_HOME/lib:$LD_LIBRARY_PATH
 
 # macOS example
-export GUROBI_HOME=/Library/gurobi1302/macos_universal2
+export GUROBI_HOME=/Library/gurobi1400/macos_universal2
 
 # Windows, set via System Properties or in your shell profile
-$env:GUROBI_HOME = "C:\gurobi1302\win64"
+$env:GUROBI_HOME = "C:\gurobi1400\win64"
 ```
 
 The build will fail with a linker error if `GUROBI_HOME` is not set or the library is not found.
@@ -99,12 +99,15 @@ cargo run -p oximo --example lot_sizing --features gurobi
 `Gurobi.solve` builds a fresh Gurobi model for each call. To re-solve one model many
 times (parameter sweeps, sensitivity studies, column generation, rolling horizons, etc)
 build a resident handle with `Gurobi.persistent()` and call `solve` on it.
-`GurobiPersistent` is a plain `Solver`, it keeps the Gurobi instance resident and,
-when only objective coefficients or variable bounds changed since the last call,
-pushes those deltas through Gurobi's attribute API (`Obj`, `LB`, `UB`, `ObjCon`) and
-warm-starts. Any structural change (new rows/columns, changed matrix coefficients or
-row bounds, flipped integrality or sense, or a quadratic/nonlinear objective) triggers
-a transparent rebuild, so results always match a cold solve.
+`GurobiPersistent` is a plain `Solver` that keeps the Gurobi instance resident and
+updates it in place when it can:
+
+- Parameter changes update the affected variable bounds, objective, and constraints,
+  including quadratic and nonlinear ones.
+- In linear models, objective coefficients and variable bounds changed directly on the
+  model are also updated in place.
+
+Other changes trigger a rebuild.
 
 ## Options
 
@@ -124,7 +127,7 @@ a transparent rebuild, so results always match a cold solve.
 |--------------------------------|--------|------------------|
 | `.mip_gap(f64)`                | double | `MIPGap`         |
 | `.presolve(GurobiPresolve)`    | int    | `Presolve`       |
-| `.method(i32)`                 | int    | `Method`         |
+| `.method(GurobiMethod)`        | int    | `Method`         |
 | `.concurrent_mip(i32)`         | int    | `ConcurrentMIP`  |
 | `.mip_focus(i32)`              | int    | `MIPFocus`       |
 | `.mip_gap_abs(f64)`            | double | `MIPGapAbs`      |
@@ -138,21 +141,21 @@ a transparent rebuild, so results always match a cold solve.
 | `.log_file(impl Into<String>)` | str    | `LogFile`        |
 | `.mem_limit(f64)`              | double | `MemLimit`       |
 
-For Gurobi 13's Primal-Dual Hybrid Gradient method, use
-`GurobiOptions::default().method(oximo_gurobi::GRB_METHOD_PDHG)` (see [Installing and Running GPU-enabled Gurobi](https://support.gurobi.com/hc/en-us/articles/43498824105873-Installing-and-Running-GPU-enabled-Gurobi)).
+For the Primal-Dual Hybrid Gradient method, use
+`GurobiOptions::default().method(GurobiMethod::Pdhg)` (see [Installing and Running GPU-enabled Gurobi](https://support.gurobi.com/hc/en-us/articles/43498824105873-Installing-and-Running-GPU-enabled-Gurobi)).
 
 Full list of supported parameters is in [src/options.rs](src/options.rs). See the [Gurobi parameter reference](https://docs.gurobi.com/projects/optimizer/en/current/reference/parameters.html) for semantics.
 
 ```rust,ignore
 use std::time::Duration;
-use oximo_gurobi::GurobiOptions;
-use oximo_solver::{Presolve, UniversalOptionsExt, MipOptionsExt};
+use oximo_gurobi::{GurobiOptions, GurobiPresolve};
+use oximo_solver::UniversalOptionsExt;
 
 let opts = GurobiOptions::default()
     .time_limit(Duration::from_secs(120))
     .threads(8)
     .mip_gap(0.01)
-    .presolve(Presolve::Aggressive)
+    .presolve(GurobiPresolve::Aggressive)
     .mip_focus(1)
     .concurrent_mip(2)
     .seed(101)

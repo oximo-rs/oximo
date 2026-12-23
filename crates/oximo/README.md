@@ -85,7 +85,7 @@ solved depends on the selected backend:
 | ------------------------- | ------------------------------------------------------------ | ------- |
 | `io`                      | NL, MPS, and LP file readers and writers                     | yes     |
 | `highs`                   | HiGHS solver (bundled, requires a C/C++ compiler)            | no      |
-| `gurobi`                  | Gurobi v13+ solver (requires licensed install)               | no      |
+| `gurobi`                  | Gurobi v14+ solver (requires licensed install)               | no      |
 | `mosek`                   | MOSEK 11.2 solver                                            | no      |
 | `gams`                    | GAMS bridge                                                  | no      |
 | `baron`                   | BARON - global non-convex solver (requires licensed install) | no      |

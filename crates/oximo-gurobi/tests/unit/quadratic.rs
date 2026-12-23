@@ -287,10 +287,10 @@ fn sparse_conversion_matches_generic_coefficients_and_evaluations() {
     let vars = add_variables(&mut native, prepared.variables()).unwrap();
     let q = prepared.quadratic(root.id()).unwrap();
     let actual = quadratic_expression(&q, &vars);
-    let lowered = lower_root(prepared.arena(), root.id(), vars.len()).unwrap();
-    let LoweredExpr::Quadratic(expected) = &lowered.value else { panic!("quadratic reference") };
+    let lowered = lower_objective(prepared.arena(), root.id(), vars.len()).unwrap();
+    assert!(lowered.tree.is_none());
     assert_eq!(lowered.recipe.definitions(), 0);
-    let expected = expected.to_native(&vars);
+    let expected = lowered.polynomial.to_native(&vars);
 
     let (aq, al) = actual.into_parts();
     let (eq, el) = expected.into_parts();
@@ -510,7 +510,6 @@ fn objectives_preserve_sense_offset_and_have_no_nonlinear_auxiliaries() {
             assert_eq!(built.model.get_attr(attr::NumGenConstrs).unwrap(), 0);
             assert_eq!(built.model.get_attr(attr::ObjCon).unwrap(), 3.0);
             assert!(built.objective_variables.is_empty() && built.objective_generated.is_empty());
-            assert_eq!(built.obj_constant, 0.0);
 
             built.model.optimize().unwrap();
             assert!((built.model.get_attr(attr::ObjVal).unwrap() - 3.0).abs() < 1e-8);

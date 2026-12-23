@@ -15,6 +15,51 @@ pub enum GurobiPresolve {
     Aggressive,
 }
 
+/// Algorithm for continuous models and the root relaxation of a MIP.
+///
+/// Maps to the Gurobi `Method` parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GurobiMethod {
+    /// Automatic (`-1`).
+    Auto = -1,
+    /// Primal simplex (`0`).
+    PrimalSimplex = 0,
+    /// Dual simplex (`1`).
+    DualSimplex = 1,
+    /// Barrier (`2`).
+    Barrier = 2,
+    /// Concurrent (`3`).
+    Concurrent = 3,
+    /// Deterministic concurrent (`4`).
+    DeterministicConcurrent = 4,
+    /// Primal-Dual Hybrid Gradient (`6`).
+    Pdhg = 6,
+    /// Nonlinear barrier (`7`).
+    NlBarrier = 7,
+}
+
+/// Which optimum to search for in continuous nonconvex models.
+///
+/// Maps to the Gurobi `OptimalityTarget` parameter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum GurobiOptimalityTarget {
+    /// Automatic (`-1`).
+    Auto = -1,
+    /// A global optimum (`0`).
+    Global = 0,
+    /// A local optimum (`1`). Such a solve ends as
+    /// [`LocallyOptimal`](oximo_solver::TerminationStatus::LocallyOptimal), without a
+    /// best bound or gap, or as
+    /// [`LocallyInfeasible`](oximo_solver::TerminationStatus::LocallyInfeasible), which
+    /// does not prove infeasibility and so gives no IIS.
+    ///
+    /// Gurobi rejects this for models with discrete variables, SOS constraints, or
+    /// `abs`, `min` or `max`.
+    Local = 1,
+}
+
 /// Gurobi-specific solver options.
 ///
 /// Universal options (`time_limit`, `threads`, `verbose`) come from the embedded
@@ -81,7 +126,6 @@ impl GurobiOptions {
         (dbl, optimality_tol, OptimalityTol),
         (dbl, psd_tol, PSDTol),
         // Simplex
-        (int, method, Method),
         (dbl, perturb_value, PerturbValue),
         (dbl, obj_scale, ObjScale),
         (int, scale_flag, ScaleFlag),
@@ -131,6 +175,7 @@ impl GurobiOptions {
         (int, flow_path_cuts, FlowPathCuts),
         (int, gub_cover_cuts, GUBCoverCuts),
         (int, implied_cuts, ImpliedCuts),
+        (int, dual_implied_cuts, DualImpliedCuts),
         (int, proj_implied_cuts, ProjImpliedCuts),
         (int, mip_sep_cuts, MIPSepCuts),
         (int, mir_cuts, MIRCuts),
@@ -282,7 +327,18 @@ impl GurobiOptions {
         (dbl, improve_start_work, ImproveStartWork),
         (int, master_knapsack_cuts, MasterKnapsackCuts),
         (int, obj_pass_number, ObjPassNumber),
-        (int, optimality_target, OptimalityTarget),
+    );
+
+    // Gurobi 14 nonlinear-barrier, PDHG, and MIP heuristic and cut parameters.
+    gurobi_params!(
+        (dbl, nl_bar_init_mu, NLBarInitMu),
+        (dbl, nl_bar_start_push, NLBarStartPush),
+        (dbl, pdhg_early_crossover, PDHGEarlyCrossover),
+        (dbl, pdhg_mip_heur_time, PDHGMIPHeurTime),
+        (dbl, pdhg_mip_heur_work, PDHGMIPHeurWork),
+        (int, pdhg_mip_heur_solutions, PDHGMIPHeurSolutions),
+        (int, no_rel_tree_heur, NoRelTreeHeur),
+        (int, oa_cuts, OACuts),
     );
 }
 
@@ -290,6 +346,20 @@ impl GurobiOptions {
     #[must_use]
     pub fn mip_gap(mut self, gap: f64) -> Self {
         self.mip_gap = Some(gap);
+        self
+    }
+
+    /// Set the algorithm for continuous models and the root relaxation of a MIP.
+    #[must_use]
+    pub fn method(mut self, method: GurobiMethod) -> Self {
+        self.int_params.push((IntParam::Method, method as i32));
+        self
+    }
+
+    /// Search for a global or a local optimum of a continuous nonconvex model.
+    #[must_use]
+    pub fn optimality_target(mut self, target: GurobiOptimalityTarget) -> Self {
+        self.int_params.push((IntParam::OptimalityTarget, target as i32));
         self
     }
 
@@ -416,6 +486,22 @@ mod tests {
         assert_eq!(o.int_params, vec![(IntParam::ConcurrentMIP, 2), (IntParam::Seed, 123)]);
         assert_eq!(o.double_params, vec![(DoubleParam::MIPGapAbs, 1e-4)]);
         assert_eq!(o.str_params, vec![(StrParam::LogFile, "solve.log".to_owned())]);
+    }
+
+    #[test]
+    fn typed_choices_set_native_values() {
+        let o = GurobiOptions::default()
+            .method(GurobiMethod::Pdhg)
+            .method(GurobiMethod::NlBarrier)
+            .optimality_target(GurobiOptimalityTarget::Local);
+        assert_eq!(
+            o.int_params,
+            vec![
+                (IntParam::Method, gurobi_rs::GRB_METHOD_PDHG),
+                (IntParam::Method, gurobi_rs::GRB_METHOD_NLBARRIER),
+                (IntParam::OptimalityTarget, 1),
+            ]
+        );
     }
 
     #[test]

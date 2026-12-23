@@ -2,12 +2,12 @@
 //!
 //! Gurobi's C API is serial, so parallelism is focused on preparing plain
 //! native buffers by using CSR-formatted rows with native column indices,
-//! NUL-terminated names, and owned quadratic or general-constraint payloads.
+//! NUL-terminated names, and owned quadratic, nonlinear or general-constraint payloads.
 
 use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 
-use gurobi_rs::{Constr, ConstrSense, GenConstr, QConstr, Var};
+use gurobi_rs::{Constr, ConstrSense, GenConstr, NLConstr, QConstr, Var};
 use oximo_core::Sense;
 use oximo_solver::SolverError;
 use rayon::prelude::*;
@@ -616,7 +616,6 @@ pub(crate) fn add_columns(
 pub(crate) enum GeneralRow {
     Abs { name: CString, result: i32, argument: i32 },
     Extremum { name: CString, result: i32, arguments: Vec<i32>, is_min: bool },
-    Nl { name: CString, result: i32, opcode: Vec<i32>, data: Vec<f64>, parent: Vec<i32> },
 }
 
 impl GeneralRow {
@@ -631,11 +630,33 @@ impl GeneralRow {
             Self::Extremum { name, result, arguments, is_min: false } => {
                 model.add_genconstr_max_raw(name, *result, arguments, -gurobi_rs::INFINITY)
             }
-            Self::Nl { name, result, opcode, data, parent } => {
-                model.add_genconstr_nl_raw(name, *result, opcode, data, parent)
-            }
         }
         .map_err(map_gurobi_err)
+    }
+}
+
+/// An expression tree in Gurobi's preorder arrays, with native column indices
+/// in the `data` of its `Variable` nodes.
+pub(crate) struct NativeTree {
+    pub opcode: Vec<i32>,
+    pub data: Vec<f64>,
+    pub parent: Vec<i32>,
+}
+
+/// One native nonlinear constraint `tree sense rhs`.
+pub(crate) struct NlRow {
+    pub name: CString,
+    pub tree: NativeTree,
+    pub sense: ConstrSense,
+    pub rhs: f64,
+}
+
+impl NlRow {
+    pub(crate) fn upload(&self, model: &mut gurobi_rs::Model) -> Result<NLConstr, SolverError> {
+        let NativeTree { opcode, data, parent } = &self.tree;
+        model
+            .add_nlconstr_raw(&self.name, opcode, data, parent, self.sense, self.rhs)
+            .map_err(map_gurobi_err)
     }
 }
 
