@@ -13,7 +13,6 @@
 
 use oximo_core::ModelCore;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -204,7 +203,7 @@ struct ParsedMps {
     range_vector: Option<String>,
     bounds_vector: Option<String>,
     objective_quadratic_source: Option<&'static str>,
-    quadratic_rows: HashSet<String>,
+    quadratic_rows: FxHashSet<String>,
     sos: Vec<ParsedSos>,
     current_sos: Option<usize>,
     indicators: Vec<(String, String, bool)>,
@@ -242,7 +241,7 @@ impl ParsedMps {
             range_vector: None,
             bounds_vector: None,
             objective_quadratic_source: None,
-            quadratic_rows: HashSet::new(),
+            quadratic_rows: FxHashSet::default(),
             sos: Vec::new(),
             current_sos: None,
             indicators: Vec::new(),
@@ -1293,7 +1292,7 @@ fn build_mps_model(data: ParsedMps) -> Result<Model, IoError> {
             return Err(invalid_mps(1, 1, format!("row {row_name:?} has multiple indicators")));
         }
     }
-    let mut sos_names = HashSet::new();
+    let mut sos_names = FxHashSet::default();
     for set in &data.sos {
         if !sos_names.insert(set.name.clone()) {
             return Err(invalid_mps(1, 1, format!("duplicate SOS name {:?}", set.name)));
@@ -1301,7 +1300,7 @@ fn build_mps_model(data: ParsedMps) -> Result<Model, IoError> {
         if set.members.is_empty() {
             return Err(invalid_mps(1, 1, format!("SOS {:?} has no members", set.name)));
         }
-        let mut members = HashSet::new();
+        let mut members = FxHashSet::default();
         let mut weights = Vec::new();
         for (var, weight) in &set.members {
             if !data.column_index.contains_key(var) {
@@ -1725,7 +1724,7 @@ fn write_mps_with_indicators<W: Write>(
         })
         .collect();
     let mut raw_row_names = Vec::new();
-    let mut used: HashSet<String> =
+    let mut used: FxHashSet<String> =
         model.constraints().algebraic().iter().map(|c| c.name.to_string()).collect();
     for c in model.constraints().algebraic() {
         let terms = extract_quadratic(&arena, c.lhs).ok_or_else(|| IoError::Nonlinear {

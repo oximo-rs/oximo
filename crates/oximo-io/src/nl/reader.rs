@@ -990,7 +990,7 @@ fn split_comment(s: &str) -> (&str, Option<&str>) {
     }
 }
 fn ensure_unique(xs: &[String], what: &str) -> Result<(), IoError> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     for x in xs {
         if !seen.insert(x) {
             return Err(invalid("sidecar", format!("duplicate {what} name {x}")));

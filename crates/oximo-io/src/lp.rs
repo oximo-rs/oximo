@@ -18,14 +18,13 @@
 //! - IBM, "Constraints in LP file format." <https://www.ibm.com/docs/en/icos/22.1.0?topic=representation-constraints-in-lp-file-format>
 
 use oximo_core::ModelCore;
-use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use oximo_core::{Domain, Model, ObjectiveSense, Relate, Sense, SosType, var_name};
 use oximo_expr::{Expr, QuadraticTerms, describe_nonlinear_term, extract_quadratic};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::IoError;
 
@@ -388,7 +387,7 @@ fn degree(a: &Ast) -> u32 {
 
 fn lower<'a>(
     m: &'a ModelCore,
-    vars: &HashMap<String, Expr<'a>>,
+    vars: &FxHashMap<String, Expr<'a>>,
     a: Ast,
 ) -> Result<Expr<'a>, IoError> {
     match a {
@@ -417,7 +416,7 @@ fn lower<'a>(
 struct ParsedLp {
     sense: Option<ObjectiveSense>,
     rows: Vec<(String, Ast, Sense, f64)>,
-    bounds: HashMap<String, DeclaredBounds>,
+    bounds: FxHashMap<String, DeclaredBounds>,
     general: Vec<String>,
     binary: Vec<String>,
     semi: Vec<String>,
@@ -745,14 +744,14 @@ fn build_model(
     let general_names: FxHashSet<String> = p.general.iter().cloned().collect();
     let binary_names: FxHashSet<String> = p.binary.iter().cloned().collect();
     let semi_names: FxHashSet<String> = p.semi.iter().cloned().collect();
-    let mut sos_names = HashSet::new();
+    let mut sos_names = FxHashSet::default();
     for sos in &p.sos {
         let name = &sos.name;
         let members = &sos.members;
         if !sos_names.insert(name.clone()) {
             return Err(invalid_lp(1, 1, format!("duplicate SOS name {name:?}")));
         }
-        let mut vars_seen = HashSet::new();
+        let mut vars_seen = FxHashSet::default();
         let mut weights_seen = Vec::new();
         for (var, weight) in members {
             if !vars_seen.insert(var) || weights_seen.contains(weight) {
@@ -782,7 +781,7 @@ fn build_model(
         validate_lp_variable_name(name)?;
     }
     let m = Model::untyped(model_name);
-    let mut vars = HashMap::new();
+    let mut vars = FxHashMap::default();
     for var_name in &p.vars {
         let declared = p.bounds.get(var_name);
         let (lb, mut ub) = declared.map_or((0.0, f64::INFINITY), DeclaredBounds::resolve);
@@ -813,7 +812,7 @@ fn build_model(
             m.__var(var_name.clone()).bounds(lb, ub).domain(domain).build().as_dynamic(),
         );
     }
-    let mut used_names = HashSet::new();
+    let mut used_names = FxHashSet::default();
     for (name, _, _, _) in &p.rows {
         if name.is_empty() {
             continue;
@@ -1368,8 +1367,6 @@ pub fn write_lp<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError>
 
     let sos = model.sos_constraints();
     if sos.iter().any(|constraint| constraint.active) {
-        let vars_by_id: HashMap<oximo_core::VarId, &str> =
-            vars.iter().map(|v| (v.id, v.name.as_str())).collect();
         writeln!(out, "SOS")?;
         for s in sos.iter().filter(|constraint| constraint.active) {
             validate_lp_row_name(&s.name)?;
@@ -1383,7 +1380,8 @@ pub fn write_lp<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError>
                 }
             )?;
             for member in &s.members {
-                let name = vars_by_id.get(&member.variable).copied().unwrap_or("<unknown>");
+                let name =
+                    vars.get(member.variable.index()).map_or("<unknown>", |v| v.name.as_str());
                 write!(out, " {} : {}", name, member.weight)?;
             }
             writeln!(out)?;
