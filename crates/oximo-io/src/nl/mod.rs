@@ -52,6 +52,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use crate::error::IoError;
+use permute::Permutation;
 use writer::Writer;
 
 /// Write `model` to `out` using default options (ASCII, comments on,
@@ -89,6 +90,15 @@ pub fn write_nl_with<W: Write>(
     out: &mut W,
     opts: &WriteOptions,
 ) -> Result<(), IoError> {
+    write_model(model, out, opts).map(|_| ())
+}
+
+/// Write `model` to `out` and return the NL ordering of its variables and rows.
+fn write_model<W: Write>(
+    model: &ModelCore,
+    out: &mut W,
+    opts: &WriteOptions,
+) -> Result<Permutation, IoError> {
     if model.has_active_psd_constraints() {
         return Err(IoError::Conic);
     }
@@ -124,7 +134,7 @@ pub fn write_nl_with<W: Write>(
         objective.as_ref(),
         opts.nonfinite_strings,
     )?;
-    let perm = permute::Permutation::build(&vars, &analysis);
+    let perm = Permutation::build(&vars, &analysis);
     let stats = header::Stats::build(&vars, constraints, &analysis, &perm, opts);
 
     let mut w = Writer::new(out, opts);
@@ -140,7 +150,7 @@ pub fn write_nl_with<W: Write>(
         &stats,
         opts,
     )?;
-    Ok(())
+    Ok(perm)
 }
 
 /// Convenience: render the `.nl` file into a `String`. ASCII output only.
@@ -175,41 +185,28 @@ pub fn to_nl_string_with(model: &ModelCore, opts: &WriteOptions) -> Result<Strin
 /// Returns [`IoError`] on I/O failure or model-content errors.
 pub fn write_nl_files(model: &ModelCore, stub: &Path, opts: &WriteOptions) -> Result<(), IoError> {
     model.ensure_gdp_reformulated().map_err(|_| IoError::UnreformulatedGdp)?;
-    write_file(&stub.with_extension("nl"), |f| write_nl_with(model, f, opts))?;
+    let perm = write_file(&stub.with_extension("nl"), |f| write_model(model, f, opts))?;
     if opts.aux_files {
-        write_aux_files(model, stub, opts.nonfinite_strings)?;
+        write_aux_files(model, stub, &perm)?;
     }
     Ok(())
 }
 
 /// Create `path` and write it through a buffer, reporting errors from the final flush.
-fn write_file(
+fn write_file<T>(
     path: &Path,
-    write: impl FnOnce(&mut BufWriter<File>) -> Result<(), IoError>,
-) -> Result<(), IoError> {
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<T, IoError>,
+) -> Result<T, IoError> {
     let mut f = BufWriter::new(File::create(path)?);
-    write(&mut f)?;
+    let value = write(&mut f)?;
     f.flush()?;
-    Ok(())
+    Ok(value)
 }
 
-fn write_aux_files(model: &ModelCore, stub: &Path, nonfinite_strings: bool) -> Result<(), IoError> {
-    let vars = model.resolved_variables();
+fn write_aux_files(model: &ModelCore, stub: &Path, perm: &Permutation) -> Result<(), IoError> {
+    let vars = model.variables();
     let model_constraints = model.constraints();
     let constraints = model_constraints.algebraic();
-    model.ensure_objective_declared().map_err(|_| IoError::NoObjective)?;
-    model.ensure_gdp_reformulated().map_err(|_| IoError::UnreformulatedGdp)?;
-    let objective = model.objective().clone();
-
-    let arena = model.arena();
-    let analysis = analyze::Analysis::build(
-        &arena,
-        &vars,
-        constraints,
-        objective.as_ref(),
-        nonfinite_strings,
-    )?;
-    let perm = permute::Permutation::build(&vars, &analysis);
 
     write_file(&stub.with_extension("row"), |f| {
         for &orig in &perm.con_order {
@@ -218,7 +215,7 @@ fn write_aux_files(model: &ModelCore, stub: &Path, nonfinite_strings: bool) -> R
         // AMPL `.row` includes objective names after constraint names.
         // oximo has at most one objective (for now), and none at all for a
         // feasibility model.
-        if objective.is_some() {
+        if model.objective().is_some() {
             writeln!(f, "{}", model.name)?;
         }
         Ok(())
