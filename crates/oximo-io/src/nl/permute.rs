@@ -19,7 +19,6 @@
 
 use oximo_core::{Domain, ResolvedVariable};
 use oximo_expr::VarId;
-use rustc_hash::FxHashMap;
 
 use super::analyze::Analysis;
 
@@ -81,8 +80,8 @@ fn bucket_for(v: &ResolvedVariable, analysis: &Analysis) -> Bucket {
 pub(crate) struct Permutation {
     /// NL-index -> original VarId.
     pub(crate) var_order: Vec<VarId>,
-    /// VarId -> NL-index.
-    pub(crate) var_index: FxHashMap<VarId, u32>,
+    /// `VarId::index()` -> NL-index.
+    pub(crate) var_index: Vec<u32>,
     /// NL-index -> original constraint index.
     pub(crate) con_order: Vec<usize>,
 }
@@ -94,9 +93,9 @@ impl Permutation {
         indexed.sort_by_key(|(i, b)| (b.order(), *i));
 
         let var_order: Vec<VarId> = indexed.iter().map(|(i, _)| vars[*i].id).collect();
-        let mut var_index: FxHashMap<VarId, u32> = FxHashMap::default();
+        let mut var_index = vec![0; vars.len()];
         for (nl_idx, vid) in var_order.iter().enumerate() {
-            var_index.insert(*vid, u32::try_from(nl_idx).expect("var count overflow"));
+            var_index[vid.index()] = u32::try_from(nl_idx).expect("var count overflow");
         }
 
         // Constraints: nonlinear first (original order), then linear (original order).

@@ -179,7 +179,7 @@ fn write_x_segment<W: Write>(
     for &vid in &perm.var_order {
         let v = &vars[vid.index()];
         if let Some(val) = v.initial {
-            let nl_idx = perm.var_index[&vid];
+            let nl_idx = perm.var_index[vid.index()];
             w.int(i64::from(nl_idx))?;
             w.sep()?;
             w.dbl(val)?;
@@ -313,22 +313,22 @@ fn write_b_segment<W: Write>(
     Ok(())
 }
 
-/// Per-row var lists in NL-index order, with associated J coefficient.
+/// Fill `entries` with the row's J coefficients in NL-index order.
 fn row_entries(
     row: &Row,
     row_vars: &[VarId],
-    var_index: &FxHashMap<VarId, u32>,
-) -> Vec<(u32, f64)> {
-    let lin_map: FxHashMap<VarId, f64> = row.linear.coeffs.iter().copied().collect();
-    let mut entries: Vec<(u32, f64)> = row_vars
-        .iter()
-        .map(|v| {
-            let coef = lin_map.get(v).copied().unwrap_or(0.0);
-            (var_index[v], coef)
-        })
-        .collect();
-    entries.sort_by_key(|(col, _)| *col);
-    entries
+    var_index: &[u32],
+    coefs: &mut [f64],
+    entries: &mut Vec<(u32, f64)>,
+) {
+    for &(v, coef) in row.linear.coeffs.iter() {
+        coefs[v.index()] = coef;
+    }
+    entries.clear();
+    entries.extend(
+        row_vars.iter().map(|v| (var_index[v.index()], std::mem::take(&mut coefs[v.index()]))),
+    );
+    entries.sort_unstable_by_key(|(col, _)| *col);
 }
 
 fn write_k_segment<W: Write>(
@@ -344,7 +344,7 @@ fn write_k_segment<W: Write>(
     let mut col_counts = vec![0usize; n_var];
     for row_vars in analysis.constraint_vars_iter() {
         for v in row_vars {
-            let nl_col = perm.var_index[v] as usize;
+            let nl_col = perm.var_index[v.index()] as usize;
             col_counts[nl_col] += 1;
         }
     }
@@ -363,18 +363,20 @@ fn write_j_segments<W: Write>(
     perm: &Permutation,
     analysis: &Analysis,
 ) -> Result<(), IoError> {
+    let mut coefs = vec![0.0; perm.var_index.len()];
+    let mut entries = Vec::new();
     for (nl_idx, &orig_idx) in perm.con_order.iter().enumerate() {
         let row_vars = analysis.constraint_vars(orig_idx);
         if row_vars.is_empty() {
             continue;
         }
-        let entries = row_entries(&analysis.cons[orig_idx], row_vars, &perm.var_index);
+        row_entries(&analysis.cons[orig_idx], row_vars, &perm.var_index, &mut coefs, &mut entries);
         w.seg_header(
             b'J',
             &[i64::try_from(nl_idx).expect("J idx"), i64::try_from(entries.len()).expect("J nz")],
             None,
         )?;
-        for (col, coef) in entries {
+        for &(col, coef) in &entries {
             w.int(i64::from(col))?;
             w.sep()?;
             w.dbl(coef)?;
@@ -392,7 +394,9 @@ fn write_g_segment<W: Write>(
     let Some(obj) = analysis.obj.as_ref().filter(|_| !analysis.obj_vars.is_empty()) else {
         return Ok(());
     };
-    let entries = row_entries(obj, &analysis.obj_vars, &perm.var_index);
+    let mut coefs = vec![0.0; perm.var_index.len()];
+    let mut entries = Vec::new();
+    row_entries(obj, &analysis.obj_vars, &perm.var_index, &mut coefs, &mut entries);
     w.seg_header(b'G', &[0, i64::try_from(entries.len()).expect("G nz")], None)?;
     for (col, coef) in entries {
         w.int(i64::from(col))?;

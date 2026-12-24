@@ -1,6 +1,6 @@
 use oximo_core::prelude::*;
 use oximo_expr::evaluate;
-use oximo_io::{NlFormat, WriteOptions, read_nl, to_nl_string, write_nl_with};
+use oximo_io::{NlFormat, WriteOptions, read_nl, to_nl_string, to_nl_string_with, write_nl_with};
 
 #[test]
 fn deferred_affine_sum_inside_nonlinear_objective_roundtrips() {
@@ -27,6 +27,23 @@ fn deferred_affine_sum_inside_nonlinear_objective_roundtrips() {
             evaluate(&imported.arena(), objective.as_ref().unwrap().expr, &&values[..]).unwrap();
         assert!((actual - 1.0_f64.sin()).abs() < 1e-12, "{actual}");
     }
+}
+
+#[test]
+fn jacobian_coefficients_do_not_leak_between_rows() {
+    let m = Model::untyped("jacobian");
+    variable!(m, k, Int);
+    variable!(m, x >= 0.1);
+    variable!(m, y >= 0.1);
+    constraint!(m, a, x.ln() + 3.0 * y + 5.0 * k <= 1.0);
+    constraint!(m, b, y.ln() + 2.0 * x <= 1.0);
+    constraint!(m, c, 7.0 * k + 4.0 * y <= 1.0);
+    objective!(m, Min, x.exp() + 6.0 * k);
+    let nl = to_nl_string_with(&m, &WriteOptions::ascii_lean()).unwrap();
+    assert!(
+        nl.ends_with("J0 3\n0 0\n1 3\n2 5\nJ1 2\n0 2\n1 0\nJ2 2\n1 4\n2 7\nG0 2\n0 0\n2 6\n"),
+        "{nl}"
+    );
 }
 
 #[test]

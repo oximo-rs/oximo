@@ -59,7 +59,7 @@ impl<'a> EmitCache<'a> {
 pub(crate) fn emit_residual<'a, W: Write>(
     w: &mut Writer<'_, W>,
     arena: &'a ExprArena,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     residual: &[AffineResidual],
     cache: &mut EmitCache<'a>,
 ) -> Result<(), IoError> {
@@ -86,7 +86,7 @@ pub(crate) fn emit_residual<'a, W: Write>(
 fn emit_signed<'a, W: Write>(
     w: &mut Writer<'_, W>,
     arena: &'a ExprArena,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     residual: AffineResidual,
     cache: &mut EmitCache<'a>,
 ) -> Result<(), IoError> {
@@ -114,7 +114,7 @@ enum Task {
 pub(crate) fn emit_expr<'a, W: Write>(
     w: &mut Writer<'_, W>,
     arena: &'a ExprArena,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     id: ExprId,
     cache: &mut EmitCache<'a>,
 ) -> Result<(), IoError> {
@@ -152,7 +152,7 @@ pub(crate) fn emit_expr<'a, W: Write>(
             ExprNode::Const(c) => w.num(*c)?,
             ExprNode::Var(v) => {
                 let idx = var_index
-                    .get(v)
+                    .get(v.index())
                     .copied()
                     .ok_or_else(|| IoError::UnknownVar(format!("#{}", v.index())))?;
                 w.var(idx)?;
@@ -227,7 +227,7 @@ pub(crate) fn emit_expr<'a, W: Write>(
 
 fn emit_quadratic<W: Write>(
     w: &mut Writer<'_, W>,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     q: &oximo_expr::QuadraticTerms,
     include_affine: bool,
 ) -> Result<(), IoError> {
@@ -364,7 +364,7 @@ fn emit_unary<W: Write>(w: &mut Writer<'_, W>, op: UnaryOp) -> Result<(), IoErro
 /// appears as a sub-expression inside a nonlinear residual.
 fn emit_linear_inline<W: Write>(
     w: &mut Writer<'_, W>,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     coeffs: &[(VarId, f64)],
     constant: f64,
 ) -> Result<(), IoError> {
@@ -405,12 +405,14 @@ fn emit_linear_inline<W: Write>(
 
 fn emit_term<W: Write>(
     w: &mut Writer<'_, W>,
-    var_index: &FxHashMap<VarId, u32>,
+    var_index: &[u32],
     v: VarId,
     c: f64,
 ) -> Result<(), IoError> {
-    let idx =
-        var_index.get(&v).copied().ok_or_else(|| IoError::UnknownVar(format!("#{}", v.index())))?;
+    let idx = var_index
+        .get(v.index())
+        .copied()
+        .ok_or_else(|| IoError::UnknownVar(format!("#{}", v.index())))?;
     if (c - 1.0).abs() == 0.0 {
         w.var(idx)?;
     } else {
@@ -430,7 +432,7 @@ mod tests {
         let x = VarId(0);
         let y = VarId(1);
         let monomials = [(x, x, 1.0), (y, x, 1.0), (y, y, 1.0)];
-        let var_index = FxHashMap::from_iter([(x, 0), (y, 1)]);
+        let var_index = [0, 1];
         let opts = super::super::options::WriteOptions::ascii_lean();
         let expected = [
             "n0\n",
@@ -470,7 +472,7 @@ mod tests {
         let scaled = arena.push(ExprNode::Mul(vec![large, var].into()));
         let constant_overflow = arena.push(ExprNode::Add(vec![large, large].into()));
         let coefficient_overflow = arena.push(ExprNode::Add(vec![scaled, scaled].into()));
-        let var_index = FxHashMap::from_iter([(VarId(0), 0)]);
+        let var_index = [0];
         let opts = super::super::options::WriteOptions::ascii_lean();
         for (root, child) in [
             (constant_overflow, format!("n{}\n", f64::MAX)),
