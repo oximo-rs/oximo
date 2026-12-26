@@ -14,6 +14,9 @@ smallvec = { workspace = true, features = ["union"] }
 rustc-hash.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
 [lints]
 workspace = true
 
@@ -27,4 +30,8 @@ harness = false
 
 [[bench]]
 name = "construction"
+harness = false
+
+[[bench]]
+name = "affine_sums"
 harness = false

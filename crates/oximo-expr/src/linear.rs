@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::arena::{
     ArenaAccess, Children, ConstructionResult, ExprArena, ExprId, ExprNode, UnaryOp, VarId,
 };
+use crate::coeff_accum::CoeffAccum;
 
 const MAX_EAGER_COEFFICIENTS: usize = 32;
 const MAX_EAGER_NODES: usize = 64;
@@ -379,55 +380,6 @@ impl<'a> LinearTerms<'a> {
     }
 }
 
-/// Accumulator that merges duplicate `(VarId, coeff)` terms while
-/// preserving the order each variable is first seen.
-#[derive(Debug)]
-pub(crate) struct CoeffAccum {
-    pub(crate) coeffs: Vec<(VarId, f64)>,
-    slot: FxHashMap<VarId, usize>,
-}
-
-impl CoeffAccum {
-    pub(crate) fn clear(&mut self) {
-        self.coeffs.clear();
-        self.slot.clear();
-    }
-    pub(crate) fn with_capacity(n: usize) -> Self {
-        Self {
-            coeffs: Vec::with_capacity(n),
-            slot: FxHashMap::with_capacity_and_hasher(n, FxBuildHasher),
-        }
-    }
-
-    /// Add `c` to `v`'s running coefficient, appending `v` the first time it is
-    /// seen.
-    pub(crate) fn add(&mut self, v: VarId, c: f64) {
-        match self.slot.entry(v) {
-            std::collections::hash_map::Entry::Occupied(slot) => self.coeffs[*slot.get()].1 += c,
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(self.coeffs.len());
-                self.coeffs.push((v, c));
-            }
-        }
-    }
-
-    /// Make room for `n` more distinct variables.
-    pub(crate) fn reserve(&mut self, n: usize) {
-        self.coeffs.reserve(n);
-        self.slot.reserve(n);
-    }
-
-    pub(crate) fn extend_from_slice(&mut self, terms: &[(VarId, f64)]) {
-        for &(v, c) in terms {
-            self.add(v, c);
-        }
-    }
-
-    pub(crate) fn into_coeffs(self) -> Vec<(VarId, f64)> {
-        self.coeffs
-    }
-}
-
 /// Try to interpret `id` as a linear expression. Returns `None` for any
 /// nonlinear node (Mul of two non-constants, Pow, transcendentals, ...).
 ///
@@ -604,7 +556,7 @@ fn nested_flat_linear<'a, A: ArenaAccess + ?Sized>(
             _ => n,
         })
         .min(arena.len());
-    let mut acc = CoeffAccum::with_capacity(capacity);
+    let mut acc = CoeffAccum::<f64>::with_capacity(capacity);
     let mut constant = 0.0;
 
     // The fold's magnitude bound.
@@ -853,7 +805,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                         _ => return Continue(child),
                     }
                 }
-                Break(Some(LinearTerms::owned(std::mem::take(&mut acc.coeffs), *constant)))
+                Break(Some(LinearTerms::owned(acc.take_coeffs(), *constant)))
             }
             LinearState::Scale { child, value, scalar, negate } => {
                 if let Some(child) = child.take() {

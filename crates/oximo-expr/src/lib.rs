@@ -7,6 +7,7 @@ mod analysis;
 mod arena;
 mod captured;
 mod classify;
+mod coeff_accum;
 mod compensated_sum;
 mod convexity;
 pub mod degree;
