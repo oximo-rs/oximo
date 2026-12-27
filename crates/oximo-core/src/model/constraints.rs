@@ -1,5 +1,6 @@
 //! Constraint registration and typed registry inspection.
 
+use super::family_names::FamilyKeys;
 use super::{ModelCore, validate_batch_names};
 use crate::constraint::{
     AffineRhs, AlgebraicConstraint, ConstraintHandle, ConstraintId, IntoRhs,
@@ -511,6 +512,7 @@ impl ModelCore {
         &self,
         items: impl IntoIterator<Item = PendingConstraint>,
         count: usize,
+        deferred: Option<FamilyKeys<'_>>,
     ) -> Vec<ConstraintId> {
         let mut names = self.constraint_names_mut();
         let mut constraints = self.constraints.borrow_mut();
@@ -520,7 +522,13 @@ impl ModelCore {
             u32::try_from(final_count - 1).expect("constraint count overflow");
         }
         constraints.reserve(count);
-        names.reserve(count);
+
+        if let Some(family) = deferred {
+            let first = u32::try_from(constraints.len()).expect("checked constraint count");
+            names.defer(family, ConstraintId(first));
+        } else {
+            names.reserve(count);
+        }
         let mut ids = Vec::with_capacity(count);
         let mut semantics = None;
 
@@ -561,7 +569,10 @@ impl ModelCore {
                     item.alternative,
                 );
             }
-            names.insert(item.name, id);
+
+            if deferred.is_none() {
+                names.insert(item.name, id);
+            }
             ids.push(id);
         }
         self.invalidate_signature();

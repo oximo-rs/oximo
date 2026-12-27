@@ -1,5 +1,6 @@
 mod constraints;
 mod dependencies;
+mod family_names;
 mod indexed;
 mod lineage;
 mod semantic;
@@ -39,7 +40,7 @@ use crate::var::Variable;
 use crate::{PsdConstraint, PsdConstraintId};
 use oximo_expr::{
     Constant, Degree, EvalError, Expr, ExprArena, ExprArenaCell, ExprArenaSnapshot, ModelId,
-    ModelMismatchError, ParamId, VarId,
+    ModelMismatchError,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use smol_str::SmolStr;
@@ -121,10 +122,10 @@ pub struct ModelCore {
     pub name: SmolStr,
     pub(crate) arena: ExprArenaCell,
     pub(crate) variables: SharedCell<Vec<Variable>>,
-    pub(crate) var_names: SharedCell<FxHashMap<SmolStr, VarId>>,
+    pub(crate) var_names: SharedCell<family_names::NameIndex>,
     pub(crate) parameters: SharedCell<Vec<Parameter>>,
     lineage: lineage::ModelLineage,
-    pub(crate) param_names: SharedCell<FxHashMap<SmolStr, ParamId>>,
+    pub(crate) param_names: SharedCell<family_names::NameIndex>,
     pub(crate) semantics: LazySharedCell<semantic::SemanticRegistry>,
     implicit_scalars: Cell<bool>,
     scalar_declarations: Cell<usize>,
@@ -344,10 +345,10 @@ impl ModelCore {
             gdp: RefCell::new(crate::gdp::GdpData::default()),
             arena: ExprArenaCell::new(ExprArena::new()),
             variables: SharedCell::new(Vec::new()),
-            var_names: SharedCell::new(FxHashMap::default()),
+            var_names: SharedCell::new(family_names::NameIndex::default()),
             parameters: SharedCell::new(Vec::new()),
             lineage: lineage::ModelLineage::default(),
-            param_names: SharedCell::new(FxHashMap::default()),
+            param_names: SharedCell::new(family_names::NameIndex::default()),
             semantics: LazySharedCell::default(),
             implicit_scalars: Cell::new(true),
             scalar_declarations: Cell::new(0),

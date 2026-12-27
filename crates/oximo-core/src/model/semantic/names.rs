@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
+use crate::model::family_names::{FamilyKeys, FamilyNames};
 use crate::{
     ConstraintId, IndicatorConstraintId, PsdConstraintId, SemanticConstraintId, SocConstraintId,
     SosConstraintId,
@@ -16,6 +17,7 @@ const COLLISION: u64 = 1 << 63;
 pub(crate) struct ConstraintNames {
     entries: FxHashMap<SmolStr, u64>,
     collisions: Vec<Vec<SemanticConstraintId>>,
+    families: FamilyNames,
 }
 
 /// Pack a constraint's registry tag and native index into one name-table value.
@@ -49,8 +51,13 @@ impl ConstraintNames {
     /// Return the ID only when the name identifies exactly one constraint.
     #[inline]
     pub(crate) fn unique_id(&self, name: &str) -> Option<SemanticConstraintId> {
-        let value = *self.entries.get(name)?;
-        (value & COLLISION == 0).then(|| decode(value))
+        let mut ids = self.ids(name);
+        ids.next().filter(|_| ids.next().is_none())
+    }
+
+    /// Find the named row of an unhashed scalar family.
+    fn family_id(&self, name: &str) -> Option<SemanticConstraintId> {
+        self.families.get(name).map(|index| ConstraintId(index).into())
     }
 
     /// Iterate over every constraint registered under the name.
@@ -64,12 +71,17 @@ impl ConstraintNames {
                     .as_slice()
             })
             .unwrap_or_default();
-        single.into_iter().chain(multiple.iter().copied())
+        self.family_id(name).into_iter().chain(single).chain(multiple.iter().copied())
     }
 
     /// Return whether the name exists in any constraint registry.
     pub(crate) fn contains_key(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+        self.entries.contains_key(name) || self.families.get(name).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn families_for_test(&self) -> &FamilyNames {
+        &self.families
     }
 
     /// Reserve space for additional distinct constraint names.
@@ -80,6 +92,7 @@ impl ConstraintNames {
     /// Register an ID under a name.
     pub(crate) fn insert(&mut self, name: SmolStr, id: SemanticConstraintId) {
         use std::collections::hash_map::Entry;
+        self.families.record(&name);
 
         match self.entries.entry(name) {
             Entry::Vacant(entry) => {
@@ -156,6 +169,11 @@ impl<'a, I: RegistryId> NamesRef<'a, I> {
     pub(crate) fn contains_key(&self, name: &str) -> bool {
         self.get(name).is_some()
     }
+
+    /// Whether the family can be registered with [`NamesMut::defer`].
+    pub(crate) fn can_defer(&self, family: FamilyKeys<'_>) -> bool {
+        self.names.families.can_defer(family)
+    }
 }
 
 pub(crate) struct NamesMut<'a, I> {
@@ -183,7 +201,12 @@ impl<'a, I: RegistryId> NamesMut<'a, I> {
     #[inline]
     pub(crate) fn insert_unique(&mut self, name: SmolStr, id: I) {
         use std::collections::hash_map::Entry;
-        let ConstraintNames { entries, collisions } = &mut *self.names;
+        assert!(
+            self.names.family_id(&name).and_then(I::recover).is_none(),
+            "constraint name {name:?} already registered"
+        );
+        let ConstraintNames { entries, collisions, families } = &mut *self.names;
+        families.record(&name);
 
         match entries.entry(name) {
             Entry::Vacant(entry) => {
@@ -196,6 +219,13 @@ impl<'a, I: RegistryId> NamesMut<'a, I> {
     /// Reserve shared name-table space for additional names.
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.names.reserve(additional);
+    }
+}
+
+impl NamesMut<'_, ConstraintId> {
+    /// Register the consecutive rows of a family without hashing their names.
+    pub(crate) fn defer(&mut self, family: FamilyKeys<'_>, first: ConstraintId) {
+        self.names.families.defer(family, first.0);
     }
 }
 
