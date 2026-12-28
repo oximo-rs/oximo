@@ -38,6 +38,19 @@ pub(super) fn standard_cone(members: &[Linear], head: &SocHead<Linear>) -> (Vec<
     }
 }
 
+/// Check the size of a private expression arena, including cloned source nodes,
+/// before it is allocated or grown.
+pub(super) fn check_private_nodes(required: usize, limit: Option<usize>) -> Result<(), GdpError> {
+    u32::try_from(required).map_err(|_| GdpError::Capacity)?;
+
+    match limit {
+        Some(limit) if required > limit => {
+            Err(GdpError::PlanningLimit { resource: "private expression nodes", required, limit })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Head copies `s` with their definitions `s - head` and upper bounds.
 pub(super) type HeadCopies = Vec<(VarId, Linear, f64)>;
 
@@ -448,7 +461,8 @@ impl PlanBuilder {
     /// Choose how each row that is not affine is declared.
     ///
     /// # Errors
-    /// Fails when the target supports no declaration of a row.
+    /// Fails when the target supports no declaration of a row, or when
+    /// classifying rows needs more private nodes than the planning limit.
     fn choose_functions(
         &mut self,
         source: &ExprArena,
@@ -462,13 +476,21 @@ impl PlanBuilder {
                 continue;
             }
 
-            let arena = arena.get_or_insert_with(|| {
-                let mut arena = source.__clone_with_additional_capacity(self.generated_nodes.len());
-                for node in &self.generated_nodes {
-                    arena.push(node.clone());
-                }
+            let arena = if let Some(arena) = &arena {
                 arena
-            });
+            } else {
+                let additional = self.generated_nodes.len();
+                let required = source.len().checked_add(additional).ok_or(GdpError::Capacity)?;
+                check_private_nodes(required, self.planning_limits.expression_nodes)?;
+                let largest = &mut self.report.planning.private_expression_nodes;
+                *largest = required.max(*largest);
+
+                let mut private = source.__clone_with_additional_capacity(additional);
+                for node in &self.generated_nodes {
+                    private.push(node.clone());
+                }
+                arena.insert(private)
+            };
             let class = row
                 .residual
                 .iter()

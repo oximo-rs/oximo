@@ -96,3 +96,102 @@ fn report_clones_share_data_and_mutations_preserve_model_and_clone_history() {
     drop(model);
     assert_eq!(report.rows.len(), 1);
 }
+
+oximo_solver::profile! {
+    #[derive(Debug)]
+    struct QuadraticRows;
+    name = "quadratic rows and cones";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+fn with_node_limit(options: &GdpReformulationOptions, limit: usize) -> GdpReformulationOptions {
+    options.clone().with_planning_limits(GdpPlanningLimits {
+        expression_nodes: Some(limit),
+        ..GdpPlanningLimits::default()
+    })
+}
+
+/// `required` private nodes are reported, sufficient, and necessary.
+fn assert_private_nodes<T: GdpTarget>(
+    model: &Model<T>,
+    options: &GdpReformulationOptions,
+    required: usize,
+) {
+    let summary = model.plan_gdp(options.clone()).unwrap();
+    assert_eq!(summary.planning.private_expression_nodes, required);
+    let copy = model.to_reformulated_gdp_model(with_node_limit(options, required)).unwrap();
+    assert_eq!(copy.gdp_reformulations()[0].planning, summary.planning);
+
+    if required > 0 {
+        let source = model.to_string();
+        for limit in [0, required - 1] {
+            let error = model.reformulate_gdp(with_node_limit(options, limit)).unwrap_err();
+            let resource = "private expression nodes";
+            assert_eq!(error, GdpError::PlanningLimit { resource, required, limit });
+        }
+        assert!(model.has_unreformulated_gdp());
+        assert_eq!(model.to_string(), source);
+    }
+}
+
+#[test]
+fn classifying_big_m_rows_counts_private_nodes() {
+    let model = Model::<QuadraticRows>::new("quadratic");
+    variable!(model, 0.0 <= x <= 2.0);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x * x <= 1.0);
+    let nodes = model.arena().len();
+    assert_private_nodes(&model, &BigM::default().into(), nodes);
+
+    let model = Model::<QuadraticRows>::new("cone");
+    variable!(model, 0.0 <= x <= 2.0);
+    variable!(model, 0.0 <= t <= 2.0);
+    boolean_variable!(model, a);
+    a.context().add_soc_constraint("cone", [x], t);
+    let options =
+        GdpReformulationOptions::new(BigM::default()).with_cone_output(GdpConeOutput::Algebraic);
+    let nodes = model.arena().len();
+    assert_private_nodes(&model, &options, nodes + 1);
+}
+
+#[test]
+fn rows_that_need_no_classification_use_no_private_nodes() {
+    let affine = Model::<QuadraticRows>::new("affine");
+    variable!(affine, 0.0 <= x <= 2.0);
+    boolean_variable!(affine, a);
+    disjunct_constraint!(affine, a, x <= 1.0);
+    assert_private_nodes(&affine, &BigM::default().into(), 0);
+
+    let untyped = Model::untyped("every form");
+    variable!(untyped, 0.0 <= x <= 2.0);
+    boolean_variable!(untyped, a);
+    disjunct_constraint!(untyped, a, x * x <= 1.0);
+    assert_private_nodes(&untyped, &BigM::default().into(), 0);
+}
+
+#[test]
+fn the_largest_private_arena_is_reported() {
+    macro_rules! hull_nodes {
+        ($model:expr) => {{
+            let model = $model;
+            variable!(model, 0.0 <= x <= 2.0);
+            variable!(model, 0.0 <= w <= 2.0);
+            boolean_variable!(model, a);
+            disjunct_constraint!(model, a, x * w <= 1.0);
+            let hull = Hull::default().with_quadratic(HullQuadratic::Homogeneous);
+            let nodes = model.plan_gdp(hull).unwrap().planning.private_expression_nodes;
+            assert!(nodes > model.arena().len());
+            model.plan_gdp(with_node_limit(&hull.into(), nodes)).unwrap();
+            nodes
+        }};
+    }
+
+    assert_eq!(
+        hull_nodes!(Model::<QuadraticRows>::new("typed")),
+        hull_nodes!(Model::untyped("untyped"))
+    );
+}

@@ -19,7 +19,7 @@
 use super::big_m::{
     BigMRowAnalysis, ConicBigM, analyze_big_m_row, checked_big_m_row, conic_big_m, row_m,
 };
-use super::plan::{Linear, PlanBuilder, Products};
+use super::plan::{Linear, PlanBuilder, Products, check_private_nodes};
 use super::{
     GdpError, GdpHullDomainContext, GdpHullScope, GdpMethod, GdpReformulationOptions,
     GdpSizeLimits, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic, Overrides,
@@ -69,15 +69,7 @@ impl std::ops::Deref for PlanningArena {
 
 impl PlanningArena {
     fn new(source: &ExprArena, limit: Option<usize>) -> Result<Self, GdpError> {
-        if let Some(limit) = limit
-            && source.len() > limit
-        {
-            return Err(GdpError::PlanningLimit {
-                resource: "private expression nodes",
-                required: source.len(),
-                limit,
-            });
-        }
+        check_private_nodes(source.len(), limit)?;
 
         Ok(Self {
             inner: source.__clone_with_additional_capacity(0),
@@ -89,17 +81,7 @@ impl PlanningArena {
 
     fn push(&mut self, node: ExprNode) -> Result<ExprId, GdpError> {
         let required = self.inner.len().checked_add(1).ok_or(GdpError::Capacity)?;
-        u32::try_from(required).map_err(|_| GdpError::Capacity)?;
-
-        if let Some(limit) = self.limit
-            && required > limit
-        {
-            return Err(GdpError::PlanningLimit {
-                resource: "private expression nodes",
-                required,
-                limit,
-            });
-        }
+        check_private_nodes(required, self.limit)?;
 
         Ok(self.inner.push(node))
     }
