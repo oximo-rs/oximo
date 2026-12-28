@@ -395,3 +395,90 @@ fn rotated_soc_with_constant_head() {
     let SocHead::Rotated(zu, zv) = z.head() else { panic!("rotated dual") };
     assert!(2.0 * zu * zv >= z.terms()[0].powi(2) - 1e-6, "{z:?}");
 }
+
+fn quadratic_conflict(model: &Model) -> String {
+    let options = MosekOptions::default();
+    let fresh = Mosek.solve(model, &options).unwrap_err();
+    let resident = Mosek.persistent().solve(model, &options).unwrap_err();
+    assert_eq!(fresh.to_string(), resident.to_string());
+
+    let SolverError::Nonlinear { location, .. } = fresh else { panic!("{fresh}") };
+
+    location
+}
+
+#[test]
+fn quadratic_terms_next_to_cones_or_indicators_are_reported() {
+    let model = Model::untyped("cone and quadratic row");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    soc_constraint!(model, [x] <= t);
+    constraint!(model, disk, x * x + t * t <= 4.0);
+    objective!(model, Max, x);
+    assert_eq!(quadratic_conflict(&model), "constraint \"disk\"");
+
+    let model = Model::untyped("cone and quadratic objective");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    soc_constraint!(model, [x] <= t);
+    objective!(model, Min, x * x - t);
+    assert_eq!(quadratic_conflict(&model), "the objective");
+
+    let model = Model::untyped("recognized cone and quadratic objective");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    constraint!(model, x * x <= t * t);
+    objective!(model, Min, x * x - t);
+    assert_eq!(quadratic_conflict(&model), "the objective");
+
+    let model = Model::untyped("indicator and quadratic row");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    variable!(model, y, Bin);
+    model.add_indicator_constraint("choice", y, true, x.le(1.0));
+    constraint!(model, disk, x * x + t * t <= 4.0);
+    objective!(model, Max, x);
+    assert_eq!(quadratic_conflict(&model), "constraint \"disk\"");
+}
+
+#[test]
+fn vanishing_quadratic_terms_are_accepted_next_to_cones() {
+    let model = Model::untyped("vanishing terms");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 3.0);
+    param!(model, p = 0.0);
+    soc_constraint!(model, [x] <= t);
+    constraint!(model, scaled, p * x * x + t <= 2.0);
+    constraint!(model, cancelled, x * x - x * x + t <= 2.5);
+    objective!(model, Max, x - p * x * x);
+
+    let options = MosekOptions::default();
+    let mut resident = Mosek.persistent();
+    for _ in 0..2 {
+        close(resident.solve(&model, &options).unwrap().value_of(x).unwrap().unwrap(), 2.0);
+        close(Mosek.solve(&model, &options).unwrap().value_of(x).unwrap().unwrap(), 2.0);
+
+        model.set_param(p, 0.25).unwrap();
+        let error = resident.solve(&model, &options).unwrap_err();
+        assert!(
+            matches!(&error, SolverError::Nonlinear { location, .. } if location.contains("scaled")),
+            "{error}"
+        );
+        assert_eq!(quadratic_conflict(&model), "constraint \"scaled\"");
+
+        model.set_param(p, 0.0).unwrap();
+    }
+}
+
+#[test]
+fn inactive_quadratic_rows_do_not_conflict_with_cones() {
+    let model = Model::untyped("inactive quadratic row");
+    variable!(model, 0.0 <= x <= 3.0);
+    variable!(model, 0.0 <= t <= 2.0);
+    soc_constraint!(model, [x] <= t);
+    let disk = model.add_constraint("disk", (x * x + t * t).le(1.0));
+    objective!(model, Max, x);
+    model.set_constraint_active(disk, false).unwrap();
+    let result = Mosek.solve(&model, &MosekOptions::default()).unwrap();
+    close(result.value_of(x).unwrap().unwrap(), 2.0);
+}
