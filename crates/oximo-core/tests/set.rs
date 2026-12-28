@@ -236,7 +236,7 @@ fn add_constraints_over_tuple_set_typed_closure() {
     let cols = Set::strings(["a", "b"]);
     let ij = &rows * &cols;
     let x = m.__indexed_var("x", &ij).lb(0.0).build();
-    m.__add_constraints_over("c", &ij, |(i, j): (usize, String)| (x[(i, j)]).le(5.0));
+    m.__add_constraints_over("c", &ij, |(i, j): (usize, SmolStr)| (x[(i, j)]).le(5.0));
     assert_eq!(m.num_constraints(), 4);
     assert!(m.constraint_id("c[0,a]").is_some());
     assert!(m.constraint_id("c[1,b]").is_some());
@@ -362,4 +362,43 @@ fn from_index_key_panics_on_arity_mismatch() {
 fn from_index_key_panics_on_negative_usize() {
     let k = IndexKey::Int(-1);
     let _ = usize::from_index_key(&k);
+}
+
+#[test]
+fn string_keys_decode_and_look_up_in_every_form() {
+    // The second name is too long to be stored inline.
+    let names = ["a", "a-name-that-does-not-fit-inline"];
+    let model = Model::untyped("t");
+    let sites = Set::strings(names);
+    let pairs = &sites * &sites;
+    variable!(model, x[site in sites]);
+    variable!(model, y[from in sites, to in sites]);
+
+    for (i, key) in sites.iter_ref().enumerate() {
+        let k = SmolStr::from_key_ref(key);
+        assert_eq!(k, names[i]);
+        assert_eq!(k, SmolStr::from_index_key(&key.into_owned()));
+        assert_eq!(k, String::from_key_ref(key));
+        for id in [x[&&k].id(), x[&k].id(), x[k.clone()].id(), x[names[i]].id()] {
+            assert_eq!(id, x.iter().nth(i).unwrap().1.id());
+        }
+    }
+    for (i, key) in pairs.iter_ref().enumerate() {
+        let (from, to) = <(SmolStr, SmolStr)>::from_key_ref(key);
+        let expected = y.iter().nth(i).unwrap().1.id();
+        for id in [
+            y[(&from, &to)].id(),
+            y[(&&from, &&to)].id(),
+            y[(from.as_str(), String::from(to.clone()))].id(),
+            y[(from, to)].id(),
+        ] {
+            assert_eq!(id, expected);
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "expected Str key, got Int(3)")]
+fn an_integer_key_does_not_decode_to_a_string() {
+    let _ = SmolStr::from_index_key(&IndexKey::Int(3));
 }

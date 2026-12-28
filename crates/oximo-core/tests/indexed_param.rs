@@ -43,7 +43,7 @@ fn string_keyed_indexed_param_is_sparse() {
     let m = Model::untyped("ips");
     let plants = Set::strings(["a", "b", "c"]);
     let prices = [1.0, 2.0, 3.0];
-    param!(m, cost[p: String in plants] = price_for(&p, &prices));
+    param!(m, cost[p: SmolStr in plants] = price_for(&p, &prices));
     assert!(!cost.is_dense());
     assert_eq!(cost.shape(), None);
     assert_eq!(cost.len(), 3);

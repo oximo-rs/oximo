@@ -82,7 +82,7 @@ fn string_and_filtered_tuple_domains_support_lookup() {
     let m = Model::untyped("string_ids");
     variable!(m, x);
     let plants = Set::strings(["west", "skip", "east"]);
-    let supply: IndexedConstraint<String, _, _> =
+    let supply: IndexedConstraint<SmolStr, _, _> =
         constraint!(m, supply[p in plants if p != "skip"], x <= 5.0);
     assert_eq!(supply.iter().map(|(p, _)| p).collect::<Vec<_>>(), ["west", "east"]);
     assert_eq!(supply.get("skip"), None);
@@ -90,7 +90,7 @@ fn string_and_filtered_tuple_domains_support_lookup() {
         supply.get("east").map(ConstraintHandle::erase),
         m.constraint_handle("supply[east]")
     );
-    let grid: IndexedConstraint<(String, usize), _, _> =
+    let grid: IndexedConstraint<(SmolStr, usize), _, _> =
         constraint!(m, grid[p in plants, i in 1..3 if p != "skip" && i == 2], x >= 0.0);
     assert_eq!(grid.len(), 2);
     for ((p, i), cid) in grid.iter() {
@@ -237,7 +237,7 @@ fn tuple_bindings_can_move_string_keys_after_generated_borrow() {
     // `key` is unused in the filter, `guard` is unused in the rule, and
     // into_bytes consumes the String after the generated acknowledgement.
     let moved = constraint!(m, moved[(key, guard) in domain if guard == 1],
-        x <= f64::from(key.into_bytes()[0] - b'0'));
+        x <= f64::from(String::from(key).into_bytes()[0] - b'0'));
     assert_eq!(moved.len(), 2);
     let rows = m.constraints();
     for (key, expected) in [("2", 2.0), ("3", 3.0)] {
@@ -254,11 +254,10 @@ fn sums_acknowledge_unused_bindings_and_allow_moves() {
     let domain = &keys * &Set::range(0..2);
     // Deliberately use a non-underscore name for the unused index: denying
     // unused_variables makes this fail if generated acknowledgements regress.
-    let unfiltered = sum!(f64::from(key.into_bytes()[0] - b'0') * x for (key, unused) in domain);
-    let filtered =
-        sum!(f64::from(key.into_bytes()[0] - b'0') * x for (key, unused) in domain if true);
-    let nested =
-        sum!(f64::from(key.into_bytes()[0] - b'0') * x for unused in 0..2, key in keys if true);
+    let unfiltered =
+        sum!(f64::from(String::from(key).into_bytes()[0] - b'0') * x for (key, unused) in domain);
+    let filtered = sum!(f64::from(String::from(key).into_bytes()[0] - b'0') * x for (key, unused) in domain if true);
+    let nested = sum!(f64::from(String::from(key).into_bytes()[0] - b'0') * x for unused in 0..2, key in keys if true);
     let arena = m.arena();
     for total in [unfiltered, filtered, nested] {
         let linear = oximo_expr::extract_linear(&arena, total.id()).unwrap();
@@ -299,7 +298,7 @@ fn every_key_form_reaches_the_same_entry() {
     let names = Set::strings(["west", "a_plant_name_longer_than_twenty_three"]);
     variable!(m, x[_p in names] >= 0.0);
     param!(m, cap[_p in names] = 1.0);
-    let rows: IndexedConstraint<String, _, _> = constraint!(m, supply[p in names], x[p] <= 5.0);
+    let rows: IndexedConstraint<SmolStr, _, _> = constraint!(m, supply[p in names], x[p] <= 5.0);
 
     let long = String::from("a_plant_name_longer_than_twenty_three");
     let owned = IndexKey::from(long.as_str());
