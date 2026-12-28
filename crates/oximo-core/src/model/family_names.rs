@@ -139,23 +139,23 @@ impl NameIndex {
         first: usize,
         kind: &str,
     ) {
-        let end = u32::try_from(first + names.len()).expect("checked member count");
-        let first = end - u32::try_from(names.len()).expect("checked member count");
+        let Some(last_offset) = names.len().checked_sub(1) else { return };
+        u32::try_from(first + last_offset).expect("checked member count");
 
         if let Some(family) = family.filter(|&family| self.families.can_defer(family)) {
-            self.families.defer(family, first);
+            self.families.defer(family, u32::try_from(first).expect("checked member count"));
             return;
         }
 
         self.entries.reserve(names.len());
-        for (name, index) in names.clone().zip(first..) {
+        for (offset, name) in names.clone().enumerate() {
             if let Some(entry) = self.vacant(name) {
-                entry.insert(index);
+                entry.insert(u32::try_from(first + offset).expect("checked member count"));
                 continue;
             }
 
-            let repeated = self.get(name).is_some_and(|index| index >= first);
-            for added in names.take((index - first) as usize) {
+            let repeated = self.get(name).is_some_and(|index| index as usize >= first);
+            for added in names.take(offset) {
                 self.entries.remove(added);
             }
 
@@ -169,6 +169,9 @@ impl NameIndex {
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
+    use smol_str::SmolStr;
+
+    use super::NameIndex;
     use crate::prelude::*;
     use crate::{IndexKey, SemanticConstraintId};
 
@@ -279,6 +282,19 @@ mod tests {
         family(&model, "x", &Set::range(3..5usize));
         assert!(!deferred(&model, "x"));
         assert_eq!(id(&model, "x[4]"), Some(2));
+    }
+
+    #[test]
+    fn batches_may_end_at_the_final_id() {
+        let first = usize::try_from(u32::MAX).unwrap();
+        let set = Set::range(0..1usize);
+        let name = SmolStr::new("x[0]");
+        for family in [None, Some(("x", set.data()))] {
+            let mut index = NameIndex::default();
+            index.insert_batch(family, std::iter::once(&name), first, "variable");
+            assert_eq!(index.families.families.contains_key("x"), family.is_some());
+            assert_eq!(index.get("x[0]"), Some(u32::MAX));
+        }
     }
 
     #[test]
