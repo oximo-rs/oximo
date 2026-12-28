@@ -128,10 +128,16 @@ pub fn supports_directly(
     function: SemanticType,
     set: SemanticType,
 ) -> bool {
-    matches!(
-        profile.route(PairSignature { function, set }),
-        Some(RouteKind::Native | RouteKind::NativeIf(_) | RouteKind::Deferred)
-    )
+    let direct = |signature| {
+        matches!(
+            profile.route(signature),
+            Some(RouteKind::Native | RouteKind::NativeIf(_) | RouteKind::Deferred)
+        )
+    };
+    let signature = PairSignature { function, set };
+
+    crate::capability::unqualified_sos_kinds(signature)
+        .map_or_else(|| direct(signature), |kinds| kinds.into_iter().all(direct))
 }
 
 /// Inactive constraints that can be enabled again and whose pair the profile

@@ -350,12 +350,8 @@ impl SolverProfile {
     /// [`Self::declares`] for a runtime signature. As in the impls `profile!`
     /// generates, an unqualified SOS signature needs both kinds.
     pub fn declares_signature(&self, signature: PairSignature) -> bool {
-        if signature.function.is::<oximo_core::VariableVectorData>()
-            && signature.set.is::<oximo_core::SpecialOrderedSet>()
-        {
-            return [SosType::Sos1, SosType::Sos2]
-                .into_iter()
-                .all(|kind| self.declares_signature(sos_signature(kind)));
+        if let Some(kinds) = unqualified_sos_kinds(signature) {
+            return kinds.into_iter().all(|kind| self.route(kind).is_some());
         }
 
         self.route(signature).is_some()
@@ -701,6 +697,12 @@ pub(crate) fn sos_signature(kind: SosType) -> PairSignature {
         SosType::Sos1 => PairSignature::of::<oximo_core::VariableVectorData, Sos1>(),
         SosType::Sos2 => PairSignature::of::<oximo_core::VariableVectorData, Sos2>(),
     }
+}
+
+pub(crate) fn unqualified_sos_kinds(signature: PairSignature) -> Option<[PairSignature; 2]> {
+    (signature.function.is::<oximo_core::VariableVectorData>()
+        && signature.set.is::<oximo_core::SpecialOrderedSet>())
+    .then(|| [SosType::Sos1, SosType::Sos2].map(sos_signature))
 }
 
 /// Resolve a declared route at solve time.

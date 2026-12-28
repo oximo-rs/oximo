@@ -58,6 +58,63 @@ fn a_runtime_sos_kind_is_admitted_when_both_kinds_have_a_route() {
     assert!(SplitSos::static_profile().check_model(&typed).is_supported());
 }
 
+profile! {
+    #[derive(Debug)]
+    pub struct NativeSos;
+    name = "native SOS";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VariableVector in [Sos1, Sos2] => native;
+    operators = all;
+}
+
+profile! {
+    #[derive(Debug)]
+    pub struct ConditionalSos;
+    name = "conditional SOS";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VariableVector in [Sos1] => native;
+    VariableVector in [Sos2] => native_if(SelectedConfiguration);
+    operators = all;
+}
+
+profile! {
+    #[derive(Debug)]
+    pub struct OneSos;
+    name = "one SOS";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    VariableVector in [Sos1] => native;
+    operators = all;
+}
+
+#[test]
+fn a_runtime_sos_kind_is_direct_when_both_kinds_are() {
+    use oximo_core::target::{CheckedTarget, Direct};
+    use oximo_core::{SemanticType, SpecialOrderedSet, Supports, VariableVectorData};
+
+    fn direct<T: CheckedTarget>() -> bool {
+        T::supports_directly(
+            SemanticType::of::<VariableVectorData>(),
+            SemanticType::of::<SpecialOrderedSet>(),
+        )
+    }
+
+    /// [`direct`] for a target that is direct at compile time.
+    fn agrees<T>() -> bool
+    where
+        T: CheckedTarget + Supports<VariableVectorData, SpecialOrderedSet, Route: Direct>,
+    {
+        direct::<T>()
+    }
+
+    assert!(agrees::<NativeSos>());
+    assert!(agrees::<ConditionalSos>());
+    assert!(agrees::<(NativeSos, ConditionalSos)>());
+
+    assert!(!direct::<SplitSos>());
+    assert!(!direct::<(NativeSos, SplitSos)>());
+    assert!(!direct::<OneSos>());
+}
+
 /// Declared affine; selects a quadratic lowering.
 struct AffineLoweredToSquare<'a>(Expr<'a, Affine>);
 
