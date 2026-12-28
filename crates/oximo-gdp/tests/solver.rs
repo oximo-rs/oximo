@@ -873,3 +873,157 @@ fn typed_models_solve_through_an_overridden_solve() {
     assert_eq!(result.model_id(), plain.id());
     assert_eq!(bound.into_solver().into_inner().overridden, 1);
 }
+
+oximo_solver::profile! {
+    #[derive(Debug, Default)]
+    struct SubSolver;
+    name = "sub-solver";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubSolverRows {
+    All,
+    Quadratic,
+    UpperQuadratic,
+    Cones,
+}
+
+oximo_solver::profile! {
+    struct QuadraticMember;
+    name = "quadratic member";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+impl Solver for SubSolver {
+    type Options = SubSolverRows;
+
+    fn name(&self) -> &str {
+        Self::NAME
+    }
+
+    fn profile(&self, rows: &SubSolverRows) -> std::borrow::Cow<'_, oximo_solver::SolverProfile> {
+        use oximo_core::{
+            Nonlinear, Quadratic, RotatedSecondOrderCone, ScalarFunctionData, SecondOrderCone,
+            VectorAffineData,
+        };
+
+        if *rows == SubSolverRows::All {
+            return std::borrow::Cow::Borrowed(Self::static_profile());
+        }
+
+        let mut profile = Self::static_profile()
+            .clone()
+            .without_pair::<ScalarFunctionData<Nonlinear>, LessThan>()
+            .without_pair::<ScalarFunctionData<Nonlinear>, GreaterThan>()
+            .without_pair::<ScalarFunctionData<Nonlinear>, EqualTo>()
+            .without_pair::<ScalarFunctionData<Nonlinear>, Interval>();
+        if *rows != SubSolverRows::Quadratic {
+            profile = profile
+                .without_pair::<ScalarFunctionData<Quadratic>, GreaterThan>()
+                .without_pair::<ScalarFunctionData<Quadratic>, EqualTo>()
+                .without_pair::<ScalarFunctionData<Quadratic>, Interval>();
+        }
+
+        if *rows == SubSolverRows::Cones {
+            profile = profile.without_pair::<ScalarFunctionData<Quadratic>, LessThan>();
+        } else {
+            profile = profile
+                .without_pair::<VectorAffineData, SecondOrderCone>()
+                .without_pair::<VectorAffineData, RotatedSecondOrderCone>();
+        }
+
+        std::borrow::Cow::Owned(profile)
+    }
+
+    fn solve_core(
+        &mut self,
+        model: &ModelCore,
+        rows: &SubSolverRows,
+    ) -> Result<SolverResult, SolverError> {
+        self.validate_model(model, rows).into_result()?;
+        Ok(SolverResult { model_id: model.id(), ..SolverResult::default() })
+    }
+}
+
+#[test]
+fn generated_forms_follow_the_options_of_a_typed_backend() {
+    for (rows, quadratic, cones) in [
+        (SubSolverRows::All, HullQuadratic::default(), 2),
+        (SubSolverRows::Quadratic, HullQuadratic::default(), 0),
+        (SubSolverRows::Quadratic, HullQuadratic::Perspective, 0),
+        (SubSolverRows::UpperQuadratic, HullQuadratic::default(), 0),
+        (SubSolverRows::UpperQuadratic, HullQuadratic::Perspective, 0),
+        (SubSolverRows::Cones, HullQuadratic::default(), 2),
+        (SubSolverRows::Cones, HullQuadratic::Conic(HullConeForm::Algebraic), 2),
+    ] {
+        let model = Model::<SubSolver>::new("option-dependent forms");
+
+        variable!(model, 0.0 <= x <= 2.0);
+        variable!(model, 0.0 <= t <= 2.0);
+        objective!(model, Feasibility);
+        let a = disjunct!(model, a, |d| {
+            constraint!(d, x * x <= 1.0);
+            soc_constraint!(d, [x] <= t);
+        });
+        let b = disjunct!(model, b, |d| {
+            constraint!(d, x >= 1.5);
+        });
+        disjunction!(model, [a, b]);
+
+        let mut solver = model.with_gdp(Hull::default().with_quadratic(quadratic));
+        let planned = solver.plan(&rows).unwrap();
+        assert!(model.has_unreformulated_gdp());
+
+        solver.solve(&rows).unwrap();
+        assert_eq!(planned.total.variables, model.num_variables(), "{rows:?} {quadratic:?}");
+        assert_eq!(planned.total.constraints, model.num_constraints(), "{rows:?} {quadratic:?}");
+        assert_eq!(model.num_soc_constraints(), cones, "{rows:?} {quadratic:?}");
+    }
+}
+
+#[test]
+fn generated_forms_follow_every_member_of_a_tuple_target() {
+    let solve = |hull: Hull| {
+        let model = Model::<(SubSolver, QuadraticMember)>::new("tuple forms");
+
+        variable!(model, 0.0 <= x <= 2.0);
+        objective!(model, Feasibility);
+        let a = disjunct!(model, a, |d| {
+            constraint!(d, x * x <= 1.0);
+        });
+        let b = disjunct!(model, b, |d| {
+            constraint!(d, x >= 1.5);
+        });
+        disjunction!(model, [a, b]);
+
+        SubSolver.with_gdp(hull).solve(&model, &SubSolverRows::All).unwrap();
+        assert_eq!(model.num_soc_constraints(), 0);
+        let support = QuadraticMember::static_profile().check_model(&model);
+        assert!(support.is_supported(), "{support}");
+    };
+    solve(Hull::default());
+    solve(Hull::default().with_quadratic(HullQuadratic::Perspective));
+}
+
+#[test]
+fn a_backend_without_a_form_for_a_disjunct_row_reports_it() {
+    let model = Model::<SubSolver>::new("no quadratic rows");
+
+    variable!(model, 0.0 <= x <= 2.0);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x * x == 1.0);
+
+    let error = model.with_gdp(Hull::default()).solve(&SubSolverRows::Cones).unwrap_err();
+    let GdpSolveError::Solver(error) = error else { panic!("{error:?}") };
+    assert!(error.to_string().contains("Quadratic"), "{error}");
+}

@@ -19,6 +19,7 @@ use oximo_solver::{
     DualStatus, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
 };
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 
 use crate::MosekOptions;
 
@@ -31,6 +32,36 @@ pub(crate) struct Meta {
     psd_accs: Vec<(PsdConstraintId, i64, usize)>,
     detected_accs: Vec<(ConstraintId, i64, usize, SocKind)>,
     indicator_afes: Vec<(IndicatorConstraintId, i64)>,
+    quadratic_objective: bool,
+    quadratic_rows: BTreeSet<usize>,
+}
+
+impl Meta {
+    /// Reject quadratic terms next to cones or indicators.
+    /// MOSEK fails on problems with quadratic terms next to cones or indicators,
+    /// with error 1501 ("The problem contains both conic and nonlinear
+    /// constraints") or 1550 ("An invalid optimizer").
+    fn ensure_one_quadratic_form(&self, model: &ModelCore) -> Result<(), SolverError> {
+        let conic = !(self.explicit_accs.is_empty()
+            && self.detected_accs.is_empty()
+            && self.psd_accs.is_empty()
+            && self.indicator_afes.is_empty());
+
+        let location = if !conic {
+            return Ok(());
+        } else if let Some(&row) = self.quadratic_rows.first() {
+            format!("constraint {:?}", model.constraints().algebraic()[row].name)
+        } else if self.quadratic_objective {
+            "the objective".into()
+        } else {
+            return Ok(());
+        };
+
+        Err(SolverError::Nonlinear {
+            location,
+            term: "quadratic terms next to cones or indicators; write them as a cone".into(),
+        })
+    }
 }
 
 /// Reusable native upload buffers.
@@ -76,14 +107,15 @@ pub(crate) fn build_task_prepared(
     let task =
         Task::new().ok_or_else(|| SolverError::Backend("MOSEK: failed to create task".into()))?;
     let mut task = task.with_callbacks();
-    build_base(&model.name, prepared, &mut task)?;
+    let quadratic_objective = build_base(&model.name, prepared, &mut task)?;
     opts.apply_cb(&mut task)?;
 
     if opts.universal.verbose.unwrap_or(false) {
         task.put_stream_callback(Streamtype::LOG, |message| print!("{message}"))
             .map_err(backend)?;
     }
-    let meta = build_rows_and_cones(prepared, prepared.signature(), &mut task)?;
+    let mut meta = build_rows_and_cones(prepared, prepared.signature(), &mut task)?;
+    meta.quadratic_objective = quadratic_objective;
 
     Ok((task, meta))
 }
@@ -94,17 +126,19 @@ pub(crate) fn solve_task(
     task: &mut TaskCB,
     meta: &Meta,
 ) -> Result<SolverResult, SolverError> {
+    meta.ensure_one_quadratic_form(model)?;
     let started = Instant::now();
     let trm = task.optimize().map_err(backend)?;
     let elapsed = started.elapsed();
     extract_result(model, task, meta, trm, elapsed)
 }
 
+/// Add the variables and the objective. Returns whether it has quadratic terms.
 fn build_base(
     name: &str,
     prepared: &LoweringContext<'_>,
     task: &mut TaskCB,
-) -> Result<(), SolverError> {
+) -> Result<bool, SolverError> {
     let variables = prepared.variables();
     let objective = prepared.objective();
     let quad = objective.as_ref().map_or_else(
@@ -150,7 +184,7 @@ fn build_base(
         task.put_int_param(mosek::Iparam::MIO_CONSTRUCT_SOL, mosek::Onoffkey::ON)
             .map_err(backend)?;
     }
-    Ok(())
+    Ok(!quad.quadratic().is_empty())
 }
 
 #[expect(
@@ -166,6 +200,7 @@ fn build_rows_and_cones(
     let constraints = model_constraints.algebraic();
     let mut row_by_constraint = vec![None; constraints.len()];
     let mut detected = Vec::new();
+    let mut quadratic_rows = BTreeSet::new();
     let mut scratch = TaskScratch::default();
 
     for (id, constraint) in constraints.iter().enumerate() {
@@ -195,6 +230,9 @@ fn build_rows_and_cones(
         task.put_con_bound(row, key, lower, upper).map_err(backend)?;
         if let PolynomialTerms::Quadratic(terms) = terms {
             put_q_constraint(task, row, &terms, &mut scratch)?;
+            if !terms.quadratic().is_empty() {
+                quadratic_rows.insert(id);
+            }
         }
         row_by_constraint[id] = Some(row);
     }
@@ -275,6 +313,8 @@ fn build_rows_and_cones(
         psd_accs,
         detected_accs,
         indicator_afes,
+        quadratic_objective: false,
+        quadratic_rows,
     })
 }
 
@@ -424,6 +464,7 @@ pub(crate) fn refresh_task(
                     fill_q_triplets(&q, &mut scratch)?;
                     task.put_q_obj(&scratch.indices, &scratch.columns, &scratch.values)
                         .map_err(backend)?;
+                    meta.quadratic_objective = !q.quadratic().is_empty();
                 }
                 ParameterTarget::VariableBound(id) => {
                     let v = &prepared.variables()[id.index()];
@@ -465,6 +506,11 @@ pub(crate) fn refresh_task(
                             &scratch.values,
                         )
                         .map_err(backend)?;
+                        if q.quadratic().is_empty() {
+                            meta.quadratic_rows.remove(&id.index());
+                        } else {
+                            meta.quadratic_rows.insert(id.index());
+                        }
                     }
                 }
                 ParameterTarget::SecondOrderCone(id) => {

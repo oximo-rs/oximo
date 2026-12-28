@@ -1,17 +1,15 @@
-use oximo_core::target::{Native, Supports, Target};
-use oximo_core::{Binary, SingleVariable};
 use oximo_gdp::prelude::*;
 
-enum LpOnly {}
-impl Target for LpOnly {}
-impl Supports<ScalarFunctionData<Affine>, LessThan> for LpOnly {
-    type Route = Native;
-}
-impl Supports<SingleVariable, Binary> for LpOnly {
-    type Route = Native;
+oximo_solver::profile! {
+    /// Binaries and affine inequalities, without equalities.
+    struct NoEqualities;
+    name = "no equalities";
+    ScalarAffine in [LessThan, GreaterThan, Interval, ObjectiveSet] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
 }
 
 fn main() {
-    let model = Model::<LpOnly>::new("typed gdp");
-    model.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
+    let model = Model::<NoEqualities>::new("typed gdp");
+    model.reformulate_gdp(BigM::default()).unwrap();
 }

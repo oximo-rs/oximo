@@ -612,7 +612,7 @@ fn cones_follow_the_backend_cone_support_exactly() {
             let other = disjunction!(model, [c, e]);
             let disks = model.disjunction_handle("_gdp0").unwrap();
 
-            let hull = Hull::default().with_quadratic(HullQuadratic::Perspective);
+            let hull = Hull::default().with_quadratic(HullQuadratic::Homogeneous);
             let options = match method {
                 "hull" => GdpReformulationOptions::new(hull),
                 "big-m" => GdpReformulationOptions::new(BigM::default()),

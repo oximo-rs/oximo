@@ -4,7 +4,7 @@ use super::big_m::{method_m, validate_m};
 use super::logic::LogicCompiler;
 use super::{
     GdpError, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
-    GdpSizeLimits,
+    GdpSizeLimits, RowForms, RowFunction, set_label,
 };
 use oximo_core::ModelCore;
 use oximo_core::gdp::{
@@ -13,11 +13,12 @@ use oximo_core::gdp::{
 };
 use oximo_core::reformulation::ReformulationWriter;
 use oximo_core::{
-    Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, ParamId,
-    ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
+    Constraint, ConstraintId, Domain, EqualTo, Expr, ExprId, ExprNode, FunctionInSet, GreaterThan,
+    LessThan, ParamId, ScalarAffineFunction, ScalarDynamicFunction, ScalarNonlinearFunction,
+    SocConstraintId, SocHead, UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
-use oximo_expr::{QuadraticTerms, SignedExpr};
+use oximo_expr::{ExprArena, ExprClass, QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The standard cone `||members|| <= head` equivalent to a cone with this head.
@@ -34,6 +35,19 @@ pub(super) fn standard_cone(members: &[Linear], head: &SocHead<Linear>) -> (Vec<
                 .collect(),
             u.clone().add(v.clone().scaled(2.0)),
         ),
+    }
+}
+
+/// Check the size of a private expression arena, including cloned source nodes,
+/// before it is allocated or grown.
+pub(super) fn check_private_nodes(required: usize, limit: Option<usize>) -> Result<(), GdpError> {
+    u32::try_from(required).map_err(|_| GdpError::Capacity)?;
+
+    match limit {
+        Some(limit) if required > limit => {
+            Err(GdpError::PlanningLimit { resource: "private expression nodes", required, limit })
+        }
+        _ => Ok(()),
     }
 }
 
@@ -176,6 +190,42 @@ struct Row {
     lower: f64,
     upper: f64,
     canonical: bool,
+    /// How to declare a row with a residual, chosen by [`PlanBuilder::validate`].
+    function: RowFunction,
+}
+
+/// Register `lower <= function <= upper` in the set its bounds describe.
+/// [`PlanBuilder::validate`] rejects two distinct finite bounds.
+#[expect(clippy::float_cmp, reason = "only exactly equal bounds define an equality")]
+fn add_row<F>(model: &ReformulationWriter<'_>, name: String, function: F, lower: f64, upper: f64)
+where
+    F: FunctionInSet<EqualTo> + FunctionInSet<LessThan> + FunctionInSet<GreaterThan>,
+{
+    if lower == upper {
+        model.add_constraint(name, Constraint::new(function, EqualTo(lower)));
+    } else if lower == f64::NEG_INFINITY {
+        model.add_constraint(name, Constraint::new(function, LessThan(upper)));
+    } else {
+        model.add_constraint(name, Constraint::new(function, GreaterThan(lower)));
+    }
+}
+
+/// [`add_row`] for a body that is not affine, declared as `function`.
+fn add_expression_row(
+    model: &ReformulationWriter<'_>,
+    name: String,
+    (body, function): (Expr<'_>, RowFunction),
+    lower: f64,
+    upper: f64,
+) {
+    match function {
+        RowFunction::Classified => {
+            add_row(model, name, ScalarDynamicFunction::from(body), lower, upper);
+        }
+        RowFunction::Nonlinear => {
+            add_row(model, name, ScalarNonlinearFunction::from(body), lower, upper);
+        }
+    }
 }
 
 /// Cone `||members|| <= t` or rotated cone `||members||^2 <= 2 u v`, `u, v >= 0`.
@@ -205,8 +255,7 @@ impl Cone {
                 arena.linear(linear.terms, linear.constant)
             };
             drop(arena);
-            ScalarAffineFunction::try_from(Expr::new(id, model.__sum_context()))
-                .expect("planned cone components are affine")
+            ScalarAffineFunction::from(Expr::__from_affine_node(id, model.__sum_context()))
         };
         let Self { name, members, head } = self;
         let members: Vec<_> = members.into_iter().map(affine).collect();
@@ -240,6 +289,7 @@ pub(super) struct PlanBuilder {
     size_limits: GdpSizeLimits,
     planning_limits: GdpPlanningLimits,
     cone_output: super::GdpConeOutput,
+    pub(super) forms: RowForms,
     pub(super) logic: LogicCompiler,
     pub(super) generated_nodes: Vec<ExprNode>,
     pub(super) source_nodes: usize,
@@ -252,8 +302,9 @@ impl PlanBuilder {
     pub(super) fn build(
         model: &ModelCore,
         options: &GdpReformulationOptions,
+        forms: RowForms,
     ) -> Result<ValidatedPlan, GdpError> {
-        let options = &*options.planned();
+        let options = &*options.planned(forms);
         let data = model.gdp();
 
         validate_m(options.fallback)?;
@@ -326,6 +377,7 @@ impl PlanBuilder {
             size_limits: options.size_limits,
             planning_limits: options.planning_limits,
             cone_output: options.cone_output,
+            forms,
             logic: LogicCompiler::new(data.booleans.len() + 2),
             generated_nodes: Vec::new(),
             source_nodes: model.arena().len(),
@@ -343,7 +395,7 @@ impl PlanBuilder {
             .collect();
 
         if !model.has_unreformulated_gdp() {
-            return plan.validate(model.arena().len());
+            return plan.validate(&model.arena(), &data);
         }
 
         let arena = model.arena();
@@ -366,7 +418,7 @@ impl PlanBuilder {
         plan.selection_rows(model, &data, disjunction_start, options, &methods)?;
         plan.plan_logic(model, &data, logical_start)?;
 
-        plan.validate(arena.len())
+        plan.validate(&arena, &data)
     }
 
     fn selection_rows(
@@ -406,8 +458,84 @@ impl PlanBuilder {
         Ok(())
     }
 
-    fn validate(mut self, arena_len: usize) -> Result<ValidatedPlan, GdpError> {
+    /// Choose how each row that is not affine is declared.
+    ///
+    /// # Errors
+    /// Fails when the target supports no declaration of a row, or when
+    /// classifying rows needs more private nodes than the planning limit.
+    fn choose_functions(
+        &mut self,
+        source: &ExprArena,
+        data: &oximo_core::gdp::GdpSnapshot,
+    ) -> Result<(), GdpError> {
+        let forms = self.forms;
+        let mut arena = None;
+
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            if row.residual.is_empty() || forms.takes_every_class(row.lower, row.upper) {
+                continue;
+            }
+
+            let arena = if let Some(arena) = &arena {
+                arena
+            } else {
+                let additional = self.generated_nodes.len();
+                let required = source.len().checked_add(additional).ok_or(GdpError::Capacity)?;
+                check_private_nodes(required, self.planning_limits.expression_nodes)?;
+                let largest = &mut self.report.planning.private_expression_nodes;
+                *largest = required.max(*largest);
+
+                let mut private = source.__clone_with_additional_capacity(additional);
+                for node in &self.generated_nodes {
+                    private.push(node.clone());
+                }
+                arena.insert(private)
+            };
+            let class = row
+                .residual
+                .iter()
+                .map(|term| oximo_expr::classify(arena, term.id))
+                .max()
+                .unwrap_or(ExprClass::Linear);
+
+            let Some(function) = forms.function(class, row.lower, row.upper) else {
+                let id = ConstraintId(
+                    u32::try_from(self.next_constraint + index).map_err(|_| GdpError::Capacity)?,
+                );
+                let id = GeneratedConstraintId::from_raw(id).into();
+                let rows = self.report.rows.iter();
+                let cones = self.report.soc_constraints.iter();
+                let constraint = rows
+                    .filter(|artifacts| artifacts.constraints.contains(&id))
+                    .map(|artifacts| &data.rows[artifacts.source.index()].name)
+                    .chain(
+                        cones
+                            .filter(|artifacts| artifacts.constraints.contains(&id))
+                            .map(|artifacts| &data.soc_constraints[artifacts.source.index()].name),
+                    )
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| row.name.as_str().into());
+
+                return Err(GdpError::UnsupportedRow {
+                    constraint,
+                    function: if class == ExprClass::Quadratic { "quadratic" } else { "nonlinear" },
+                    set: set_label(row.lower, row.upper),
+                });
+            };
+            row.function = function;
+        }
+
+        Ok(())
+    }
+
+    fn validate(
+        mut self,
+        arena: &ExprArena,
+        data: &oximo_core::gdp::GdpSnapshot,
+    ) -> Result<ValidatedPlan, GdpError> {
         self.compact_nodes();
+        self.choose_functions(arena, data)?;
 
         // Merge and validate during planning so failure cannot leave appended
         // variables or rows behind.
@@ -426,6 +554,16 @@ impl PlanBuilder {
                 || row.upper == f64::NEG_INFINITY
             {
                 return Err(GdpError::NumericOverflow);
+            }
+
+            // `GdpReformulation` emits no `Interval` rows.
+            #[expect(clippy::float_cmp, reason = "only exactly equal bounds define an equality")]
+            let one_set = row.lower == row.upper
+                || row.lower == f64::NEG_INFINITY
+                || row.upper == f64::INFINITY;
+            debug_assert!(one_set, "generated rows are one-sided or equalities");
+            if !one_set {
+                return Err(GdpError::Internal("a generated row has two distinct finite bounds"));
             }
         }
 
@@ -455,7 +593,7 @@ impl PlanBuilder {
                     .checked_add(cone.members.len() + cone.head.component_count())
                     .ok_or(GdpError::Capacity)
             })?;
-        u32::try_from(arena_len.checked_add(self.expression_nodes).ok_or(GdpError::Capacity)?)
+        u32::try_from(arena.len().checked_add(self.expression_nodes).ok_or(GdpError::Capacity)?)
             .map_err(|_| GdpError::Capacity)?;
 
         self.check_size(0, 0, self.expression_nodes)?;
@@ -669,6 +807,7 @@ impl PlanBuilder {
             lower,
             upper,
             canonical: false,
+            function: RowFunction::Classified,
         });
 
         Ok(id)
@@ -720,6 +859,17 @@ impl PlanBuilder {
     /// Whether cones must be written as quadratic rows.
     pub(super) fn algebraic_cones(&self) -> bool {
         self.cone_output == super::GdpConeOutput::Algebraic
+    }
+
+    /// Whether a cone can replace the quadratic side `lower <= body <= upper`,
+    /// as an explicit cone or as a quadratic `<=` row.
+    pub(super) fn writes_cone(&self, lower: f64, upper: f64) -> bool {
+        self.forms.writes_cone(self.cone_output, lower, upper)
+    }
+
+    /// Whether every side of `lower <= body <= upper` can be a nonlinear row.
+    pub(super) fn nonlinear(&self, lower: f64, upper: f64) -> bool {
+        self.forms.rows.nonlinear.covers(lower, upper)
     }
 
     /// Plan a relaxed cone in the backend's form, with the head copies that
@@ -968,7 +1118,8 @@ impl ValidatedPlan {
                 arena.linear(row.linear.terms, row.linear.constant)
             };
 
-            let id = if row.residual.is_empty() {
+            let affine = row.residual.is_empty();
+            let id = if affine {
                 correction
             } else {
                 let children = row
@@ -987,16 +1138,16 @@ impl ValidatedPlan {
             };
 
             drop(arena);
-            let expr: Expr = Expr::new(id, model.__sum_context());
+            let context = model.__sum_context();
 
-            // Nonlinear residuals retain symbolic bodies.
-            model.add_constraint(
-                row.name,
-                Constraint::new(
-                    ScalarDynamicFunction::from(expr),
-                    Interval { lower: row.lower, upper: row.upper },
-                ),
-            );
+            if affine {
+                let function = ScalarAffineFunction::from(Expr::__from_affine_node(id, context));
+                add_row(model, row.name, function, row.lower, row.upper);
+            } else {
+                // Nonlinear residuals retain symbolic bodies.
+                let body = Expr::new(id, context);
+                add_expression_row(model, row.name, (body, row.function), row.lower, row.upper);
+            }
         }
 
         for cone in cones {

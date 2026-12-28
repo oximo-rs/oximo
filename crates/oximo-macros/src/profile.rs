@@ -749,6 +749,13 @@ pub(crate) fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
             fn admission(model: &#core::ModelCore) -> ::core::result::Result<(), Self::Report> {
                 #solver::retarget::admission(#backend::static_profile(), model)
             }
+
+            fn supports_directly(
+                function: #core::SemanticType,
+                set: #core::SemanticType,
+            ) -> bool {
+                #solver::retarget::supports_directly(#backend::static_profile(), function, set)
+            }
         }
     })
 }

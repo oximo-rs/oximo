@@ -1,0 +1,36 @@
+error[E0277]: GDP reformulation needs pairs that `LpOnly` does not support
+  --> tests/ui/target_fail/typed_with_gdp_without_binary.rs:33:52
+   |
+33 |     let _ = LpOnly.with_gdp(BigM::default()).solve(&model, &());
+   |                                              ----- ^^^^^^ `LpOnly` lacks a pair listed below
+   |                                              |
+   |                                              required by a bound introduced by this call
+   |
+help: the trait `Supports<SingleVariable, oximo_gdp::prelude::Binary>` is not implemented for `LpOnly`
+  --> tests/ui/target_fail/typed_with_gdp_without_binary.rs:9:5
+   |
+ 9 |     struct LpOnly;
+   |     ^^^^^^^^^^^^^
+   = note: every reformulation emits binary variables and affine `<=`, `>=`, and `=` rows
+   = note: use `Model::into_untyped` to check when solving
+   = help: `LpOnly` implements trait `Supports<F, S>`:
+             Supports<AnyScalarFunctionData, S>
+             Supports<ScalarFunctionData<Dynamic>, S>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, EqualTo>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, GreaterThan>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, LessThan>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, ObjectiveSet>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, oximo_gdp::prelude::Interval>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Constant>, S>
+   = note: required for `LpOnly` to implement `SupportsAll<(oximo_gdp::oximo_core::target::Pair<SingleVariable, oximo_gdp::prelude::Binary>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, LessThan>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, GreaterThan>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, EqualTo>)>`
+   = note: required for `LpOnly` to implement `CanApply<GdpReformulation>`
+   = note: required for `LpOnly` to implement `GdpTarget`
+note: required by a bound in `GdpSolver::<S>::solve`
+  --> src/solver.rs
+   |
+   | impl<S: Solver> GdpSolver<S> {
+...
+   |     pub fn solve<T, I>(
+...
+   |         T: GdpTarget + Covers<S, I>,
+   |            ^^^^^^^^^ required by this bound in `GdpSolver::<S>::solve`

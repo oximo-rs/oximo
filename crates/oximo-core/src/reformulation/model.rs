@@ -15,15 +15,13 @@ pub struct ReformulatedModel<T: Target = Untyped> {
     model: Model<T>,
 }
 
-impl ReformulatedModel<Untyped> {
+impl<T: Target> ReformulatedModel<T> {
     /// Wrap a model after an explicit transformation has completed.
     #[doc(hidden)]
-    pub fn __from_model(model: Model<Untyped>) -> Self {
+    pub fn __from_model(model: Model<T>) -> Self {
         Self { model }
     }
-}
 
-impl<T: Target> ReformulatedModel<T> {
     /// Keep the source model's target.
     pub(crate) fn with_target<U: Target>(self) -> ReformulatedModel<U> {
         ReformulatedModel { model: Model::from_core(self.model.into_core()) }

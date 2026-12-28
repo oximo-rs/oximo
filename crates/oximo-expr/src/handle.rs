@@ -84,6 +84,27 @@ impl<'a> Expr<'a> {
         Expr::from_id(arena.with_mut(|a| a.push(ExprNode::Param(param))), arena)
     }
 }
+impl<'a> Expr<'a, Affine> {
+    /// Construct a handle of a `Linear`, `Const`, or `Var` node without
+    /// classifying it. Not part of the stable public API.
+    ///
+    /// # Panics
+    /// Panics if `id` is not a node of `arena`.
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn __from_affine_node(id: ExprId, arena: &'a ExprArenaCell) -> Self {
+        arena.seal_checked(id);
+        debug_assert!(
+            matches!(
+                arena.borrow().get(id),
+                ExprNode::Linear { .. } | ExprNode::Const(_) | ExprNode::Var(_)
+            ),
+            "the node is not affine by construction"
+        );
+
+        Self::from_id(id, arena)
+    }
+}
 impl<'a> Expr<'a, VariableDegree> {
     /// Construct a leaf while its node and variable identity are already known.
     pub(crate) fn from_variable_node(

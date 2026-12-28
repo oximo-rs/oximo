@@ -76,11 +76,11 @@ pub mod prelude {
     pub use oximo_core::prelude::*;
     #[cfg(feature = "gdp")]
     pub use oximo_gdp::{
-        BigM, BigMValues, BooleanValueError, GdpError, GdpHullDomainContext, GdpHullScope,
-        GdpMethod, GdpModelExt, GdpModelSize, GdpModelSolveExt, GdpModelSolver, GdpPlanningLimits,
-        GdpPlanningSummary, GdpReformulateExt, GdpReformulationOptions, GdpResultExt,
-        GdpSizeLimits, GdpSolveError, GdpSolver, GdpSolverExt, Hull, HullConeForm,
-        HullInclusivePolicy, HullQuadratic,
+        BigM, BigMValues, BooleanValueError, GdpConeOutput, GdpError, GdpHullDomainContext,
+        GdpHullScope, GdpMethod, GdpModelExt, GdpModelSize, GdpModelSolveExt, GdpModelSolver,
+        GdpPlanningLimits, GdpPlanningSummary, GdpReformulateExt, GdpReformulationOptions,
+        GdpResultExt, GdpSizeLimits, GdpSolveError, GdpSolver, GdpSolverExt, GdpTarget, Hull,
+        HullConeForm, HullInclusivePolicy, HullQuadratic,
     };
     pub use oximo_solver::{
         CompatibilityReport, ConstraintEvaluation, DefaultBackend, DualStatus, ExpressionOperator,

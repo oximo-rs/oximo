@@ -15,8 +15,8 @@ use oximo_solver::{
 };
 use thiserror::Error;
 
-use crate::reformulate::reformulate_in_place;
-use crate::{GdpConeOutput, GdpError, GdpReformulationOptions};
+use crate::reformulate::{RowForms, plan_with_forms, reformulate_in_place};
+use crate::{GdpError, GdpPlanningSummary, GdpReformulationOptions, GdpTarget};
 
 /// Whether the backend takes explicit cones of kind `S` as they are, so the
 /// reformulation may keep them.
@@ -36,6 +36,15 @@ fn routes_natively<S: 'static>(profile: &SolverProfile) -> bool {
                     ..
                 })
         )
+    )
+}
+
+/// The forms the backend takes with its current options.
+fn solver_forms(profile: &SolverProfile) -> RowForms {
+    RowForms::query(
+        |function, set| oximo_solver::retarget::supports_directly(profile, function, set),
+        routes_natively::<oximo_core::SecondOrderCone>(profile),
+        routes_natively::<oximo_core::RotatedSecondOrderCone>(profile),
     )
 }
 
@@ -79,11 +88,15 @@ impl<S: Solver> GdpSolver<S> {
     /// Reformulate pending GDP in place, solve, and project the result back to
     /// source coordinates.
     ///
-    /// Generated cones keep the requested [`GdpConeOutput`] when the backend's
-    /// profile accepts it. Otherwise rotated cones become equivalent standard
-    /// cones when only standard cones are supported, standard cones become
-    /// rotated cones in the reverse case, and backends without cones get
-    /// quadratic rows, including conic Big-M cones.
+    /// Generated rows and cones use forms that both the model's target and the
+    /// backend's profile for `opts` support. Generated cones keep the requested
+    /// [`GdpConeOutput`](crate::GdpConeOutput) when it is one of them. Otherwise
+    /// rotated cones become equivalent standard cones when only standard cones
+    /// are supported, standard cones become rotated cones in the reverse case,
+    /// and without cones they become quadratic rows, including conic Big-M cones.
+    /// Quadratic Hull sides whose set (`<=`, `>=`, or `=`) has no nonlinear rows use
+    /// cones or keep degree two (see [`HullQuadratic`](crate::HullQuadratic)). A disjunct row or cone with no
+    /// form that both support keeps one the target supports.
     ///
     /// The returned result carries only source variables plus the generated
     /// Hull activation variables that [`crate::GdpResultExt`] queries while
@@ -100,40 +113,17 @@ impl<S: Solver> GdpSolver<S> {
     /// backend result does not belong to this model or the captured coordinates
     /// no longer exist.
     ///
-    /// As in [`Solver::solve`], the model's target must cover this backend. The
-    /// pairs a reformulation generates depend on the disjunct contents, so the
-    /// backend checks them at solve time, also for typed models.
+    /// As in [`Solver::solve`], the model's target must cover this backend. It
+    /// must also support the pairs every reformulation emits ([`GdpTarget`]).
     pub fn solve<T, I>(
         &mut self,
         model: &Model<T>,
         opts: &S::Options,
     ) -> Result<SolverResult, GdpSolveError>
     where
-        T: Target + Covers<S, I>,
+        T: GdpTarget + Covers<S, I>,
     {
-        let profile = self.solver.profile(opts);
-        let soc = routes_natively::<oximo_core::SecondOrderCone>(&profile);
-        let rotated = routes_natively::<oximo_core::RotatedSecondOrderCone>(&profile);
-        drop(profile);
-        let requested = self.options.cone_output();
-        let accepted = match requested {
-            GdpConeOutput::Native => soc && rotated,
-            GdpConeOutput::Standard => soc,
-            GdpConeOutput::Rotated => rotated,
-            GdpConeOutput::Algebraic => true,
-        };
-        let output = if accepted {
-            requested
-        } else {
-            match (soc, rotated) {
-                (true, true) => GdpConeOutput::Native,
-                (true, false) => GdpConeOutput::Standard,
-                (false, true) => GdpConeOutput::Rotated,
-                (false, false) => GdpConeOutput::Algebraic,
-            }
-        };
-        let options = self.options.clone().with_cone_output(output);
-        reformulate_in_place(model, &options)?;
+        reformulate_in_place(model, &self.options, self.forms::<T>(opts))?;
 
         // Without any in-place reformulation there are no generated
         // coordinates to remove, so the backend result is already in source
@@ -156,6 +146,27 @@ impl<S: Solver> GdpSolver<S> {
         let result = self.solver.solve(model, opts)?;
 
         Ok(SourceProjection::with_plan(model, plan).project(result)?)
+    }
+
+    /// Fully plan and validate pending GDP components with the forms.
+    /// [`Self::solve`] would choose for `opts`
+    ///
+    /// # Errors
+    /// Returns the reformulation errors of [`Self::solve`].
+    pub fn plan<T, I>(
+        &self,
+        model: &Model<T>,
+        opts: &S::Options,
+    ) -> Result<GdpPlanningSummary, GdpError>
+    where
+        T: GdpTarget + Covers<S, I>,
+    {
+        plan_with_forms(model, &self.options, self.forms::<T>(opts))
+    }
+
+    /// The forms that both the target and the backend support.
+    fn forms<T: GdpTarget>(&self, opts: &S::Options) -> RowForms {
+        RowForms::of::<T>().narrowed(solver_forms(&self.solver.profile(opts)))
     }
 
     /// The underlying solver.
@@ -188,7 +199,7 @@ pub struct GdpModelSolver<'a, B: Target, S, I> {
     index: PhantomData<fn() -> I>,
 }
 
-impl<B: Target + Covers<S, I>, S: Solver, I> GdpModelSolver<'_, B, S, I> {
+impl<B: GdpTarget + Covers<S, I>, S: Solver, I> GdpModelSolver<'_, B, S, I> {
     /// Reformulate pending GDP in place, solve, and project the result back to
     /// source coordinates, as [`GdpSolver::solve`] does.
     ///
@@ -196,6 +207,15 @@ impl<B: Target + Covers<S, I>, S: Solver, I> GdpModelSolver<'_, B, S, I> {
     /// Returns the same errors as [`GdpSolver::solve`].
     pub fn solve(&mut self, opts: &S::Options) -> Result<SolverResult, GdpSolveError> {
         self.solver.solve(self.model, opts)
+    }
+
+    /// Fully plan and validate pending GDP components without modifying the
+    /// model or solving, as [`GdpSolver::plan`] does.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`GdpSolver::plan`].
+    pub fn plan(&self, opts: &S::Options) -> Result<GdpPlanningSummary, GdpError> {
+        self.solver.plan(self.model, opts)
     }
 
     /// The GDP solver. Its [`inner`](GdpSolver::inner) is the backend or its
@@ -220,9 +240,9 @@ impl<B: Target + Covers<S, I>, S: Solver, I> GdpModelSolver<'_, B, S, I> {
 ///
 /// ```no_run
 /// # use oximo_core::prelude::*;
-/// # use oximo_gdp::{BigM, GdpModelSolveExt, GdpSolveError};
+/// # use oximo_gdp::{BigM, GdpModelSolveExt, GdpSolveError, GdpTarget};
 /// # use oximo_solver::{DefaultBackend, SolverResult};
-/// fn solve_gdp<B: DefaultBackend>(
+/// fn solve_gdp<B: DefaultBackend + GdpTarget>(
 ///     model: &Model<B>,
 ///     opts: &B::Options,
 /// ) -> Result<SolverResult, GdpSolveError> {
@@ -244,7 +264,7 @@ pub trait GdpModelSolveExt {
     fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound;
 }
 
-impl<'a, B: DefaultBackend> GdpModelSolveExt for &'a Model<B> {
+impl<'a, B: DefaultBackend + GdpTarget> GdpModelSolveExt for &'a Model<B> {
     type Bound = GdpModelSolver<'a, B, B, index::Itself>;
 
     fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound {
@@ -253,7 +273,7 @@ impl<'a, B: DefaultBackend> GdpModelSolveExt for &'a Model<B> {
     }
 }
 
-impl<'a, B: PersistentSolver> GdpModelSolveExt for PersistentModel<'a, B> {
+impl<'a, B: PersistentSolver + GdpTarget> GdpModelSolveExt for PersistentModel<'a, B> {
     type Bound = GdpModelSolver<'a, B, B::Handle, index::Handle>;
 
     fn with_gdp(self, options: impl Into<GdpReformulationOptions>) -> Self::Bound {
