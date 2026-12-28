@@ -39,8 +39,8 @@
 //! assert_eq!(model.num_variables(), 1);
 //! ```
 
-use oximo_core::target::AdmissionReport;
-use oximo_core::{ModelCore, Untyped};
+use oximo_core::target::{AdmissionReport, RouteKind};
+use oximo_core::{ModelCore, SemanticType, Untyped};
 
 use crate::capability::{
     CompatibilityReport, PairSignature, RequirementAlternative, RequirementDiagnostic,
@@ -118,6 +118,20 @@ pub fn admission(profile: &SolverProfile, model: &ModelCore) -> Result<(), Compa
     }
 
     Err(report)
+}
+
+/// Whether `profile` takes `function`-in-`set` without an explicit
+/// reformulation, for [`CheckedTarget::supports_directly`].
+#[must_use]
+pub fn supports_directly(
+    profile: &SolverProfile,
+    function: SemanticType,
+    set: SemanticType,
+) -> bool {
+    matches!(
+        profile.route(PairSignature { function, set }),
+        Some(RouteKind::Native | RouteKind::NativeIf(_) | RouteKind::Deferred)
+    )
 }
 
 /// Inactive constraints that can be enabled again and whose pair the profile

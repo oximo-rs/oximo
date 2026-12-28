@@ -526,6 +526,10 @@ pub trait CheckedTarget: Target {
     ///
     /// Returns the report of every pair the target does not admit.
     fn admission(model: &crate::ModelCore) -> Result<(), Self::Report>;
+
+    /// Whether the target takes `function`-in-`set` without an explicit
+    /// reformulation, as [`Supports`] with a [`Direct`] route states at compile time.
+    fn supports_directly(function: crate::SemanticType, set: crate::SemanticType) -> bool;
 }
 
 /// The report of a failed [`CheckedTarget::admission`].
@@ -547,6 +551,10 @@ impl CheckedTarget for Untyped {
     fn admission(_: &crate::ModelCore) -> Result<(), Self::Report> {
         Ok(())
     }
+
+    fn supports_directly(_: crate::SemanticType, _: crate::SemanticType) -> bool {
+        true
+    }
 }
 
 macro_rules! tuple_admission {
@@ -567,6 +575,14 @@ macro_rules! tuple_admission {
                     }
                 )+
                 joint.map_or(Ok(()), Err)
+            }
+
+            fn supports_directly(
+                function: crate::SemanticType,
+                set: crate::SemanticType,
+            ) -> bool {
+                $first::supports_directly(function, set)
+                    $(&& $rest::supports_directly(function, set))+
             }
         }
     )+};
@@ -792,6 +808,41 @@ pub mod reformulations {
             name: "SosBinary",
             apply: "Model::reformulate_sos",
             copy: "Model::to_reformulated_sos_model",
+        };
+    }
+
+    /// Disjunctions, conditional rows, and logical constraints replaced by
+    /// algebraic rows using `oximo_gdp`'s `reformulate_gdp`.
+    ///
+    /// [`Emits`](Reformulation::Emits) lists the pairs required by every GDP
+    /// model, including binary variables for Boolean decisions and affine rows
+    /// for selection, logic, linking, and bounds.
+    ///
+    /// Generated rows from a disjunct's own rows and cones depend on its contents.
+    /// The target must already support the source pairs, and their reformulations
+    /// remain within its supported capabilities.
+    ///
+    /// | source    | generated                                             |
+    /// |-----------|-------------------------------------------------------|
+    /// | affine    | affine                                                |
+    /// | quadratic | quadratic, or a cone or nonlinear row `T` supports    |
+    /// | nonlinear | nonlinear or of lower degree                          |
+    /// | cone      | a cone, or a quadratic row, whichever `T` supports    |
+    #[cfg(feature = "gdp")]
+    #[derive(Debug)]
+    pub enum GdpReformulation {}
+    #[cfg(feature = "gdp")]
+    impl Reformulation for GdpReformulation {
+        type Emits = (
+            Pair<SingleVariable, Binary>,
+            Pair<ScalarFunctionData<Affine>, LessThan>,
+            Pair<ScalarFunctionData<Affine>, GreaterThan>,
+            Pair<ScalarFunctionData<Affine>, crate::EqualTo>,
+        );
+        const INFO: ReformulationInfo = ReformulationInfo {
+            name: "GdpReformulation",
+            apply: "GdpReformulateExt::reformulate_gdp",
+            copy: "GdpReformulateExt::to_reformulated_gdp_model",
         };
     }
 }

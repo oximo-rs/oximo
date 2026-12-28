@@ -66,9 +66,7 @@ use crate::{
 /// All methods that add or change function-in-set pairs are defined here and
 /// require `T: Supports<F, S>`. [`ModelCore`], accessed through [`Deref`],
 /// only reads the model, updates parameters and bounds, and activates or
-/// deactivates rows. In-place reformulations require support for every pair
-/// they emit.
-/// Solving a GDP model with `with_gdp` is checked when solving.
+/// deactivates rows. In-place reformulations require support for the pairs they emit.
 pub struct Model<T: Target = Untyped> {
     core: ModelCore,
     target: PhantomData<fn() -> T>,
@@ -894,7 +892,8 @@ impl<T: Target> Model<T> {
 /// Every GDP reformulation turns Boolean decisions into binary variables, so a
 /// typed model needs `SingleVariable`-in-`Binary`. Boolean handles carry the
 /// target, so rows and cones added inside a disjunct need the same support as
-/// rows added to the model.
+/// rows added to the model. Reformulating also needs affine `<=`, `>=`, and `=`
+/// rows.
 #[cfg(feature = "gdp")]
 impl<T: Target> Model<T> {
     /// Register a logical decision and its algebraic binary counterpart.
