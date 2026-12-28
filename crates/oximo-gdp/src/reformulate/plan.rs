@@ -4,7 +4,7 @@ use super::big_m::{method_m, validate_m};
 use super::logic::LogicCompiler;
 use super::{
     GdpError, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
-    GdpSizeLimits,
+    GdpSizeLimits, RowForms,
 };
 use oximo_core::ModelCore;
 use oximo_core::gdp::{
@@ -13,8 +13,9 @@ use oximo_core::gdp::{
 };
 use oximo_core::reformulation::ReformulationWriter;
 use oximo_core::{
-    Constraint, ConstraintId, Domain, Expr, ExprId, ExprNode, Interval, ParamId,
-    ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead, UnaryOp, VarId,
+    Constraint, ConstraintId, Domain, EqualTo, Expr, ExprId, ExprNode, FunctionInSet, GreaterThan,
+    LessThan, ParamId, ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead,
+    UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
 use oximo_expr::{QuadraticTerms, SignedExpr};
@@ -178,6 +179,22 @@ struct Row {
     canonical: bool,
 }
 
+/// Register `lower <= function <= upper` in the set its bounds describe.
+/// [`PlanBuilder::validate`] rejects two distinct finite bounds.
+#[expect(clippy::float_cmp, reason = "only exactly equal bounds define an equality")]
+fn add_row<F>(model: &ReformulationWriter<'_>, name: String, function: F, lower: f64, upper: f64)
+where
+    F: FunctionInSet<EqualTo> + FunctionInSet<LessThan> + FunctionInSet<GreaterThan>,
+{
+    if lower == upper {
+        model.add_constraint(name, Constraint::new(function, EqualTo(lower)));
+    } else if lower == f64::NEG_INFINITY {
+        model.add_constraint(name, Constraint::new(function, LessThan(upper)));
+    } else {
+        model.add_constraint(name, Constraint::new(function, GreaterThan(lower)));
+    }
+}
+
 /// Cone `||members|| <= t` or rotated cone `||members||^2 <= 2 u v`, `u, v >= 0`.
 #[derive(Debug)]
 struct Cone {
@@ -205,8 +222,7 @@ impl Cone {
                 arena.linear(linear.terms, linear.constant)
             };
             drop(arena);
-            ScalarAffineFunction::try_from(Expr::new(id, model.__sum_context()))
-                .expect("planned cone components are affine")
+            ScalarAffineFunction::from(Expr::__from_affine_node(id, model.__sum_context()))
         };
         let Self { name, members, head } = self;
         let members: Vec<_> = members.into_iter().map(affine).collect();
@@ -240,6 +256,7 @@ pub(super) struct PlanBuilder {
     size_limits: GdpSizeLimits,
     planning_limits: GdpPlanningLimits,
     cone_output: super::GdpConeOutput,
+    pub(super) nonlinear: bool,
     pub(super) logic: LogicCompiler,
     pub(super) generated_nodes: Vec<ExprNode>,
     pub(super) source_nodes: usize,
@@ -252,8 +269,9 @@ impl PlanBuilder {
     pub(super) fn build(
         model: &ModelCore,
         options: &GdpReformulationOptions,
+        forms: RowForms,
     ) -> Result<ValidatedPlan, GdpError> {
-        let options = &*options.planned();
+        let options = &*options.planned(forms);
         let data = model.gdp();
 
         validate_m(options.fallback)?;
@@ -326,6 +344,7 @@ impl PlanBuilder {
             size_limits: options.size_limits,
             planning_limits: options.planning_limits,
             cone_output: options.cone_output,
+            nonlinear: forms.nonlinear,
             logic: LogicCompiler::new(data.booleans.len() + 2),
             generated_nodes: Vec::new(),
             source_nodes: model.arena().len(),
@@ -426,6 +445,16 @@ impl PlanBuilder {
                 || row.upper == f64::NEG_INFINITY
             {
                 return Err(GdpError::NumericOverflow);
+            }
+
+            // `GdpReformulation` emits no `Interval` rows.
+            #[expect(clippy::float_cmp, reason = "only exactly equal bounds define an equality")]
+            let one_set = row.lower == row.upper
+                || row.lower == f64::NEG_INFINITY
+                || row.upper == f64::INFINITY;
+            debug_assert!(one_set, "generated rows are one-sided or equalities");
+            if !one_set {
+                return Err(GdpError::Internal("a generated row has two distinct finite bounds"));
             }
         }
 
@@ -968,7 +997,8 @@ impl ValidatedPlan {
                 arena.linear(row.linear.terms, row.linear.constant)
             };
 
-            let id = if row.residual.is_empty() {
+            let affine = row.residual.is_empty();
+            let id = if affine {
                 correction
             } else {
                 let children = row
@@ -987,16 +1017,16 @@ impl ValidatedPlan {
             };
 
             drop(arena);
-            let expr: Expr = Expr::new(id, model.__sum_context());
+            let context = model.__sum_context();
 
-            // Nonlinear residuals retain symbolic bodies.
-            model.add_constraint(
-                row.name,
-                Constraint::new(
-                    ScalarDynamicFunction::from(expr),
-                    Interval { lower: row.lower, upper: row.upper },
-                ),
-            );
+            if affine {
+                let function = ScalarAffineFunction::from(Expr::__from_affine_node(id, context));
+                add_row(model, row.name, function, row.lower, row.upper);
+            } else {
+                // Nonlinear residuals retain symbolic bodies.
+                let function = ScalarDynamicFunction::from(Expr::new(id, context));
+                add_row(model, row.name, function, row.lower, row.upper);
+            }
         }
 
         for cone in cones {

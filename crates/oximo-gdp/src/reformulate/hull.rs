@@ -416,6 +416,13 @@ struct Substitution {
     references: Arc<FxHashMap<VarId, f64>>,
 }
 
+impl Substitution {
+    /// The coordinate standing for `v` in this branch.
+    fn copy(&self, v: VarId) -> VarId {
+        self.copies.get(&v).copied().unwrap_or(v)
+    }
+}
+
 #[derive(Clone)]
 struct Perspective {
     body: ExprId,
@@ -1728,8 +1735,17 @@ impl Compiler<'_> {
         let (terms, residual) = row.body.split(&self.arena);
         let terms = terms.into_owned();
 
+        let requested = settings.quadratic();
+        let settings = if self.plan.nonlinear || requested != HullQuadratic::Perspective {
+            settings
+        } else if self.plan.algebraic_cones() {
+            settings.with_quadratic(HullQuadratic::Conic(HullConeForm::Algebraic))
+        } else {
+            settings.with_quadratic(HullQuadratic::Conic(HullConeForm::Explicit))
+        };
+
         if settings.quadratic() != HullQuadratic::Perspective && !residual.is_empty() {
-            match self.homogeneous_residual(&terms, &residual, substitution) {
+            match self.homogeneous_residual(&terms, &residual, substitution)? {
                 Ok(quadratic) => {
                     return self.homogeneous_hull_row(
                         row,
@@ -1739,7 +1755,7 @@ impl Compiler<'_> {
                         settings,
                     );
                 }
-                Err(reason) => {
+                Err(reason) if requested != HullQuadratic::Perspective => {
                     self.record_fallback(
                         &row,
                         None,
@@ -1747,6 +1763,7 @@ impl Compiler<'_> {
                         (GdpHullFallbackForm::Perspective, None),
                     );
                 }
+                Err(_) => {}
             }
         }
 
@@ -1842,26 +1859,31 @@ impl Compiler<'_> {
         })
     }
 
-    /// The residual as one quadratic in copied coordinates, or why the row
-    /// needs the general perspective.
+    /// The residual as one quadratic, or why the row needs the general
+    /// perspective.
+    ///
+    /// # Errors
+    /// Fails when the coefficients overflow and nonlinear rows are unavailable.
     fn homogeneous_residual(
         &self,
         terms: &LinearTerms<'_>,
         residual: &[SignedExpr],
         substitution: &Substitution,
-    ) -> Result<QuadraticTerms, GdpHullQuadraticFallbackReason> {
+    ) -> Result<Result<QuadraticTerms, GdpHullQuadraticFallbackReason>, GdpError> {
         let mut parts = Vec::with_capacity(residual.len());
         for term in residual {
-            let q = oximo_expr::extract_quadratic(&self.arena, term.id)
-                .ok_or(GdpHullQuadraticFallbackReason::NotQuadratic)?;
+            let Some(q) = oximo_expr::extract_quadratic(&self.arena, term.id) else {
+                return Ok(Err(GdpHullQuadraticFallbackReason::NotQuadratic));
+            };
             parts.push((q, if term.neg { -1.0 } else { 1.0 }));
         }
 
         let copied = |v: VarId| substitution.copies.contains_key(&v);
-        if !terms.coeffs.iter().all(|&(v, _)| copied(v))
-            || !parts.iter().all(|(q, _)| q.variables().all(copied))
+        if self.plan.nonlinear
+            && (!terms.coeffs.iter().all(|&(v, _)| copied(v))
+                || !parts.iter().all(|(q, _)| q.variables().all(copied)))
         {
-            return Err(GdpHullQuadraticFallbackReason::UncopiedCoordinate);
+            return Ok(Err(GdpHullQuadraticFallbackReason::UncopiedCoordinate));
         }
 
         let mut quadratic = Vec::new();
@@ -1873,8 +1895,27 @@ impl Compiler<'_> {
             constant += sign * q.constant();
         }
 
-        QuadraticTerms::from_coefficients(quadratic, linear, constant)
-            .map_err(|_| GdpHullQuadraticFallbackReason::NotQuadratic)
+        match QuadraticTerms::from_coefficients(quadratic, linear, constant) {
+            Ok(terms) => Ok(Ok(terms)),
+            Err(_) if self.plan.nonlinear => Ok(Err(GdpHullQuadraticFallbackReason::NotQuadratic)),
+            Err(_) => Err(GdpError::NumericOverflow),
+        }
+    }
+
+    /// The source row that a row is reported under and may build cones for.
+    fn quadratic_source(&self, row: &Row) -> Option<DisjunctConstraintId> {
+        row.kind.source_constraint().or_else(|| {
+            if self.plan.nonlinear {
+                return None;
+            }
+            row.origins.iter().find_map(|origin| match *origin {
+                Origin::Numeric(i) => {
+                    let index = u32::try_from(self.row_start + i).expect("row ID");
+                    Some(DisjunctConstraintId(index))
+                }
+                _ => None,
+            })
+        })
     }
 
     /// Record a source row that did not use the requested form.
@@ -1885,7 +1926,7 @@ impl Compiler<'_> {
         reason: GdpHullQuadraticFallbackReason,
         (used, convex): (GdpHullFallbackForm, Option<bool>),
     ) {
-        if let Some(source) = row.kind.source_constraint() {
+        if let Some(source) = self.quadratic_source(row) {
             self.plan
                 .report
                 .hull_quadratic_fallbacks
@@ -1927,12 +1968,11 @@ impl Compiler<'_> {
         // References enter only the compensated expansion below.
         let mut quadratic = Products::default();
         for &(a, b, c) in residual.quadratic() {
-            let (a, b) = (substitution.copies[&a], substitution.copies[&b]);
-            quadratic.quadratic.push((a, b, c));
+            quadratic.quadratic.push((substitution.copy(a), substitution.copy(b), c));
         }
 
         let factor =
-            cone_form == Some(HullConeForm::Explicit) && row.kind.source_constraint().is_some();
+            cone_form == Some(HullConeForm::Explicit) && self.quadratic_source(&row).is_some();
         let mut curvature = Curvature::new(residual, factor);
 
         let mut output = Vec::new();
@@ -2013,7 +2053,7 @@ impl Compiler<'_> {
         let homogeneous = SideForm::Fallback(Homogeneous);
         let Some(cone_form) = settings.cone_form() else { return Ok(homogeneous) };
         let auto = matches!(settings.quadratic(), HullQuadratic::Auto(_));
-        let source = row.kind.source_constraint();
+        let source = self.quadratic_source(row);
 
         // An equality keeps the exact homogeneous form.
         let Some(conic) = conic else {
@@ -2033,7 +2073,11 @@ impl Compiler<'_> {
             Err(CurvatureDimension) => None,
             Ok(Shape::Rotated(_)) | Err(_) => Some(false),
         };
-        let used = if auto && convex != Some(false) { Perspective } else { Homogeneous };
+        let used = if auto && convex != Some(false) && self.plan.nonlinear {
+            Perspective
+        } else {
+            Homogeneous
+        };
         let Some(source) = source else { return Ok(SideForm::Fallback(used)) };
 
         let rows = match shape {
@@ -2362,7 +2406,7 @@ impl Compiler<'_> {
         substitution: &Substitution,
         output: &mut Vec<Row>,
     ) -> Result<VarId, GdpError> {
-        let copy = substitution.copies[&v];
+        let copy = substitution.copy(v);
         let reference = substitution.references.get(&v).copied().unwrap_or(0.0);
         if reference == 0.0 {
             return Ok(copy);
@@ -3052,7 +3096,7 @@ fn check_active_row(
     difference.add(source.constant)?;
 
     for &(variable, source_coefficient) in source.coeffs.iter() {
-        let target = substitution.copies.get(&variable).copied().unwrap_or(variable);
+        let target = substitution.copy(variable);
         let generated_coefficient = coefficients.get(&target).copied().unwrap_or(0.0);
 
         if target != indicator {
@@ -3183,7 +3227,7 @@ fn reference_expansion(
 
     let mut expansion = substitution.guard.clone().scaled(value.value()?);
     for (v, sum) in gradient {
-        let copy = Linear::variable(substitution.copies[&v]);
+        let copy = Linear::variable(substitution.copy(v));
         expansion = expansion.add(copy.scaled(sum.value()?));
     }
 

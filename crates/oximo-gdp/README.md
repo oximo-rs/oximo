@@ -109,10 +109,12 @@ Other quadratic strategies are available through
 `HullConeForm::Algebraic` represents them as quadratic rows and skips
 building cone factors.
 
-`GdpSolver` preserves the requested cone output when the backend supports it.
-Otherwise, it converts rotated cones to equivalent standard cones when only
-standard cones are supported, or writes cones algebraically when the backend
-does not support cones.
+The requested cone output is preserved when the model's target supports it, and
+the backend when solving through `with_gdp`. Otherwise, rotated cones become
+equivalent standard cones when only standard cones are supported, standard cones
+become rotated cones in the reverse case, and cones are written algebraically
+when neither is supported. Without quadratic rows, algebraic cones are written
+as explicit cones.
 
 Reference coordinates default to zero. Restricted-domain functions such as
 `ln(x)` may require an explicit reference:
@@ -214,6 +216,34 @@ successful solve-time reformulation leaves that transformation applied.
 
 For repeated solves of a typed model, `model.persistent().with_gdp(method_or_options)`
 keeps the backend model resident between solves.
+
+### Typed models
+
+All reformulations work on typed models.
+The target must have binary variables and affine `<=`, `>=`, and `=` rows, which
+every reformulation emits:
+
+```rust
+use oximo_gdp::prelude::*;
+
+fn hull<T: GdpTarget>(model: &Model<T>) -> Result<GdpReformulationReport, GdpError> {
+    model.reformulate_gdp(Hull::default())
+}
+# hull(&Model::untyped("empty"))?;
+# Ok::<(), GdpError>(())
+```
+
+Rows generated from a disjunct's own rows and cones use only forms that the
+target supports. When solving through `with_gdp`, they are also limited to forms
+that the solver supports under its current options. If a row or cone has no such
+form, solving reports the unsupported pair:
+
+| Source row or cone | Generated                                                       |
+| ------------------ | --------------------------------------------------------------- |
+| Affine             | Affine rows                                                     |
+| Quadratic          | Quadratic rows, supported cones, or supported perspectives      |
+| Nonlinear          | Nonlinear rows, or rows of lower degree                         |
+| Cone               | The requested `GdpConeOutput`, or the closest supported form    |
 
 ### Mixing methods
 
