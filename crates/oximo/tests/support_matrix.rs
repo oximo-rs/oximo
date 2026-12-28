@@ -44,6 +44,56 @@ fn support_matrix_is_current() {
     );
 }
 
+#[test]
+fn gdp_backends_support_every_set_of_a_row_class() {
+    use oximo::core::{
+        Affine, Binary, EqualTo, GreaterThan, Interval, LessThan, Nonlinear, Quadratic,
+        ScalarFunctionData, SingleVariable,
+    };
+
+    let sets = [
+        SemanticType::of::<LessThan>(),
+        SemanticType::of::<GreaterThan>(),
+        SemanticType::of::<EqualTo>(),
+        SemanticType::of::<Interval>(),
+    ];
+    for profile in [
+        Highs::static_profile(),
+        Clarabel::static_profile(),
+        Scip::static_profile(),
+        Gurobi::static_profile(),
+        Mosek::static_profile(),
+        Baron::static_profile(),
+        Pounce::static_profile(),
+        Gams::static_profile(),
+    ] {
+        if !profile.declares::<SingleVariable, Binary>() {
+            continue;
+        }
+
+        let supported = [
+            SemanticType::of::<ScalarFunctionData<Affine>>(),
+            SemanticType::of::<ScalarFunctionData<Quadratic>>(),
+            SemanticType::of::<ScalarFunctionData<Nonlinear>>(),
+        ]
+        .map(|function| {
+            let direct =
+                sets.map(|set| oximo::solver::retarget::supports_directly(profile, function, set));
+            assert!(
+                direct == [true; 4] || direct == [false; 4],
+                "{}: `{}` is supported in only some sets",
+                profile.name,
+                display_name(function)
+            );
+            direct[0]
+        });
+
+        let [affine, quadratic, nonlinear] = supported;
+        assert!(affine, "{}", profile.name);
+        assert!(quadratic || !nonlinear, "{}", profile.name);
+    }
+}
+
 /// A pair-by-backend table.
 fn render(profiles: &[&SolverProfile]) -> String {
     let mut rows: Vec<(SemanticType, SemanticType)> = Vec::new();
