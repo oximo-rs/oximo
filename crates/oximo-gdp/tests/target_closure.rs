@@ -42,6 +42,9 @@ targets! {
     NonlinearLower "nonlinear >= rows" {
         ScalarNonlinear in [GreaterThan] => native;
     }
+    NonlinearRows "nonlinear rows" {
+        ScalarNonlinear in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    }
     MixedUpper "quadratic rows and nonlinear <= rows" {
         ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
         ScalarNonlinear in [LessThan] => native;
@@ -102,9 +105,13 @@ macro_rules! rows {
     };
     (nonlinear_lower, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
         disjunct_constraint!($model, $branch, $x.exp() + $w >= 1.5);
-        $branch.context().add_constraint("square", ($x * $x).into_nonlinear().ge(0.5));
-        $branch.context().add_constraint("concave", (1.0 - $x * $x).into_nonlinear().ge(0.0));
-        $branch.context().add_constraint("cone", ($w * $t - $x * $x).into_nonlinear().ge(0.0));
+        $branch.context().add_constraint("square_lower", ($x * $x).into_nonlinear().ge(0.5));
+        $branch.context().add_constraint("concave_lower", (1.0 - $x * $x).into_nonlinear().ge(0.0));
+        $branch.context().add_constraint("cone_lower", ($w * $t - $x * $x).into_nonlinear().ge(0.0));
+    };
+    (nonlinear_quadratic, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
+        disjunct_constraint!($model, $branch, 0.25 <= ($x * $x + $t).into_nonlinear() <= 4.0);
+        $branch.context().add_constraint("equal", ($x * $w).into_nonlinear().eq(1.0 + $shift));
     };
     (nonlinear, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
         disjunct_constraint!($model, $branch, $x.exp() + $w <= 9.0);
@@ -289,6 +296,11 @@ fn rows_stay_in_the_sets_the_target_supports() {
     assert_closed!(NonlinearUpper, [NonlinearUpper], [affine, nonlinear_upper]);
     assert_closed!(NonlinearLower, [NonlinearLower], [affine, nonlinear_lower]);
     assert_closed!(MixedUpper, [MixedUpper], [affine, quadratic, nonlinear_upper]);
+    assert_closed!(
+        NonlinearRows,
+        [NonlinearRows],
+        [affine, nonlinear, nonlinear_upper, nonlinear_lower, nonlinear_quadratic]
+    );
 }
 
 #[test]
@@ -312,5 +324,38 @@ fn rows_outside_the_target_are_rejected_before_any_change() {
         let copy =
             model.to_reformulated_gdp_model(Hull::default().with_quadratic(quadratic)).unwrap();
         assert_supported(EqualOnly::static_profile(), copy.model(), "equality Hull");
+    }
+}
+
+#[test]
+fn quadratic_big_m_rows_stay_nonlinear_without_quadratic_rows() {
+    use oximo_core::{LessThan, Nonlinear, ScalarFunctionData};
+
+    let model = Model::<NonlinearRows>::new("declared nonlinear");
+    variable!(model, 0.0 <= x <= 2.0);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    let row = a.context().add_constraint("square", (x * x).into_nonlinear().le(1.0));
+    let options =
+        GdpReformulationOptions::new(BigM::default()).with_big_m(row, BigMValues::upper(3.0));
+
+    let copy = model.to_reformulated_gdp_model(options.clone()).unwrap();
+    let report = model.reformulate_gdp(options).unwrap();
+    for model in [copy.model(), &*model] {
+        assert_supported(NonlinearRows::static_profile(), model, "Big-M");
+        let [generated] = report.rows[0].constraints[..] else { panic!("{report}") };
+        let id = generated.algebraic().unwrap();
+        let rows = model.constraints();
+        let row = &rows.algebraic()[id.index()];
+        assert_eq!(row.upper, 4.0, "x^2 + 3 a <= 4");
+
+        let class = oximo_expr::classify(&model.arena(), row.lhs);
+        assert_eq!(class, oximo_expr::ExprClass::Quadratic);
+
+        let records = model.semantic_constraints_ref();
+        let record = records.iter().find(|record| record.name == row.name).unwrap();
+        let function = record.pair.function.signature();
+        assert_eq!(function, SemanticType::of::<ScalarFunctionData<Nonlinear>>());
+        assert_eq!(record.pair.set.signature(), SemanticType::of::<LessThan>());
     }
 }
