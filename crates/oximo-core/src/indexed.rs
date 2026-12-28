@@ -418,6 +418,7 @@ impl<'a, K, F: Family, const N: usize> Index<[usize; N]> for IndexedFamily<'a, K
 mod tests {
     use crate::constraint::Relate;
     use crate::set::{IndexKey, IndexKeyRef, Set};
+    use smol_str::SmolStr;
     use std::sync::Arc;
 
     #[test]
@@ -425,17 +426,17 @@ mod tests {
         let model = crate::Model::untyped("shared_set");
         let set = Set::strings(["a", "b", "c"]);
         let x = model.__untyped_indexed_var("x", &set).build();
-        let p = model.__indexed_param("p", &set, |_: String| 1.0);
+        let p = model.__indexed_param("p", &set, |_: SmolStr| 1.0);
         assert!(Arc::ptr_eq(&x.set, &p.set));
         assert_eq!(
             x.iter().map(|(k, _)| k.into_owned()).collect::<Vec<_>>(),
             [IndexKey::from("a"), IndexKey::from("b"), IndexKey::from("c")]
         );
-        assert_eq!(p.keys().map(|(k, _)| k).collect::<Vec<String>>(), ["a", "b", "c"]);
+        assert_eq!(p.keys().map(|(k, _)| k).collect::<Vec<SmolStr>>(), ["a", "b", "c"]);
         assert!(x.set.lookup_built_for_test().is_some());
         assert!(p.get("b").is_some());
 
-        let rows = model.__untyped_add_constraints_over("r", &set, |s: String| x[s].le(1.0));
+        let rows = model.__untyped_add_constraints_over("r", &set, |s: SmolStr| x[s].le(1.0));
         assert!(Arc::ptr_eq(&x.set, &rows.storage.set));
         assert_eq!(rows.get("b"), rows.iter().nth(1).map(|(_, id)| id));
         assert_eq!(

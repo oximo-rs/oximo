@@ -82,6 +82,7 @@ pub use set::{
     ScalarKey, Set, SetIter,
 };
 pub use shared::SharedSlice;
+pub use smol_str::SmolStr;
 #[doc(hidden)]
 pub use soc::{
     __detect_soc_from_quadratic, __is_detected_soc_from_quadratic, __soc_head_variables,
