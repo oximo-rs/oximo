@@ -49,3 +49,7 @@ harness = false
 name = "semantic_structure"
 harness = false
 required-features = ["benchmark-support"]
+
+[[bench]]
+name = "modeling"
+harness = false

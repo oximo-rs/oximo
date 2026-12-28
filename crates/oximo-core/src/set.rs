@@ -76,6 +76,13 @@ pub(crate) struct SetData {
     axes: Option<Box<[Axis]>>,
     known_distinct: bool,
     lookup: OnceLock<Lookup>,
+    operands: Option<[Operand; 2]>,
+}
+
+/// One side of an unfiltered product.
+struct Operand {
+    set: Arc<SetData>,
+    arity: usize,
 }
 
 // Manual `Clone`/`Debug` so they hold for every `K`
@@ -98,7 +105,7 @@ impl<K> Set<K> {
             "grid axes do not match the set's key count"
         );
 
-        let data = SetData { repr, axes, known_distinct, lookup: OnceLock::new() };
+        let data = SetData { repr, axes, known_distinct, lookup: OnceLock::new(), operands: None };
         Self { data: Arc::new(data), _k: PhantomData }
     }
 
@@ -245,7 +252,7 @@ impl<K> Set<K> {
     /// ```
     /// use oximo_core::Set;
     /// let plants = Set::strings(["seattle", "san-diego"]);
-    /// // No-self-loop arcs; keys decoded to `(String, String)`.
+    /// // No-self-loop arcs; keys decoded to `(SmolStr, SmolStr)`.
     /// let arcs = (&plants * &plants).filter_typed(|(p, q)| p != q);
     /// assert_eq!(arcs.len(), 2);
     /// ```
@@ -403,7 +410,17 @@ impl<K> Set<K> {
 
         let distinct =
             a.data.has_uniform_arity() && a.data.keys_distinct() && b.data.keys_distinct();
-        Set::from_data(SetRepr::Tuples(out), axes, distinct)
+        let mut set = Set::from_data(SetRepr::Tuples(out), axes, distinct);
+
+        if distinct && set.axes().is_none() {
+            let operand = |set: &Arc<SetData>| {
+                Some(Operand { set: Arc::clone(set), arity: set.flat_arity()? })
+            };
+            let operands = operand(&a.data).zip(operand(&b.data)).map(|(a, b)| [a, b]);
+            Arc::get_mut(&mut set.data).expect("unshared new set").operands = operands;
+        }
+
+        set
     }
 }
 
@@ -484,7 +501,8 @@ impl<K> Set<K> {
     }
 }
 
-impl Set<String> {
+impl Set<SmolStr> {
+    /// Build an index set from strings, in order.
     pub fn strings<I, S>(iter: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -551,7 +569,7 @@ where
 #[diagnostic::on_unimplemented(
     message = "cannot form a Cartesian product index key from `{Self}` and `{Rhs}`",
     label = "no product key for `{Self}` * `{Rhs}`",
-    note = "`&a * &b` composes scalar keys (`usize`/`i64`/`i32`/`String`) into flat tuples up to arity 4. A 5th axis or a non-scalar operand is unsupported"
+    note = "`&a * &b` composes scalar keys (`usize`/`i64`/`i32`/`SmolStr`/`String`) into flat tuples up to arity 4. A 5th axis or a non-scalar operand is unsupported"
 )]
 pub trait KeyCat<Rhs> {
     type Out;
@@ -564,6 +582,7 @@ impl ScalarKey for usize {}
 impl ScalarKey for i32 {}
 impl ScalarKey for i64 {}
 impl ScalarKey for String {}
+impl ScalarKey for SmolStr {}
 impl ScalarKey for IndexKey {}
 
 impl<A: ScalarKey, B: ScalarKey> KeyCat<B> for A {
@@ -695,6 +714,13 @@ impl<'a> FromIndexKeyRef<'a> for usize {
 impl<'a> FromIndexKeyRef<'a> for String {
     fn from_index_key_ref(k: IndexKeyRef<'a>) -> Self {
         k.as_str().unwrap_or_else(|| panic!("expected Str key, got {k:?}")).to_owned()
+    }
+}
+
+impl<'a> FromIndexKeyRef<'a> for SmolStr {
+    #[inline]
+    fn from_index_key_ref(k: IndexKeyRef<'a>) -> Self {
+        Self::new(k.as_str().unwrap_or_else(|| panic!("expected Str key, got {k:?}")))
     }
 }
 
@@ -888,7 +914,7 @@ lookup_key_via_ref!(
     IndexKeyRef<'_>,
     &IndexKeyRef<'_>
 );
-lookup_key_via_deref!(&i64, &i32, &usize, &&str, &&String);
+lookup_key_via_deref!(&i64, &i32, &usize, &&str, &&String, &&SmolStr);
 
 impl LookupKey for String {
     #[inline]
@@ -997,6 +1023,19 @@ impl From<&String> for IndexKey {
     }
 }
 
+impl From<SmolStr> for IndexKey {
+    fn from(s: SmolStr) -> Self {
+        Self::Str(s)
+    }
+}
+
+impl From<&SmolStr> for IndexKey {
+    #[inline]
+    fn from(s: &SmolStr) -> Self {
+        Self::Str(s.clone())
+    }
+}
+
 // Reference conversions.
 impl From<&usize> for IndexKey {
     fn from(v: &usize) -> Self {
@@ -1019,6 +1058,12 @@ impl From<&i32> for IndexKey {
 impl From<&&str> for IndexKey {
     fn from(s: &&str) -> Self {
         Self::Str(SmolStr::new(*s))
+    }
+}
+
+impl From<&&SmolStr> for IndexKey {
+    fn from(s: &&SmolStr) -> Self {
+        Self::Str((*s).clone())
     }
 }
 
@@ -1070,14 +1115,14 @@ where
 ///
 /// ```ignore
 /// constraint!(m, supply[(p, m) in &plants * &markets], {
-///     // p, m are native String, no manual unpack
+///     // p, m are `SmolStr`, no manual unpack
 ///     ...
 /// });
 /// ```
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid index key type",
     label = "cannot be decoded from an index key",
-    note = "index keys decode to `usize`, `i64`, `i32`, `String`, `IndexKey`, or a tuple of those up to arity 4",
+    note = "index keys decode to `usize`, `i64`, `i32`, `SmolStr`, `String`, `IndexKey`, or a tuple of those up to arity 4",
     note = "annotate the binding to one of these (e.g. `for k: usize in set`) or match the `Set`'s key type"
 )]
 pub trait FromIndexKey: Sized {
@@ -1093,6 +1138,7 @@ impl FromIndexKey for IndexKey {
     fn from_index_key(k: &IndexKey) -> Self {
         k.clone()
     }
+
     fn from_key_ref(k: IndexKeyRef<'_>) -> Self {
         k.into_owned()
     }
@@ -1124,6 +1170,19 @@ impl FromIndexKey for usize {
     }
     fn from_key_ref(k: IndexKeyRef<'_>) -> Self {
         <usize as FromIndexKeyRef>::from_index_key_ref(k)
+    }
+}
+
+impl FromIndexKey for SmolStr {
+    fn from_index_key(k: &IndexKey) -> Self {
+        match k {
+            IndexKey::Str(s) => s.clone(),
+            _ => panic!("expected Str key, got {k:?}"),
+        }
+    }
+    #[inline]
+    fn from_key_ref(k: IndexKeyRef<'_>) -> Self {
+        <SmolStr as FromIndexKeyRef>::from_index_key_ref(k)
     }
 }
 
@@ -1315,6 +1374,17 @@ impl IntSlots {
     }
 }
 
+impl Operand {
+    /// Position of the operand's key made of `parts`.
+    fn position(&self, parts: &[IndexKey]) -> Option<usize> {
+        match (&self.set.repr, parts) {
+            (SetRepr::Tuples(_), _) => self.set.position(IndexKeyRef::Tuple(parts)),
+            (_, [part]) => self.set.position(part.into()),
+            _ => None,
+        }
+    }
+}
+
 impl SetData {
     pub(crate) fn len(&self) -> usize {
         self.repr.len()
@@ -1364,6 +1434,11 @@ impl SetData {
 
     #[inline(never)]
     pub(crate) fn position_by_lookup(&self, key: IndexKeyRef<'_>) -> Option<usize> {
+        if let Some([a, b]) = &self.operands {
+            let (left, right) = key.as_tuple()?.split_at_checked(a.arity)?;
+            return Some(a.position(left)? * b.set.len() + b.position(right)?);
+        }
+
         match self.lookup() {
             Lookup::Slots(slots) => match key {
                 IndexKeyRef::Int(v) => slots.get(v),
@@ -1426,6 +1501,65 @@ impl SetData {
         match &self.repr {
             SetRepr::Range(_) | SetRepr::Strings(_) => true,
             SetRepr::Tuples(v) => v.windows(2).all(|w| w[0].len() == w[1].len()),
+        }
+    }
+
+    /// Parts each key adds to a product key, or `None` if keys differ or nest.
+    fn flat_arity(&self) -> Option<usize> {
+        let SetRepr::Tuples(tuples) = &self.repr else { return Some(1) };
+        let arity = tuples.first().map_or(0, |parts| parts.len());
+        let is_flat = |part: &IndexKey| !matches!(part, IndexKey::Tuple(_));
+
+        tuples
+            .iter()
+            .all(|parts| parts.len() == arity && parts.iter().all(is_flat))
+            .then_some(arity)
+    }
+
+    /// Whether distinct keys are known to have distinct text in member names.
+    pub(crate) fn renders_distinct_names(&self) -> bool {
+        let SetRepr::Tuples(tuples) = &self.repr else { return true };
+        let Some(first) = tuples.first() else { return true };
+
+        self.axes.is_some()
+            || tuples.iter().all(|parts| {
+                !parts.is_empty()
+                    && parts.len() == first.len()
+                    && parts.iter().zip(first).all(|parts| match parts {
+                        (IndexKey::Int(_), IndexKey::Int(_)) => true,
+                        (IndexKey::Str(part), IndexKey::Str(_)) => !part.contains(','),
+                        _ => false,
+                    })
+            })
+    }
+
+    /// Position of the key whose text in member names is `text`, for a set
+    /// accepted by [`Self::renders_distinct_names`].
+    pub(crate) fn position_by_text(&self, text: &str) -> Option<usize> {
+        let integer = |text: &str| {
+            let value: i64 = text.parse().ok()?;
+            let canonical = match text.strip_prefix('-').unwrap_or(text).as_bytes() {
+                [b'0'] => text == "0",
+                [first, ..] => (b'1'..=b'9').contains(first),
+                [] => false,
+            };
+            canonical.then_some(value)
+        };
+
+        match &self.repr {
+            SetRepr::Range(_) => self.position(IndexKeyRef::Int(integer(text)?)),
+            SetRepr::Strings(_) => self.position(IndexKeyRef::Str(text)),
+            SetRepr::Tuples(tuples) => {
+                let kinds = tuples.first()?;
+                let mut parts = SmallVec::<[IndexKey; 4]>::new();
+                for part in text.split(',') {
+                    parts.push(match kinds.get(parts.len())? {
+                        IndexKey::Int(_) => IndexKey::Int(integer(part)?),
+                        _ => IndexKey::Str(part.into()),
+                    });
+                }
+                self.position(IndexKeyRef::Tuple(&parts))
+            }
         }
     }
 
@@ -1581,6 +1715,71 @@ mod tests {
             Lookup::Slots(_) => "slots",
             Lookup::Hash { .. } => "hash",
         }
+    }
+
+    fn check_positions<K>(set: &Set<K>, by_operand: bool) {
+        assert_eq!(set.data.operands.is_some(), by_operand, "{set:?}");
+        for (position, key) in set.iter().enumerate() {
+            assert_eq!(set.data.position((&key).into()), Some(position), "{key:?}");
+
+            let parts = key.as_tuple().unwrap();
+            let longer: Vec<_> = parts.iter().cloned().chain([IndexKey::Int(0)]).collect();
+            assert_eq!(set.data.position(IndexKeyRef::Tuple(&longer)), None);
+            assert_eq!(set.data.position(IndexKeyRef::Tuple(&parts[1..])), None);
+            for changed in 0..parts.len() {
+                let mut parts = parts.to_vec();
+                parts[changed] = "absent".into();
+                assert_eq!(set.data.position(IndexKeyRef::Tuple(&parts)), None);
+            }
+        }
+        for absent in [IndexKeyRef::Int(0), IndexKeyRef::Str("a"), IndexKeyRef::Tuple(&[])] {
+            assert_eq!(set.data.position(absent), None);
+        }
+        assert!(!by_operand || set.data.lookup.get().is_none());
+    }
+
+    #[test]
+    fn products_are_looked_up_by_operand() {
+        let sites = Set::strings(["a", "b", "c"]);
+        let gaps = Set::from_ints([5, -2, 40]);
+        let days = Set::range(1..4usize);
+        let none = Set::strings(Vec::<SmolStr>::new());
+
+        check_positions(&(&sites * &sites), true);
+        check_positions(&(&sites * &days), true);
+        check_positions(&(&days * &gaps), true);
+        check_positions(&(&(&days * &sites) * &gaps), true);
+        check_positions(&(&days * &(&sites * &gaps)), true);
+        check_positions(&(&(&sites * &days) * &(&days * &sites)), true);
+        check_positions(
+            &(&(&sites * &days).filter_typed(|(s, d)| s != "b" || d == 2) * &gaps),
+            true,
+        );
+        check_positions(&(&sites * &none), true);
+        check_positions(&(&none * &sites), true);
+    }
+
+    #[test]
+    fn other_sets_of_tuples_are_looked_up_by_key() {
+        let sites = Set::strings(["a", "b", "c"]);
+        let pairs = &sites * &sites;
+        check_positions(&pairs.filter_typed(|(s, t)| s != t), false);
+        check_positions(&pairs.clone().into_filter_typed(|(s, t)| s != t), false);
+
+        let nested: Set<(IndexKey, IndexKey)> =
+            Set::tuples([vec![IndexKey::Int(1), IndexKey::from((2i64, 3i64))]]);
+        check_positions(&Set::product(&sites, &nested), false);
+        let mixed: Set<(IndexKey, IndexKey)> = Set::tuples([
+            vec![IndexKey::Int(1), IndexKey::Int(2)],
+            vec![IndexKey::Int(1), IndexKey::Int(2), IndexKey::Int(3)],
+        ]);
+        check_positions(&Set::product(&sites, &mixed), false);
+
+        let repeated = &Set::strings(["a", "a"]) * &sites;
+        assert!(repeated.data.operands.is_none());
+
+        let key = IndexKey::from(("a", "b"));
+        assert_eq!(repeated.data.position((&key).into()), Some(4));
     }
 
     #[test]

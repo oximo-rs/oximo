@@ -380,6 +380,79 @@ impl fmt::Display for ModelCore {
     }
 }
 
+/// Render a source constraint with its original function and set.
+#[derive(Debug)]
+pub struct SemanticConstraintDisplay<'a> {
+    model: &'a ModelCore,
+    handle: crate::ConstraintHandle,
+}
+
+impl ModelCore {
+    /// Render the semantic source, independently of its lowered rows.
+    ///
+    /// # Errors
+    /// Returns an ownership error for a handle from another model.
+    pub fn display_constraint<F, S>(
+        &self,
+        handle: crate::ConstraintHandle<F, S>,
+    ) -> Result<SemanticConstraintDisplay<'_>, oximo_expr::ModelMismatchError> {
+        self.ensure_model_id(handle.model_id())?;
+        Ok(SemanticConstraintDisplay { model: self, handle: handle.erase() })
+    }
+}
+
+impl fmt::Display for SemanticConstraintDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let record = self
+            .model
+            .semantic_constraint(self.handle)
+            .map_err(|_| fmt::Error)?
+            .ok_or(fmt::Error)?;
+        match record.id {
+            crate::SemanticConstraintId::SecondOrderCone(id) => {
+                return write!(f, "{}", self.model.display_soc(id));
+            }
+            crate::SemanticConstraintId::SpecialOrderedSet(id) => {
+                return write!(f, "{}", self.model.display_sos(id));
+            }
+            crate::SemanticConstraintId::Indicator(id) => {
+                return write!(f, "{}", self.model.display_indicator(id));
+            }
+            _ => {}
+        }
+        write!(f, "{}: ", record.name)?;
+
+        if let Some(root) = match record.pair.function.representation() {
+            crate::FunctionRepresentationRef::Scalar(root) => Some(root),
+            _ => None,
+        } {
+            write!(f, "{}", self.model.display_expr_id(root))?;
+        } else {
+            write!(f, "{:?}", record.pair.function)?;
+        }
+
+        let set = record.pair.set;
+
+        if let Some(value) = set.downcast_ref::<crate::LessThan>() {
+            write!(f, " <= {}", fmt_num(value.0))?;
+        } else if let Some(value) = set.downcast_ref::<crate::GreaterThan>() {
+            write!(f, " >= {}", fmt_num(value.0))?;
+        } else if let Some(value) = set.downcast_ref::<crate::EqualTo>() {
+            write!(f, " = {}", fmt_num(value.0))?;
+        } else if let Some(value) = set.downcast_ref::<crate::Interval>() {
+            write!(f, " in [{}, {}]", fmt_num(value.lower), fmt_num(value.upper))?;
+        } else {
+            write!(f, " in {set:?}")?;
+        }
+
+        if !record.active {
+            f.write_str(" (inactive)")?;
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::constraint::Relate;
@@ -512,78 +585,5 @@ mod tests {
         let y = m.__untyped_var("y").build();
         let e = x * y - y;
         assert_eq!(m.display_expr(e).to_string(), "-y + x * y");
-    }
-}
-
-/// Render a source constraint with its original function and set.
-#[derive(Debug)]
-pub struct SemanticConstraintDisplay<'a> {
-    model: &'a ModelCore,
-    handle: crate::ConstraintHandle,
-}
-
-impl ModelCore {
-    /// Render the semantic source, independently of its lowered rows.
-    ///
-    /// # Errors
-    /// Returns an ownership error for a handle from another model.
-    pub fn display_constraint<F, S>(
-        &self,
-        handle: crate::ConstraintHandle<F, S>,
-    ) -> Result<SemanticConstraintDisplay<'_>, oximo_expr::ModelMismatchError> {
-        self.ensure_model_id(handle.model_id())?;
-        Ok(SemanticConstraintDisplay { model: self, handle: handle.erase() })
-    }
-}
-
-impl fmt::Display for SemanticConstraintDisplay<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let record = self
-            .model
-            .semantic_constraint(self.handle)
-            .map_err(|_| fmt::Error)?
-            .ok_or(fmt::Error)?;
-        match record.id {
-            crate::SemanticConstraintId::SecondOrderCone(id) => {
-                return write!(f, "{}", self.model.display_soc(id));
-            }
-            crate::SemanticConstraintId::SpecialOrderedSet(id) => {
-                return write!(f, "{}", self.model.display_sos(id));
-            }
-            crate::SemanticConstraintId::Indicator(id) => {
-                return write!(f, "{}", self.model.display_indicator(id));
-            }
-            _ => {}
-        }
-        write!(f, "{}: ", record.name)?;
-
-        if let Some(root) = match record.pair.function.representation() {
-            crate::FunctionRepresentationRef::Scalar(root) => Some(root),
-            _ => None,
-        } {
-            write!(f, "{}", self.model.display_expr_id(root))?;
-        } else {
-            write!(f, "{:?}", record.pair.function)?;
-        }
-
-        let set = record.pair.set;
-
-        if let Some(value) = set.downcast_ref::<crate::LessThan>() {
-            write!(f, " <= {}", fmt_num(value.0))?;
-        } else if let Some(value) = set.downcast_ref::<crate::GreaterThan>() {
-            write!(f, " >= {}", fmt_num(value.0))?;
-        } else if let Some(value) = set.downcast_ref::<crate::EqualTo>() {
-            write!(f, " = {}", fmt_num(value.0))?;
-        } else if let Some(value) = set.downcast_ref::<crate::Interval>() {
-            write!(f, " in [{}, {}]", fmt_num(value.lower), fmt_num(value.upper))?;
-        } else {
-            write!(f, " in {set:?}")?;
-        }
-
-        if !record.active {
-            f.write_str(" (inactive)")?;
-        }
-
-        Ok(())
     }
 }

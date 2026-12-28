@@ -124,8 +124,8 @@ fn update_key_ignores_parameter_registration_and_names_but_tracks_new_uses() {
     assert_eq!(key, m.__update_key());
 
     m.parameters.borrow_mut()[0].name = "renamed".into();
-    m.param_names.borrow_mut().remove("p");
-    m.param_names.borrow_mut().insert("renamed".into(), p.param_id().unwrap());
+    *m.param_names.borrow_mut() = super::family_names::NameIndex::default();
+    m.param_names.borrow_mut().vacant(&"renamed".into()).unwrap().insert(0);
     assert_eq!(key, m.__update_key());
 
     objective!(m, Min, unused * x);
@@ -153,8 +153,8 @@ fn metadata_batches_preserve_names_ids_and_atomicity_on_fresh_and_populated_fork
             PendingParam { name: "p".into(), value: 11.0 },
             PendingParam { name: "q".into(), value: 13.0 },
         ];
-        let handles = model.register_vars_batch(&vars, Domain::Integer);
-        let parameters = model.register_params_batch(&params);
+        let handles = model.register_vars_batch(&vars, Domain::Integer, None);
+        let parameters = model.register_params_batch(&params, None);
         for (offset, (variable, parameter)) in handles.iter().zip(&parameters).enumerate() {
             assert_eq!(variable.var_id().unwrap().index(), first + offset);
             assert_eq!(parameter.param_id().unwrap().index(), first + offset);
@@ -169,10 +169,12 @@ fn metadata_batches_preserve_names_ids_and_atomicity_on_fresh_and_populated_fork
 
         let before = model.arena().len();
         assert!(
-            catch_unwind(AssertUnwindSafe(|| model.register_vars_batch(&vars, Domain::Real)))
+            catch_unwind(AssertUnwindSafe(|| model.register_vars_batch(&vars, Domain::Real, None)))
                 .is_err()
         );
-        assert!(catch_unwind(AssertUnwindSafe(|| model.register_params_batch(&params))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| model.register_params_batch(&params, None))).is_err()
+        );
         assert_eq!(model.num_variables(), first + 2);
         assert_eq!(model.arena().len(), before);
     }
@@ -187,9 +189,10 @@ fn metadata_batches_preserve_names_ids_and_atomicity_on_fresh_and_populated_fork
         PendingParam { name: "duplicate".into(), value: 2.0 },
     ];
     assert!(
-        catch_unwind(AssertUnwindSafe(|| model.register_vars_batch(&vars, Domain::Real))).is_err()
+        catch_unwind(AssertUnwindSafe(|| model.register_vars_batch(&vars, Domain::Real, None)))
+            .is_err()
     );
-    assert!(catch_unwind(AssertUnwindSafe(|| model.register_params_batch(&params))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| model.register_params_batch(&params, None))).is_err());
     assert_eq!(model.num_variables(), 0);
     assert_eq!(model.arena().len(), 0);
     assert!(model.variable_id("duplicate").is_none());
@@ -401,7 +404,11 @@ fn set_param_idx_rejects_foreign_family() {
 fn indexed_param_sparse_string_keyed() {
     let m = Model::untyped("ips");
     let plants = Set::strings(["a", "b"]);
-    let price = m.__indexed_param("price", &plants, |p: String| if p == "a" { 1.5 } else { 2.5 });
+    let price = m.__indexed_param(
+        "price",
+        &plants,
+        |p: smol_str::SmolStr| if p == "a" { 1.5 } else { 2.5 },
+    );
     assert!(!price.is_dense());
     assert_eq!(price.len(), 2);
     assert!((m.param_value_idx(&price, "a").unwrap().unwrap() - 1.5).abs() < f64::EPSILON);
@@ -992,24 +999,29 @@ fn rejected_declarations_keep_the_model_and_in_place_reuse() {
             let _ = model.__untyped_var("a").lb(p).domain(Domain::Binary).ub(9.0).build().id();
         }),
         ("already registered", &|| {
-            drop(
-                model
-                    .register_vars_batch(&[var("a", zero, 1.0), var("x", zero, 1.0)], Domain::Real),
-            );
+            drop(model.register_vars_batch(
+                &[var("a", zero, 1.0), var("x", zero, 1.0)],
+                Domain::Real,
+                None,
+            ));
         }),
         ("invalid variable bounds", &|| {
             drop(model.register_vars_batch(
                 &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 1.0)],
                 Domain::Real,
+                None,
             ));
         }),
         ("must be constant", &|| {
             drop(model.register_vars_batch(
                 &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 9.0)],
                 Domain::Binary,
+                None,
             ));
         }),
-        ("already registered", &|| drop(model.register_params_batch(&[param("q"), param("p")]))),
+        ("already registered", &|| {
+            drop(model.register_params_batch(&[param("q"), param("p")], None));
+        }),
         ("already registered", &|| {
             let _ = model.__param("p", 1.0).id();
         }),
@@ -1032,6 +1044,7 @@ fn rejected_declarations_keep_the_model_and_in_place_reuse() {
     let bounded = model.register_vars_batch(
         &[var("a", zero, 1.0), var("b", Bound::Parameter(p_id), 9.0)],
         Domain::Real,
+        None,
     );
     assert_eq!(bounded.len(), 2);
 }
@@ -1041,7 +1054,10 @@ fn registration_rejected_by_the_arena_lock_leaves_the_model_unchanged() {
     let model = Model::untyped("locked_arena");
     let guard = model.arena.borrow_mut();
     assert!(catch_unwind(AssertUnwindSafe(|| model.__untyped_var("x").build().id())).is_err());
+    let family = || model.__untyped_indexed_var("y", &Set::range(0..2usize)).build();
+    assert!(catch_unwind(AssertUnwindSafe(|| drop(family()))).is_err());
     drop(guard);
     assert_eq!(model.num_variables(), 0);
     let _ = model.__untyped_var("x").build();
+    drop(family());
 }

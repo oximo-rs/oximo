@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
  --> src/model/typed.rs
   |
+  | impl<T: Target> Model<T> {
+...
   |     pub fn set_constraint_set<F, S>(
   |            ^^^^^^^^^^^^^^^^^^

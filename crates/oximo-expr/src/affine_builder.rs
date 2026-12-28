@@ -1,12 +1,12 @@
 //! Incremental affine construction and compensated coefficient accumulation.
 
-use rustc_hash::{FxBuildHasher, FxHashMap};
 use smallvec::{SmallVec, smallvec};
 
-use crate::arena::{ArenaAccess, ExprId, ExprNode, VarId};
+use crate::arena::{ArenaAccess, ExprId, ExprNode};
+use crate::coeff_accum::CoeffAccum;
 use crate::compensated_sum::CompensatedSum;
 use crate::degree::AddDegree;
-use crate::linear::{CoeffAccum, LinearTerms, add_n, as_linear, push_linear};
+use crate::linear::{LinearTerms, add_n, as_linear, push_linear};
 use crate::{Affine, Expr, ExprArenaCell};
 
 /// Reusable accumulator for incremental affine construction.
@@ -154,11 +154,11 @@ impl<'a> AffineBuilder<'a> {
             if let Some(acc) = &mut self.compensated {
                 for &(id, scalar) in &self.terms {
                     if let ExprNode::Var(var) = arena.get(id) {
-                        acc.add(*var, scalar);
+                        acc.coeffs.add(*var, scalar);
                         acc.constant.add(0.0 * scalar);
                     } else if let Some(terms) = numeric_terms(arena, id) {
                         for &(var, coefficient) in terms.coeffs.iter() {
-                            acc.add(var, coefficient * scalar);
+                            acc.coeffs.add(var, coefficient * scalar);
                         }
                         acc.constant.add(terms.constant * scalar);
                     } else {
@@ -201,7 +201,7 @@ impl<'a> AffineBuilder<'a> {
                 }
             }
             if CONSUMING {
-                let mut coeffs = std::mem::take(&mut self.scratch.coeffs);
+                let mut coeffs = self.scratch.take_coeffs();
                 coeffs.shrink_to_fit();
                 if self.children.is_empty() {
                     return push_linear(arena, LinearTerms::owned(coeffs, constant));
@@ -265,8 +265,8 @@ fn flush_segment(
     constant: &mut f64,
     children: &mut Vec<ExprId>,
 ) {
-    if !acc.coeffs.is_empty() || *constant != 0.0 {
-        children.push(push_linear(arena, LinearTerms::owned(acc.coeffs.clone(), *constant)));
+    if !acc.terms().is_empty() || *constant != 0.0 {
+        children.push(push_linear(arena, LinearTerms::owned(acc.terms().to_vec(), *constant)));
         acc.clear();
         *constant = 0.0;
     }
@@ -274,38 +274,24 @@ fn flush_segment(
 
 #[derive(Debug)]
 struct CompensatedAccum {
-    coeffs: Vec<(VarId, CompensatedSum)>,
-    slot: FxHashMap<VarId, usize>,
+    coeffs: CoeffAccum<CompensatedSum>,
     constant: CompensatedSum,
 }
 
 impl CompensatedAccum {
     fn with_capacity(capacity: usize) -> Self {
-        Self {
-            coeffs: Vec::with_capacity(capacity),
-            slot: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
-            constant: CompensatedSum::default(),
-        }
+        Self { coeffs: CoeffAccum::with_capacity(capacity), constant: CompensatedSum::default() }
     }
 
     fn clear(&mut self) {
         self.coeffs.clear();
-        self.slot.clear();
         self.constant = CompensatedSum::default();
-    }
-
-    fn add(&mut self, var: VarId, coefficient: f64) {
-        let index = *self.slot.entry(var).or_insert_with(|| {
-            self.coeffs.push((var, CompensatedSum::default()));
-            self.coeffs.len() - 1
-        });
-        self.coeffs[index].1.add(coefficient);
     }
 
     fn flush(&mut self, arena: &mut (impl ArenaAccess + ?Sized), children: &mut Vec<ExprId>) {
         let constant = self.constant.value();
-        if !self.coeffs.is_empty() || constant != 0.0 {
-            let coeffs = self.coeffs.iter().map(|&(var, sum)| (var, sum.value())).collect();
+        if !self.coeffs.terms().is_empty() || constant != 0.0 {
+            let coeffs = self.coeffs.terms().iter().map(|&(var, sum)| (var, sum.value())).collect();
             children.push(push_linear(arena, LinearTerms::owned(coeffs, constant)));
         }
         self.clear();
@@ -315,13 +301,14 @@ impl CompensatedAccum {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::VarId;
     use crate::{ExprArena, extract_linear};
 
     fn coefficient_capacity(builder: &AffineBuilder<'_>) -> usize {
         if let Some(acc) = &builder.compensated {
-            acc.coeffs.capacity()
+            acc.coeffs.term_capacity()
         } else {
-            builder.scratch.coeffs.capacity()
+            builder.scratch.term_capacity()
         }
     }
 
@@ -329,7 +316,7 @@ mod tests {
     fn finish_transfers_exact_sized_coefficient_storage() {
         let arena = ExprArenaCell::new(ExprArena::new());
         let mut builder = AffineBuilder::with_capacities(&arena, 16, 16);
-        let coefficients = builder.scratch.coeffs.as_ptr();
+        let coefficients = builder.scratch.terms().as_ptr();
         for i in 0..16 {
             builder.add_term(2.0, Expr::from_var(&arena, VarId(i)));
         }
@@ -409,10 +396,12 @@ mod tests {
             }
             let symbolic = builder.build();
             assert_eq!(coefficient_capacity(&builder), 0);
-            assert_eq!(builder.scratch.coeffs.capacity(), 0);
+            assert_eq!(builder.scratch.term_capacity(), 0);
+            assert_eq!(builder.scratch.table_capacity(), 0);
 
             if let Some(acc) = &builder.compensated {
-                assert_eq!(acc.slot.capacity(), 0);
+                assert_eq!(acc.coeffs.term_capacity(), 0);
+                assert_eq!(acc.coeffs.table_capacity(), 0);
             }
 
             p.set_param_value(3.0).unwrap();

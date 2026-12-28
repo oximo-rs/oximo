@@ -186,7 +186,7 @@ impl ModelCore {
         } else {
             set.iter_ref().map(prepare).collect()
         };
-        let handles = self.register_params_batch(&prepared);
+        let handles = self.register_params_batch(&prepared, Some((&base, set.data())));
         drop(prepared);
         IndexedFamily::new(set.data(), handles, self.id())
     }
@@ -302,15 +302,20 @@ impl ModelCore {
         drop(snapshot);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::WorkerPreparation);
-        {
+        let family = (name_prefix, set.data());
+        let deferred = {
             let existing = self.constraint_names();
-            validate_batch_names(
-                |name| existing.contains_key(name),
-                forks.iter().flat_map(|fork| fork.value.iter().map(|item| &item.name)),
-                "constraint",
-                keys.len(),
-            );
-        }
+            let deferred = existing.can_defer(family);
+            if !deferred {
+                validate_batch_names(
+                    |name| existing.contains_key(name),
+                    forks.iter().flat_map(|fork| fork.value.iter().map(|item| &item.name)),
+                    "constraint",
+                    keys.len(),
+                );
+            }
+            deferred.then_some(family)
+        };
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::NameValidation);
 
@@ -328,7 +333,8 @@ impl ModelCore {
         drop(batch);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::RootRemapping);
-        let registered = self.register_prevalidated_constraints_batch(pending, keys.len());
+        let registered =
+            self.register_prevalidated_constraints_batch(pending, keys.len(), deferred);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::Registration);
 
@@ -471,7 +477,8 @@ impl ModelCore {
         drop(batch);
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::RootRemapping);
-        let mut ids = self.register_prevalidated_constraints_batch(pending, row_count).into_iter();
+        let mut ids =
+            self.register_prevalidated_constraints_batch(pending, row_count, None).into_iter();
         #[cfg(feature = "benchmark-support")]
         phases.mark(IndexedPhase::Registration);
         let groups = row_counts.into_iter().map(|count| {
@@ -1044,7 +1051,7 @@ impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
     /// The closure receives a typed index value via [`FromIndexKey`].
     /// Annotate the argument to select the projection:
     /// ```ignore
-    /// .lb_by(|(p, q): (String, String)| floor_for(&p, &q))
+    /// .lb_by(|(p, q): (SmolStr, SmolStr)| floor_for(&p, &q))
     /// .lb_by(|i: usize| lower_bounds[i])
     /// ```
     /// # Panics
@@ -1069,7 +1076,7 @@ impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
     /// The closure receives a typed index value via [`FromIndexKey`]; annotate
     /// the argument to select the projection:
     /// ```ignore
-    /// .ub_by(|(p, q): (String, String)| capacity_for(&p, &q))
+    /// .ub_by(|(p, q): (SmolStr, SmolStr)| capacity_for(&p, &q))
     /// .ub_by(|i: usize| upper_bounds[i])
     /// ```
     /// # Panics
@@ -1154,7 +1161,7 @@ impl<'a, K, T: crate::Target> IndexedVarBuilder<'a, K, T> {
         } else {
             set.key_refs().map(prepare).collect()
         };
-        let handles = model.register_vars_batch(&prepared, domain);
+        let handles = model.register_vars_batch(&prepared, domain, Some((&base_name, &set)));
         drop(prepared);
         IndexedFamily::new(&set, handles, model.id())
     }

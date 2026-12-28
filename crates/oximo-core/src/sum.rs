@@ -104,6 +104,7 @@ where
 #[cfg(test)]
 mod tests {
     use oximo_expr::extract_linear;
+    use smol_str::SmolStr;
 
     use super::*;
 
@@ -171,7 +172,7 @@ mod tests {
         let routes = &plants * &markets;
         let x = m.__untyped_indexed_var("x", &routes).lb(0.0).build();
 
-        let total = __sum_over(&routes, |(p, q): (String, String)| x[(p, q)]);
+        let total = __sum_over(&routes, |(p, q): (SmolStr, SmolStr)| x[(p, q)]);
         let arena = m.arena();
         let terms = extract_linear(&arena, total.id()).expect("linear");
         assert_eq!(terms.coeffs.len(), 6);
@@ -185,7 +186,7 @@ mod tests {
         let routes = &plants * &markets;
         let x = m.__untyped_indexed_var("x", &routes).lb(0.0).build();
 
-        let total = __sum_over(&plants, |p: String| __sum_over(&markets, |q: String| x[(&p, q)]));
+        let total = __sum_over(&plants, |p: SmolStr| __sum_over(&markets, |q: SmolStr| x[(&p, q)]));
         let arena = m.arena();
         let terms = extract_linear(&arena, total.id()).expect("linear");
         assert_eq!(terms.coeffs.len(), 6);

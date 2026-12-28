@@ -2400,6 +2400,7 @@ dependencies = [
 name = "oximo-expr"
 version = "0.9.0"
 dependencies = [
+ "criterion",
  "rustc-hash",
  "smallvec",
  "thiserror 2.0.18",

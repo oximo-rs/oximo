@@ -551,7 +551,7 @@ fn infers_tuple_key_without_annotation() {
     let m = Model::untyped("tuplekey");
     let plants = Set::strings(["p1", "p2"]);
     let times = Set::range(0..3); // Set<usize>
-    let pt = &plants * &times; // Set<(String, usize)>
+    let pt = &plants * &times; // Set<(SmolStr, usize)>
     variable!(m, b[(p, t) in pt] >= 0.0);
     constraint!(m, lim[(p, t) in pt], b[(p, t)] <= 10.0);
     assert_eq!(m.num_variables(), 6);
@@ -893,8 +893,8 @@ fn extrema_macros_accept_typed_sets() {
     let m = Model::untyped("typed_extrema");
     let plants = Set::strings(["a", "b", "c"]);
     variable!(m, x[p in plants]);
-    let lo = min!(x[&p] for p: String in plants);
-    let hi = max!(x[&p] for p: String in plants if p != "b");
+    let lo = min!(x[&p] for p: SmolStr in plants);
+    let hi = max!(x[&p] for p: SmolStr in plants if p != "b");
     let arena = m.arena();
     assert!(
         matches!(arena.get(lo.id()), oximo_core::ExprNode::Min(children) if children.len() == 3)

@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
   --> src/result.rs
    |
+   | impl SolverResult {
+...
    |     pub fn psd_dual_of(
    |            ^^^^^^^^^^^

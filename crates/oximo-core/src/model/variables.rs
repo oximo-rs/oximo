@@ -1,6 +1,7 @@
 //! Scalar variable and parameter registries and mutations.
 
-use super::{ModelCore, validate_batch_names};
+use super::ModelCore;
+use super::family_names::FamilyKeys;
 use crate::SymmetricMatrix;
 use crate::domain::Domain;
 use crate::param::Parameter;
@@ -10,7 +11,6 @@ use oximo_expr::{
     Expr, ExprInput, ModelMismatchError, ParamId, ParameterHandle, VarId, VariableHandle,
     extract_linear,
 };
-use rustc_hash::{FxBuildHasher, FxHashMap};
 use smol_str::SmolStr;
 use std::cell::Ref;
 
@@ -25,35 +25,6 @@ pub(super) struct PendingVar {
 pub(super) struct PendingParam {
     pub(super) name: SmolStr,
     pub(super) value: f64,
-}
-
-/// Reuse the validation table as the registry when this is its first family.
-fn prepare_batch_names<'a, I: Copy>(
-    existing: &FxHashMap<SmolStr, I>,
-    items: impl ExactSizeIterator<Item = (&'a SmolStr, I)>,
-    kind: &str,
-) -> Option<FxHashMap<SmolStr, I>> {
-    if !existing.is_empty() {
-        let count = items.len();
-        validate_batch_names(
-            |name| existing.contains_key(name),
-            items.map(|(name, _)| name),
-            kind,
-            count,
-        );
-        return None;
-    }
-
-    let mut names = FxHashMap::with_capacity_and_hasher(items.len(), FxBuildHasher);
-
-    for (name, id) in items {
-        let std::collections::hash_map::Entry::Vacant(entry) = names.entry(name.clone()) else {
-            panic!("{kind} name {name:?} occurs more than once");
-        };
-        entry.insert(id);
-    }
-
-    Some(names)
 }
 
 impl ModelCore {
@@ -111,8 +82,7 @@ impl ModelCore {
             "binary and semi-variable bounds must be constant"
         );
         let mut names = self.var_names.borrow_mut();
-        let std::collections::hash_map::Entry::Vacant(name_entry) = names.entry(b.name.clone())
-        else {
+        let Some(name_entry) = names.vacant(&b.name) else {
             panic!("variable name {:?} is already registered on this model", b.name);
         };
 
@@ -129,10 +99,12 @@ impl ModelCore {
             ub: b.ub,
             initial: b.initial,
         });
-        arena.__set_bound_check(id, b.lb, b.ub);
+        if b.lb.parameter().is_some() || b.ub.parameter().is_some() {
+            arena.__set_bound_check(id, b.lb, b.ub);
+        }
         let handle = arena.var_expr(id);
         drop(arena);
-        name_entry.insert(id);
+        name_entry.insert(id.0);
         drop(vars);
         drop(names);
         self.invalidate_signature();
@@ -143,6 +115,7 @@ impl ModelCore {
         &'a self,
         items: &[PendingVar],
         domain: Domain,
+        family: Option<FamilyKeys<'_>>,
     ) -> Vec<VariableHandle<'a>> {
         if items.is_empty() {
             return Vec::new();
@@ -162,18 +135,9 @@ impl ModelCore {
         let first = vars.len();
         let final_count = first.checked_add(items.len()).expect("variable count overflow");
         u32::try_from(final_count - 1).expect("variable count overflow");
-        let prepared_names = prepare_batch_names(
-            &names,
-            items.iter().enumerate().map(|(offset, item)| {
-                (&item.name, VarId(u32::try_from(first + offset).expect("checked variable count")))
-            }),
-            "variable",
-        );
+        drop(self.arena.borrow_mut());
+        names.insert_batch(family, items.iter().map(|item| &item.name), first, "variable");
         vars.reserve(items.len());
-
-        if prepared_names.is_none() {
-            names.reserve(items.len());
-        }
 
         let mut arena = self.arena.borrow_mut();
         let expressions = arena.__extend_vars(first..final_count);
@@ -189,16 +153,10 @@ impl ModelCore {
                 ub: item.ub,
                 initial: None,
             });
-
-            if prepared_names.is_none() {
-                names.insert(item.name.clone(), id);
+            if item.lb.parameter().is_some() || item.ub.parameter().is_some() {
+                arena.__set_bound_check(id, item.lb, item.ub);
             }
-            arena.__set_bound_check(id, item.lb, item.ub);
             handles.push(expression);
-        }
-
-        if let Some(prepared_names) = prepared_names {
-            *names = prepared_names;
         }
 
         self.invalidate_signature();
@@ -206,7 +164,7 @@ impl ModelCore {
     }
 
     pub fn variable_id(&self, name: &str) -> Option<VarId> {
-        self.var_names.borrow().get(name).copied()
+        self.var_names.borrow().get(name).map(VarId)
     }
 
     /// Create a model-bound expression handle for an existing variable ID.
@@ -459,7 +417,7 @@ impl ModelCore {
     /// Panics if a parameter with the same name is already registered.
     pub(super) fn register_param(&self, name: SmolStr, value: f64) -> ParameterHandle<'_> {
         let mut names = self.param_names.borrow_mut();
-        let std::collections::hash_map::Entry::Vacant(entry) = names.entry(name.clone()) else {
+        let Some(entry) = names.vacant(&name) else {
             panic!("parameter name {name:?} is already registered on this model");
         };
 
@@ -470,7 +428,7 @@ impl ModelCore {
         let (id, handle) =
             created.unwrap_or_else(|_| panic!("parameter initial value must be finite: {value}"));
         self.parameters.borrow_mut().push(Parameter { id, name });
-        entry.insert(id);
+        entry.insert(id.0);
         self.invalidate_signature();
         handle
     }
@@ -478,6 +436,7 @@ impl ModelCore {
     pub(super) fn register_params_batch<'a>(
         &'a self,
         items: &[PendingParam],
+        family: Option<FamilyKeys<'_>>,
     ) -> Vec<ParameterHandle<'a>> {
         if items.is_empty() {
             return Vec::new();
@@ -492,21 +451,8 @@ impl ModelCore {
         let first = self.arena.borrow_mut().num_params();
         let final_count = first.checked_add(items.len()).expect("parameter count overflow");
         u32::try_from(final_count - 1).expect("parameter count overflow");
-        let prepared_names = prepare_batch_names(
-            &names,
-            items.iter().enumerate().map(|(offset, item)| {
-                (
-                    &item.name,
-                    ParamId(u32::try_from(first + offset).expect("checked parameter count")),
-                )
-            }),
-            "parameter",
-        );
+        names.insert_batch(family, items.iter().map(|item| &item.name), first, "parameter");
         params.reserve(items.len());
-
-        if prepared_names.is_none() {
-            names.reserve(items.len());
-        }
 
         let mut arena = self.arena.borrow_mut();
         debug_assert_eq!(arena.num_params(), first, "parameters added during registration");
@@ -516,16 +462,9 @@ impl ModelCore {
 
         for (item, (id, expression)) in items.iter().zip(parameters) {
             params.push(Parameter { id, name: item.name.clone() });
-
-            if prepared_names.is_none() {
-                names.insert(item.name.clone(), id);
-            }
             handles.push(expression);
         }
 
-        if let Some(prepared_names) = prepared_names {
-            *names = prepared_names;
-        }
         handles
     }
 
@@ -615,7 +554,7 @@ impl ModelCore {
     }
 
     pub fn parameter_id(&self, name: &str) -> Option<ParamId> {
-        self.param_names.borrow().get(name).copied()
+        self.param_names.borrow().get(name).map(ParamId)
     }
 
     pub fn parameters(&self) -> Ref<'_, Vec<Parameter>> {
@@ -710,7 +649,7 @@ impl ModelCore {
             lb: Bound::Constant(f64::NEG_INFINITY),
             ub: Bound::Constant(f64::INFINITY),
         });
-        let handles = self.register_vars_batch(items.upper_triangle(), Domain::Real);
+        let handles = self.register_vars_batch(items.upper_triangle(), Domain::Real, None);
         SymmetricMatrix::from_upper_triangle(n, handles)
     }
 }

@@ -1,4 +1,5 @@
 pub use crate::ModelError;
+pub use crate::SmolStr;
 pub use crate::constraint::{
     AffineRhs, AlgebraicConstraint, ConstantRhs, ConstraintHandle, ConstraintId, ExpressionRhs,
     IntoRhs, RangeConstraintHandles, RangeConstraintIds, Relate, Sense,
