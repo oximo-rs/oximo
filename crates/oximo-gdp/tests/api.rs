@@ -160,7 +160,7 @@ fn gdp_families_take_the_same_key_forms_as_other_families() {
     assert_eq!(pick[IndexKeyRef::from("on")].id(), on);
     assert!(pick.get("auto").is_none());
 
-    let names: Vec<String> = pick.iter().map(|(k, _)| k).collect();
+    let names: Vec<SmolStr> = pick.iter().map(|(k, _)| k).collect();
     assert_eq!(names, ["on", "off"]);
 }
 

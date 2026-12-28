@@ -9,5 +9,7 @@ error[E0308]: mismatched types
 note: method defined here
  --> $WORKSPACE/crates/oximo-core/src/model/constraints.rs
   |
+  | impl ModelCore {
+...
   |     pub fn constraint_handle_from_id(&self, id: ConstraintId) -> Option<ConstraintHandle> {
   |            ^^^^^^^^^^^^^^^^^^^^^^^^^
