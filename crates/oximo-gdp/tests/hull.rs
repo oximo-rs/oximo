@@ -3097,3 +3097,311 @@ fn quadratic_hull_fallbacks_display_names_and_losses() {
         "{details}"
     );
 }
+
+oximo_solver::profile! {
+    #[derive(Debug)]
+    struct Conic;
+    name = "conic";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+type FallbackEntry = (
+    Option<BoundSide>,
+    oximo_gdp::GdpHullQuadraticFallbackReason,
+    oximo_gdp::GdpHullFallbackForm,
+    Option<bool>,
+);
+
+fn reformulate_conic(
+    model: Model<Conic>,
+    options: impl Into<GdpReformulationOptions>,
+) -> (Model, GdpReformulationReport, Vec<FallbackEntry>) {
+    let report = model.reformulate_gdp(options).unwrap();
+    let support = Conic::static_profile().check_model(&model);
+    assert!(support.is_supported(), "{support}");
+
+    let fallbacks = report
+        .hull_quadratic_fallbacks
+        .iter()
+        .map(|f| (f.side, f.reason, f.used, f.convex))
+        .collect();
+
+    (model.into_untyped(), report, fallbacks)
+}
+
+#[test]
+fn quadratic_hull_without_nonlinear_rows_homogenizes_an_unbounded_epigraph() {
+    use oximo_gdp::{GdpHullFallbackForm::Homogeneous, GdpHullQuadraticFallbackReason as Reason};
+
+    let model = Model::<Conic>::new("unbounded epigraph");
+    variable!(model, -2.0 <= x <= 2.0);
+    variable!(model, -1e308 <= w <= 1e308);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, x * x + 2.0 * w <= 4.0);
+
+    let (model, report, fallbacks) = reformulate_conic(model, Hull::default());
+    assert_eq!(
+        fallbacks,
+        [(Some(BoundSide::Upper), Reason::UnboundedEpigraph, Homogeneous, Some(true))]
+    );
+    assert!(report.hull_quadratic_fallbacks[0].is_loss());
+    assert!(!report.hull_quadratic_fallbacks[0].preserves_convexity());
+
+    for a in [0.0, 1.0] {
+        for x in [-2.0, 0.0, 1.0, 2.0] {
+            for w in [-3.0, 0.0, 1.5, 2.0, 3.0] {
+                let expected = a == 0.0 || x * x + 2.0 * w <= 4.0;
+                let values = lift(&model, &report, &[x, w, a]);
+                assert_eq!(satisfied(&model, &values), expected, "x={x} w={w} a={a}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quadratic_hull_without_nonlinear_rows_homogenizes_uncertified_sides() {
+    use oximo_gdp::{GdpHullFallbackForm::Homogeneous, GdpHullQuadraticFallbackReason as Reason};
+
+    let dimension = oximo_expr::QuadraticTerms::MAX_CURVATURE_DIMENSION + 8;
+    let model = Model::<Conic>::new("uncertified chain");
+    let x: Vec<_> =
+        (0..dimension).map(|i| model.__var(format!("x{i}")).bounds(-1.0, 1.0).build()).collect();
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    let mut body = x[0] * x[0];
+    for i in 1..dimension {
+        body = body + x[i] * x[i] + 0.5 * x[i - 1] * x[i];
+    }
+    a.context().add_constraint("chain", body.le(4.0));
+
+    let (model, report, fallbacks) = reformulate_conic(model, Hull::default());
+    assert_eq!(
+        fallbacks,
+        [(Some(BoundSide::Upper), Reason::CurvatureDimension, Homogeneous, None)]
+    );
+
+    for a in [0.0, 1.0] {
+        for (ones, value) in [(0, 0.0), (3, 4.0), (4, 5.5)] {
+            let mut source = vec![0.0; dimension];
+            source[..ones].fill(1.0);
+            source.push(a);
+            let values = lift(&model, &report, &source);
+            assert_eq!(satisfied(&model, &values), a == 0.0 || value <= 4.0, "ones={ones} a={a}");
+        }
+    }
+}
+
+#[test]
+fn quadratic_hull_without_nonlinear_rows_homogenizes_uncopied_selectors() {
+    use oximo_gdp::{GdpHullFallbackForm, GdpHullQuadraticFallbackReason as Reason};
+
+    let hulls = [
+        HullQuadratic::default(),
+        HullQuadratic::Conic(HullConeForm::Explicit),
+        HullQuadratic::Homogeneous,
+        HullQuadratic::Perspective,
+    ];
+
+    for quadratic in hulls {
+        for reference in [0.0, 0.5] {
+            let model = Model::<Conic>::new("uncopied selector");
+            variable!(model, -2.0 <= x <= 2.0);
+            objective!(model, Feasibility);
+            boolean_variable!(model, a);
+            boolean_variable!(model, b);
+            boolean_variable!(model, c);
+            boolean_variable!(model, e);
+            disjunction!(model, [a, b]);
+            disjunction!(model, [c, e], parent = a);
+            disjunct_constraint!(model, a, x * x + 3.0 * x * c.binary() <= 4.0);
+            disjunct_constraint!(model, b, x >= 1.0);
+
+            let options = GdpReformulationOptions::new(Hull::default().with_quadratic(quadratic))
+                .with_hull_reference_coordinate(x, reference);
+            let (model, report, fallbacks) = reformulate_conic(model, options);
+            let nonconvex = (
+                Some(BoundSide::Upper),
+                Reason::Nonconvex,
+                GdpHullFallbackForm::Homogeneous,
+                Some(false),
+            );
+            let requested = quadratic == HullQuadratic::Homogeneous;
+            assert_eq!(fallbacks, if requested { vec![] } else { vec![nonconvex] });
+
+            for bits in 0..16 {
+                let [a, b, c, e] = [1, 2, 4, 8].map(|bit| f64::from(bits & bit != 0));
+                for x in [-2.0, -1.0, 0.0, 0.5, 1.0, 1.5, 2.0] {
+                    let expected = a + b == 1.0
+                        && c + e == a
+                        && (a == 0.0 || x * x + 3.0 * x * c <= 4.0)
+                        && (b == 0.0 || x >= 1.0);
+                    let values = lift(&model, &report, &[x, a, b, c, e]);
+                    assert_eq!(
+                        satisfied(&model, &values),
+                        expected,
+                        "{quadratic:?} reference={reference} bits={bits} x={x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_perspective_request_without_nonlinear_rows_prefers_cones() {
+    use oximo_gdp::{GdpHullFallbackForm::Homogeneous, GdpHullQuadraticFallbackReason as Reason};
+
+    let model = Model::<Conic>::new("requested perspective");
+    variable!(model, -2.0 <= x <= 2.0);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    boolean_variable!(model, b);
+    disjunction!(model, [a, b]);
+    disjunct_constraint!(model, a, 1.0 <= x * x <= 2.25);
+    disjunct_constraint!(model, b, x * x + x == 0.0);
+    disjunct_constraint!(model, b, x * x - x * x + x <= 0.0);
+
+    let hull = Hull::default().with_quadratic(HullQuadratic::Perspective);
+    let (model, report, fallbacks) = reformulate_conic(model, hull);
+    assert_eq!(
+        fallbacks,
+        [
+            (Some(BoundSide::Lower), Reason::NegativeConeHead, Homogeneous, Some(false)),
+            (None, Reason::Equality, Homogeneous, Some(false)),
+        ]
+    );
+    assert_eq!(report.hull_epigraphs.len(), 1);
+    assert_eq!(report.hull_quadratic_losses().count(), 0);
+
+    for (a, b) in [(1.0, 0.0), (0.0, 1.0)] {
+        for x in [-2.0, -1.5, -1.0, -0.5, 0.0, 1.0, 1.5, 2.0] {
+            let expected = if a == 1.0 {
+                (1.0..=2.25).contains(&(x * x))
+            } else {
+                x * x + x == 0.0 && x <= 0.0
+            };
+
+            let values = lift_with(&model, &report, &[x, a, b], |_, s| s[0] * s[0]);
+            assert_eq!(satisfied(&model, &values), expected, "x={x} a={a}");
+        }
+    }
+}
+
+#[test]
+fn cones_without_nonlinear_rows_cover_uncopied_selectors_and_nested_big_m() {
+    for quadratic in [
+        HullQuadratic::default(),
+        HullQuadratic::Conic(HullConeForm::Explicit),
+        HullQuadratic::Auto(HullConeForm::Algebraic),
+        HullQuadratic::Perspective,
+    ] {
+        for reference in [0.0, 0.5] {
+            let model = Model::<Conic>::new("nested cones");
+            variable!(model, -2.0 <= x <= 2.0);
+            objective!(model, Feasibility);
+            boolean_variable!(model, a);
+            boolean_variable!(model, b);
+            boolean_variable!(model, c);
+            boolean_variable!(model, e);
+            disjunction!(model, [a, b]);
+            let nested = disjunction!(model, nested, [c, e], parent = a);
+            disjunct_constraint!(model, a, x * x - 2.0 * c.binary() <= 1.0);
+            disjunct_constraint!(model, c, x * x - x <= 0.75);
+            disjunct_constraint!(model, b, x >= 1.0);
+
+            let options = GdpReformulationOptions::new(Hull::default().with_quadratic(quadratic))
+                .with_method(nested, BigM::default())
+                .with_hull_reference_coordinate(x, reference);
+            let (model, report, fallbacks) = reformulate_conic(model, options);
+            assert_eq!(fallbacks, [], "{quadratic:?}");
+            assert_eq!(report.hull_epigraphs.len(), 2);
+            assert_eq!(report.hull_epigraphs[0].source.index(), 0);
+            assert_eq!(report.hull_epigraphs[1].source.index(), 1);
+
+            let algebraic = quadratic == HullQuadratic::Auto(HullConeForm::Algebraic);
+            assert_eq!(model.num_soc_constraints(), if algebraic { 0 } else { 2 });
+
+            for bits in 0..16 {
+                let [a, b, c, e] = [1, 2, 4, 8].map(|bit| f64::from(bits & bit != 0));
+                for x in [-2.0, -1.0, -0.5, 0.0, 1.0, 1.5, 1.75, 2.0] {
+                    let expected = a + b == 1.0
+                        && c + e == a
+                        && (a == 0.0 || x * x - 2.0 * c <= 1.0)
+                        && (c == 0.0 || x * x - x <= 0.75)
+                        && (b == 0.0 || x >= 1.0);
+                    let values = lift_with(&model, &report, &[x, a, b, c, e], |_, s| s[0] * s[0]);
+                    assert_eq!(
+                        satisfied(&model, &values),
+                        expected,
+                        "{quadratic:?} reference={reference} bits={bits} x={x}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_rows_without_a_cone_are_reported_without_nonlinear_rows() {
+    use oximo_gdp::{GdpHullFallbackForm::Homogeneous, GdpHullQuadraticFallbackReason as Reason};
+
+    let build = |hull| {
+        let model = Model::<Conic>::new("nested loss");
+        variable!(model, -2.0 <= x <= 2.0);
+        variable!(model, -1e308 <= w <= 1e308);
+        objective!(model, Feasibility);
+        boolean_variable!(model, a);
+        boolean_variable!(model, b);
+        boolean_variable!(model, c);
+        boolean_variable!(model, e);
+        disjunction!(model, [a, b]);
+        let nested = disjunction!(model, nested, [c, e], parent = a);
+        let row = disjunct_constraint!(model, c, x * x + 2.0 * w <= 4.0);
+        let options = GdpReformulationOptions::new(hull)
+            .with_method(nested, BigM::default())
+            .with_big_m(row, BigMValues::upper(1e3));
+        (model, options)
+    };
+
+    let (model, options) = build(Hull::default());
+    let (_, report, fallbacks) = reformulate_conic(model, options);
+    assert_eq!(
+        fallbacks,
+        [(Some(BoundSide::Upper), Reason::UnboundedEpigraph, Homogeneous, Some(true))]
+    );
+    assert_eq!(report.hull_quadratic_fallbacks[0].source.index(), 0);
+    assert!(report.hull_quadratic_fallbacks[0].is_loss());
+
+    let (model, options) = build(Hull::default());
+    let report = model.untyped_to_reformulated_gdp_model(options).unwrap();
+    assert_eq!(report.gdp_reformulations()[0].hull_quadratic_fallbacks, []);
+}
+
+#[test]
+fn quadratic_overflow_without_nonlinear_rows_is_an_error() {
+    for quadratic in [
+        HullQuadratic::Perspective,
+        HullQuadratic::Homogeneous,
+        HullQuadratic::Conic(HullConeForm::Explicit),
+        HullQuadratic::Conic(HullConeForm::Algebraic),
+        HullQuadratic::Auto(HullConeForm::Explicit),
+        HullQuadratic::Auto(HullConeForm::Algebraic),
+    ] {
+        let model = Model::<Conic>::new("overflow");
+        variable!(model, -1.0 <= x <= 1.0);
+        boolean_variable!(model, a);
+        disjunct_constraint!(model, a, 1e308 * (x * x) + 1e308 * (x * x) <= 1.0);
+        let source = model.to_string();
+
+        let hull = Hull::default().with_quadratic(quadratic);
+        let error = model.reformulate_gdp(hull).unwrap_err();
+        assert_eq!(error, GdpError::NumericOverflow, "{quadratic:?}");
+        assert!(model.has_unreformulated_gdp());
+        assert_eq!(model.to_string(), source);
+    }
+}

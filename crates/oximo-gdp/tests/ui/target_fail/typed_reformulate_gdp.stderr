@@ -1,22 +1,35 @@
-error[E0599]: the method `reformulate_gdp` exists for struct `oximo_core::Model<LpOnly>`, but its trait bounds were not satisfied
-  --> tests/ui/target_fail/typed_reformulate_gdp.rs:16:11
+error[E0277]: GDP reformulation needs pairs that `NoEqualities` does not support
+  --> tests/ui/target_fail/typed_reformulate_gdp.rs:14:11
    |
- 5 | enum LpOnly {}
-   | ----------- doesn't satisfy `LpOnly: IsUntyped`
+14 |     model.reformulate_gdp(BigM::default()).unwrap();
+   |           ^^^^^^^^^^^^^^^ `NoEqualities` lacks a pair listed below
+   |
+help: the trait `Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, EqualTo>` is not implemented for `NoEqualities`
+  --> tests/ui/target_fail/typed_reformulate_gdp.rs:5:5
+   |
+ 5 |     struct NoEqualities;
+   |     ^^^^^^^^^^^^^^^^^^^
+   = note: every reformulation emits binary variables and affine `<=`, `>=`, and `=` rows
+   = note: use `Model::into_untyped` to check when solving
+   = help: `NoEqualities` implements trait `Supports<F, S>`:
+             Supports<AnyScalarFunctionData, S>
+             Supports<ScalarFunctionData<Dynamic>, S>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, GreaterThan>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, LessThan>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, ObjectiveSet>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Affine>, oximo_gdp::prelude::Interval>
+             Supports<ScalarFunctionData<oximo_gdp::prelude::Constant>, S>
+             Supports<SingleVariable, oximo_gdp::prelude::Binary>
+             Supports<SingleVariable, oximo_gdp::prelude::Integer>
+   = note: required for `NoEqualities` to implement `SupportsAll<(oximo_gdp::oximo_core::target::Pair<SingleVariable, oximo_gdp::prelude::Binary>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, LessThan>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, GreaterThan>, oximo_gdp::oximo_core::target::Pair<ScalarFunctionData<oximo_gdp::prelude::Affine>, EqualTo>)>`
+   = note: required for `NoEqualities` to implement `CanApply<GdpReformulation>`
+   = note: required for `NoEqualities` to implement `GdpTarget`
+note: required by a bound in `reformulate_gdp`
+  --> src/reformulate.rs
+   |
+   | pub trait GdpReformulateExt {
 ...
-16 |     model.reformulate_gdp(GdpReformulationOptions::default()).unwrap();
-   |           ^^^^^^^^^^^^^^^
-   |
-  ::: $WORKSPACE/crates/oximo-core/src/model/typed.rs
-   |
-   | pub struct Model<T: Target = Untyped> {
-   | ------------------------------------- doesn't satisfy `_: GdpReformulateExt`
-   |
-   = note: the following trait bounds were not satisfied:
-           `LpOnly: IsUntyped`
-           which is required by `oximo_core::Model<LpOnly>: oximo_gdp::GdpReformulateExt`
-note: the trait `IsUntyped` must be implemented
-  --> $WORKSPACE/crates/oximo-core/src/target.rs
-   |
-   | pub trait IsUntyped: Target + Sized + private::Sealed {}
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |     fn reformulate_gdp(
+...
+   |         Self::Target: GdpTarget;
+   |                       ^^^^^^^^^ required by this bound in `GdpReformulateExt::reformulate_gdp`
