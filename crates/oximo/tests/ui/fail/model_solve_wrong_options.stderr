@@ -11,5 +11,7 @@ error[E0308]: mismatched types
 note: method defined here
  --> $WORKSPACE/crates/oximo-solver/src/model_ext.rs
   |
+  | pub trait ModelSolveExt {
+...
   |     fn solve(&self, opts: &Self::Options) -> Result<SolverResult, SolverError>;
   |        ^^^^^
