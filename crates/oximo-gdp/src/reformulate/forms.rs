@@ -43,6 +43,20 @@ impl SetSupport {
     }
 }
 
+/// The set of `lower <= body <= upper` in diagnostics.
+#[expect(clippy::float_cmp, reason = "only exactly equal bounds define an equality")]
+pub(crate) fn set_label(lower: f64, upper: f64) -> &'static str {
+    if lower == upper {
+        "="
+    } else if lower == f64::NEG_INFINITY {
+        "<="
+    } else if upper == f64::INFINITY {
+        ">="
+    } else {
+        "range"
+    }
+}
+
 /// How a generated row with a quadratic or nonlinear body is declared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowFunction {
@@ -267,6 +281,14 @@ mod tests {
         let narrowed = RowForms::ALL.narrowed(nonlinear);
         assert_eq!(narrowed.function(Quadratic, neg, 1.0), Some(RowFunction::Nonlinear));
         assert_eq!(narrowed.function(Quadratic, 1.0, inf), Some(Classified));
+    }
+
+    #[test]
+    fn labels_name_the_set_of_the_bounds() {
+        assert_eq!(set_label(f64::NEG_INFINITY, 1.0), "<=");
+        assert_eq!(set_label(1.0, f64::INFINITY), ">=");
+        assert_eq!(set_label(1.0, 1.0), "=");
+        assert_eq!(set_label(0.25, 1.0), "range");
     }
 
     #[test]

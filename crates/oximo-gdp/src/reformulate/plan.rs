@@ -4,7 +4,7 @@ use super::big_m::{method_m, validate_m};
 use super::logic::LogicCompiler;
 use super::{
     GdpError, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
-    GdpSizeLimits, RowForms, RowFunction,
+    GdpSizeLimits, RowForms, RowFunction, set_label,
 };
 use oximo_core::ModelCore;
 use oximo_core::gdp::{
@@ -520,13 +520,7 @@ impl PlanBuilder {
                 return Err(GdpError::UnsupportedRow {
                     constraint,
                     function: if class == ExprClass::Quadratic { "quadratic" } else { "nonlinear" },
-                    set: if row.lower == f64::NEG_INFINITY {
-                        "<="
-                    } else if row.upper == f64::INFINITY {
-                        ">="
-                    } else {
-                        "="
-                    },
+                    set: set_label(row.lower, row.upper),
                 });
             };
             row.function = function;

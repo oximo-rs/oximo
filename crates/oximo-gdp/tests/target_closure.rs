@@ -359,3 +359,25 @@ fn quadratic_big_m_rows_stay_nonlinear_without_quadratic_rows() {
         assert_eq!(record.pair.set.signature(), SemanticType::of::<LessThan>());
     }
 }
+
+#[test]
+fn an_unsupported_range_is_reported_by_side() {
+    let model = Model::<EqualOnly>::new("range");
+    variable!(model, -2.0 <= x <= 2.0);
+    boolean_variable!(model, a);
+    boolean_variable!(model, b);
+    boolean_variable!(model, inner);
+    boolean_variable!(model, other);
+    disjunction!(model, [a, b]);
+    let nested = disjunction!(model, nested, [inner, other], parent = a);
+    disjunct_constraint!(model, inner, square, 0.25 <= (x * x).into_dynamic() <= 1.0);
+
+    for (name, options) in all_options(nested) {
+        let error = model.plan_gdp(options).unwrap_err();
+        let GdpError::UnsupportedRow { constraint, function, set } = &error else {
+            panic!("{name}: {error}")
+        };
+        assert_eq!((&**constraint, *function), ("inner::square", "quadratic"), "{name}");
+        assert!(["<=", ">="].contains(set), "{name}: {error}");
+    }
+}

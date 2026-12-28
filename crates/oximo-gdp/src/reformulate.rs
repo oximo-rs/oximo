@@ -17,7 +17,7 @@ mod hull;
 mod logic;
 mod plan;
 
-pub(crate) use forms::{RowForms, RowFunction};
+pub(crate) use forms::{RowForms, RowFunction, set_label};
 use plan::PlanBuilder;
 
 /// Asserted relaxation amounts by source ID.
