@@ -1725,6 +1725,38 @@ impl Compiler<'_> {
         settings: Hull,
         substitution: &mut Substitution,
     ) -> Result<Vec<Row>, GdpError> {
+        let (lower, upper) = (row.lower, row.upper);
+        if !matches!(row.body, RowBody::Expression(_))
+            || sides(lower, upper).len() < 2
+            || self.plan.nonlinear(lower, f64::INFINITY)
+                == self.plan.nonlinear(f64::NEG_INFINITY, upper)
+        {
+            return self.uniform_hull_row(row, None, settings, substitution);
+        }
+
+        let below = Row { upper: f64::INFINITY, ..row.clone() };
+        let above = Row { lower: f64::NEG_INFINITY, ..row };
+        let mut output =
+            self.uniform_hull_row(below, Some(BoundSide::Lower), settings, substitution)?;
+        output.extend(self.uniform_hull_row(
+            above,
+            Some(BoundSide::Upper),
+            settings,
+            substitution,
+        )?);
+
+        Ok(output)
+    }
+
+    /// Hull of a row whose sides all support nonlinear rows, or none does.
+    /// `split` is the side of the source row that it holds, if not every side.
+    fn uniform_hull_row(
+        &mut self,
+        row: Row,
+        split: Option<BoundSide>,
+        settings: Hull,
+        substitution: &mut Substitution,
+    ) -> Result<Vec<Row>, GdpError> {
         if let RowBody::Cone(cone) = &row.body {
             let cone = Arc::clone(cone);
             let algebraic = settings.cone_form() == Some(HullConeForm::Algebraic);
@@ -1736,7 +1768,8 @@ impl Compiler<'_> {
         let terms = terms.into_owned();
 
         let requested = settings.quadratic();
-        let settings = if self.plan.nonlinear || requested != HullQuadratic::Perspective {
+        let nonlinear = self.plan.nonlinear(row.lower, row.upper);
+        let settings = if nonlinear || requested != HullQuadratic::Perspective {
             settings
         } else if self.plan.algebraic_cones() {
             settings.with_quadratic(HullQuadratic::Conic(HullConeForm::Algebraic))
@@ -1745,7 +1778,7 @@ impl Compiler<'_> {
         };
 
         if settings.quadratic() != HullQuadratic::Perspective && !residual.is_empty() {
-            match self.homogeneous_residual(&terms, &residual, substitution)? {
+            match self.homogeneous_residual(&terms, &residual, substitution, nonlinear)? {
                 Ok(quadratic) => {
                     return self.homogeneous_hull_row(
                         row,
@@ -1758,7 +1791,7 @@ impl Compiler<'_> {
                 Err(reason) if requested != HullQuadratic::Perspective => {
                     self.record_fallback(
                         &row,
-                        None,
+                        split,
                         reason,
                         (GdpHullFallbackForm::Perspective, None),
                     );
@@ -1860,7 +1893,7 @@ impl Compiler<'_> {
     }
 
     /// The residual as one quadratic, or why the row needs the general
-    /// perspective.
+    /// perspective. `nonlinear` states whether the row may use it.
     ///
     /// # Errors
     /// Fails when the coefficients overflow and nonlinear rows are unavailable.
@@ -1869,6 +1902,7 @@ impl Compiler<'_> {
         terms: &LinearTerms<'_>,
         residual: &[SignedExpr],
         substitution: &Substitution,
+        nonlinear: bool,
     ) -> Result<Result<QuadraticTerms, GdpHullQuadraticFallbackReason>, GdpError> {
         let mut parts = Vec::with_capacity(residual.len());
         for term in residual {
@@ -1879,7 +1913,7 @@ impl Compiler<'_> {
         }
 
         let copied = |v: VarId| substitution.copies.contains_key(&v);
-        if self.plan.nonlinear
+        if nonlinear
             && (!terms.coeffs.iter().all(|&(v, _)| copied(v))
                 || !parts.iter().all(|(q, _)| q.variables().all(copied)))
         {
@@ -1897,7 +1931,7 @@ impl Compiler<'_> {
 
         match QuadraticTerms::from_coefficients(quadratic, linear, constant) {
             Ok(terms) => Ok(Ok(terms)),
-            Err(_) if self.plan.nonlinear => Ok(Err(GdpHullQuadraticFallbackReason::NotQuadratic)),
+            Err(_) if nonlinear => Ok(Err(GdpHullQuadraticFallbackReason::NotQuadratic)),
             Err(_) => Err(GdpError::NumericOverflow),
         }
     }
@@ -1905,7 +1939,7 @@ impl Compiler<'_> {
     /// The source row that a row is reported under and may build cones for.
     fn quadratic_source(&self, row: &Row) -> Option<DisjunctConstraintId> {
         row.kind.source_constraint().or_else(|| {
-            if self.plan.nonlinear {
+            if self.plan.nonlinear(row.lower, row.upper) {
                 return None;
             }
             row.origins.iter().find_map(|origin| match *origin {
@@ -2049,7 +2083,7 @@ impl Compiler<'_> {
         (settings, substitution): (Hull, &Substitution),
     ) -> Result<SideForm, GdpError> {
         use GdpHullFallbackForm::{Homogeneous, Perspective};
-        use GdpHullQuadraticFallbackReason::{CurvatureDimension, Equality};
+        use GdpHullQuadraticFallbackReason::{CurvatureDimension, Equality, UnsupportedCone};
         let homogeneous = SideForm::Fallback(Homogeneous);
         let Some(cone_form) = settings.cone_form() else { return Ok(homogeneous) };
         let auto = matches!(settings.quadratic(), HullQuadratic::Auto(_));
@@ -2065,6 +2099,10 @@ impl Compiler<'_> {
         }
 
         let ConicSide { sign, bound, .. } = conic;
+        let (lower, upper) = match side {
+            BoundSide::Lower => (0.0, f64::INFINITY),
+            BoundSide::Upper => (f64::NEG_INFINITY, 0.0),
+        };
         let shape = curvature.shape(sign);
 
         // A rotated shape `||Fx||^2 - c y z` is indefinite.
@@ -2073,7 +2111,7 @@ impl Compiler<'_> {
             Err(CurvatureDimension) => None,
             Ok(Shape::Rotated(_)) | Err(_) => Some(false),
         };
-        let used = if auto && convex != Some(false) && self.plan.nonlinear {
+        let used = if auto && convex != Some(false) && self.plan.nonlinear(lower, upper) {
             Perspective
         } else {
             Homogeneous
@@ -2081,6 +2119,7 @@ impl Compiler<'_> {
         let Some(source) = source else { return Ok(SideForm::Fallback(used)) };
 
         let rows = match shape {
+            Ok(_) if !self.plan.writes_cone(lower, upper) => Err(UnsupportedCone),
             Ok(Shape::Convex(factor)) => {
                 let diagnostic = (&row.name, side, row.roundoff);
                 let affine =

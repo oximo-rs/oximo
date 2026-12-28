@@ -30,6 +30,22 @@ targets! {
     UpperOnly "quadratic <= rows" {
         ScalarQuadratic in [LessThan] => native;
     }
+    LowerOnly "quadratic >= rows" {
+        ScalarQuadratic in [GreaterThan] => native;
+    }
+    EqualOnly "quadratic equalities" {
+        ScalarQuadratic in [EqualTo] => native;
+    }
+    NonlinearUpper "nonlinear <= rows" {
+        ScalarNonlinear in [LessThan] => native;
+    }
+    NonlinearLower "nonlinear >= rows" {
+        ScalarNonlinear in [GreaterThan] => native;
+    }
+    MixedUpper "quadratic rows and nonlinear <= rows" {
+        ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+        ScalarNonlinear in [LessThan] => native;
+    }
     Conic "quadratic rows and cones" {
         ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
         VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
@@ -70,6 +86,25 @@ macro_rules! rows {
         disjunct_constraint!($model, $branch, $x * $w <= 1.0 + $shift);
         disjunct_constraint!($model, $branch, $x * $x <= $w * $t);
         disjunct_constraint!($model, $branch, $p * $x * $x + $w <= 6.0);
+    };
+    (lower, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
+        disjunct_constraint!($model, $branch, $x * $x + $w * $w >= 1.0);
+        disjunct_constraint!($model, $branch, 3.0 - $x * $x - $w * $w >= -1.0);
+        disjunct_constraint!($model, $branch, $x * $w >= $shift);
+        disjunct_constraint!($model, $branch, $w * $t - $x * $x >= 0.0);
+    };
+    (nonlinear_upper, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
+        disjunct_constraint!($model, $branch, $x.exp() + $w <= 9.0);
+        $branch.context().add_constraint("square", ($x * $x).into_nonlinear().le(1.0));
+        $branch.context().add_constraint("sum", ($x * $x + $w * $w).into_nonlinear().le(4.0));
+        $branch.context().add_constraint("concave", (1.0 - $x * $x).into_nonlinear().le(0.5));
+        $branch.context().add_constraint("cone", ($x * $x - $w * $t).into_nonlinear().le(0.0));
+    };
+    (nonlinear_lower, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
+        disjunct_constraint!($model, $branch, $x.exp() + $w >= 1.5);
+        $branch.context().add_constraint("square", ($x * $x).into_nonlinear().ge(0.5));
+        $branch.context().add_constraint("concave", (1.0 - $x * $x).into_nonlinear().ge(0.0));
+        $branch.context().add_constraint("cone", ($w * $t - $x * $x).into_nonlinear().ge(0.0));
     };
     (nonlinear, $model:ident, $branch:ident, [$x:ident, $w:ident, $t:ident], ($p:ident, $shift:literal)) => {
         disjunct_constraint!($model, $branch, $x.exp() + $w <= 9.0);
@@ -246,4 +281,36 @@ fn quadratic_upper_rows_stay_upper_rows() {
         GdpReformulationOptions::new(BigM::default()).with_cone_output(GdpConeOutput::Algebraic);
     source.reformulate_gdp(options).unwrap();
     assert_eq!(source.num_soc_constraints(), 0);
+}
+
+#[test]
+fn rows_stay_in_the_sets_the_target_supports() {
+    assert_closed!(LowerOnly, [LowerOnly], [affine, lower]);
+    assert_closed!(NonlinearUpper, [NonlinearUpper], [affine, nonlinear_upper]);
+    assert_closed!(NonlinearLower, [NonlinearLower], [affine, nonlinear_lower]);
+    assert_closed!(MixedUpper, [MixedUpper], [affine, quadratic, nonlinear_upper]);
+}
+
+#[test]
+fn rows_outside_the_target_are_rejected_before_any_change() {
+    let model = Model::<EqualOnly>::new("equality");
+    variable!(model, -2.0 <= x <= 2.0);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, square, x * x == 1.0);
+    let source = model.to_string();
+
+    let error = model.reformulate_gdp(BigM::default()).unwrap_err();
+    let GdpError::UnsupportedRow { constraint, function, set } = &error else { panic!("{error}") };
+    assert_eq!((&**constraint, *function, *set), ("a::square", "quadratic", ">="));
+    assert_eq!(model.plan_gdp(BigM::default()).unwrap_err(), error);
+    assert_eq!(model.to_reformulated_gdp_model(BigM::default()).unwrap_err(), error);
+    assert!(model.has_unreformulated_gdp());
+    assert_eq!(model.to_string(), source);
+
+    for quadratic in quadratic_options() {
+        let copy =
+            model.to_reformulated_gdp_model(Hull::default().with_quadratic(quadratic)).unwrap();
+        assert_supported(EqualOnly::static_profile(), copy.model(), "equality Hull");
+    }
 }

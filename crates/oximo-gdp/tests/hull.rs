@@ -3405,3 +3405,120 @@ fn quadratic_overflow_without_nonlinear_rows_is_an_error() {
         assert_eq!(model.to_string(), source);
     }
 }
+
+oximo_solver::profile! {
+    #[derive(Debug)]
+    struct NonlinearUpper;
+    name = "nonlinear <= rows";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarNonlinear in [LessThan] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+oximo_solver::profile! {
+    #[derive(Debug)]
+    struct MixedUpper;
+    name = "quadratic rows and nonlinear <= rows";
+    ScalarAffine in [LessThan, GreaterThan, EqualTo, Interval, ObjectiveSet] => native;
+    ScalarQuadratic in [LessThan, GreaterThan, EqualTo, Interval] => native;
+    ScalarNonlinear in [LessThan] => native;
+    VectorAffine in [SecondOrderCone, RotatedSecondOrderCone] => native;
+    SingleVariable in [Integer, Binary] => native;
+    operators = all;
+}
+
+fn perspective_limit(epsilon: f64, y: f64) -> f64 {
+    y * (epsilon + (1.0 - epsilon) * y)
+}
+
+fn copy_is_feasible(
+    model: &Model,
+    report: &GdpReformulationReport,
+    row: usize,
+    (indicator, y): (BooleanId, f64),
+    z: f64,
+) -> bool {
+    let copy = report.hull_variables.iter().find(|c| c.indicator == Some(indicator)).unwrap();
+    let binary = model.gdp().booleans[indicator.index()].binary;
+    let mut values = vec![0.0; model.num_variables()];
+    values[binary.index()] = y;
+    values[copy.generated.index()] = z;
+
+    let arena = model.arena();
+    let constraints = model.constraints();
+    report.rows[row].constraints.iter().all(|id| {
+        let id = id.algebraic().expect("algebraic row");
+        let row = &constraints.algebraic()[id.index()];
+        let value = evaluate(&arena, row.lhs, &&values[..]).unwrap();
+        value >= row.lower - 1e-12 && value <= row.upper + 1e-12
+    })
+}
+
+#[test]
+fn a_perspective_needs_nonlinear_rows_only_in_its_own_set() {
+    fn check<T: GdpTarget>(model: Model<T>, profile: &oximo_solver::SolverProfile) {
+        let epsilon = 0.1;
+        let indicator = model.gdp().booleans[0].binary;
+        let hull = Hull::default().with_epsilon(epsilon).with_quadratic(HullQuadratic::Perspective);
+        let report = model.reformulate_gdp(hull).unwrap();
+        let support = profile.check_model(&model);
+        assert!(support.is_supported(), "{support}");
+        assert!(report.hull_epigraphs.is_empty());
+        assert_eq!(report.hull_quadratic_fallbacks, []);
+        assert_eq!(model.num_soc_constraints(), 0);
+
+        let model = model.into_untyped();
+        let a = model.gdp().booleans.iter().position(|b| b.binary == indicator).unwrap();
+        let a = BooleanId(u32::try_from(a).unwrap());
+        let limit = perspective_limit(epsilon, 0.5).sqrt();
+        assert!(limit > 0.5, "the cone would require `z <= 0.5`");
+        assert!(copy_is_feasible(&model, &report, 0, (a, 0.5), limit - 1e-6));
+        assert!(!copy_is_feasible(&model, &report, 0, (a, 0.5), limit + 1e-6));
+    }
+
+    macro_rules! model {
+        ($target:ty) => {{
+            let model = Model::<$target>::new("nonlinear upper row");
+            {
+                variable!(model, -2.0 <= x <= 2.0);
+                objective!(model, Feasibility);
+                boolean_variable!(model, a);
+                a.context().add_constraint("disk", (x * x).into_nonlinear().le(1.0));
+            }
+            model
+        }};
+    }
+    check(model!(NonlinearUpper), NonlinearUpper::static_profile());
+    check(model!(MixedUpper), MixedUpper::static_profile());
+}
+
+#[test]
+fn each_side_of_a_range_uses_a_form_of_its_own_set() {
+    use oximo_gdp::{GdpHullFallbackForm::Homogeneous, GdpHullQuadraticFallbackReason as Reason};
+
+    let model = Model::<MixedUpper>::new("range");
+    variable!(model, -2.0 <= x <= 2.0);
+    objective!(model, Feasibility);
+    boolean_variable!(model, a);
+    disjunct_constraint!(model, a, 0.25 <= x * x <= 1.0);
+
+    let epsilon = 0.1;
+    let hull = Hull::default().with_epsilon(epsilon).with_quadratic(HullQuadratic::Perspective);
+    let report = model.reformulate_gdp(hull).unwrap();
+    let support = MixedUpper::static_profile().check_model(&model);
+    assert!(support.is_supported(), "{support}");
+    assert_eq!(report.rows[0].constraints.len(), 2);
+    let [fallback] = report.hull_quadratic_fallbacks[..] else { panic!("{report}") };
+    assert_eq!(
+        (fallback.side, fallback.reason, fallback.used),
+        (Some(BoundSide::Lower), Reason::NegativeConeHead, Homogeneous)
+    );
+
+    let a = a.id();
+    let model = model.into_untyped();
+    let upper = perspective_limit(epsilon, 0.5).sqrt();
+    let feasible = |z| copy_is_feasible(&model, &report, 0, (a, 0.5), z);
+    assert!(!feasible(0.25 - 1e-6) && feasible(0.25 + 1e-6));
+    assert!(feasible(upper - 1e-6) && !feasible(upper + 1e-6));
+}

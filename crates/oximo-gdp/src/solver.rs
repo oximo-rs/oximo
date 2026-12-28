@@ -94,8 +94,8 @@ impl<S: Solver> GdpSolver<S> {
     /// rotated cones become equivalent standard cones when only standard cones
     /// are supported, standard cones become rotated cones in the reverse case,
     /// and without cones they become quadratic rows, including conic Big-M cones.
-    /// Without nonlinear rows, quadratic Hull rows use cones or keep degree two (see
-    /// [`HullQuadratic`](crate::HullQuadratic)). A disjunct row or cone with no
+    /// Quadratic Hull sides whose set (`<=`, `>=`, or `=`) has no nonlinear rows use
+    /// cones or keep degree two (see [`HullQuadratic`](crate::HullQuadratic)). A disjunct row or cone with no
     /// form that both support keeps one the target supports.
     ///
     /// The returned result carries only source variables plus the generated

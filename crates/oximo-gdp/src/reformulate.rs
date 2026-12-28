@@ -17,7 +17,7 @@ mod hull;
 mod logic;
 mod plan;
 
-pub(crate) use forms::RowForms;
+pub(crate) use forms::{RowForms, RowFunction};
 use plan::PlanBuilder;
 
 /// Asserted relaxation amounts by source ID.
@@ -163,9 +163,10 @@ pub enum HullConeForm {
 
 /// Hull transformation of disjunct rows whose nonlinear part is quadratic.
 ///
-/// The perspective of a quadratic row is nonlinear. When the model's target or
-/// the [`GdpSolver`](crate::GdpSolver) backend takes no nonlinear rows,
-/// quadratic rows never use it:
+/// The perspective of a quadratic row is nonlinear. The model's target or the
+/// [`GdpSolver`](crate::GdpSolver) backend may take nonlinear rows in only some
+/// of the sets `<=`, `>=`, and `=`. A side in any other set never uses the
+/// perspective:
 ///
 /// - [`Self::Perspective`] acts as [`Self::Conic`].
 /// - [`Self::Conic`] and [`Self::Auto`] also build cones for rows with uncopied
@@ -474,7 +475,7 @@ impl GdpReformulationOptions {
 
         let form = if output == GdpConeOutput::Algebraic {
             HullConeForm::Algebraic
-        } else if !forms.quadratic {
+        } else if !forms.rows.quadratic.le {
             HullConeForm::Explicit
         } else if output == self.cone_output {
             return Cow::Borrowed(self);
@@ -691,6 +692,12 @@ pub enum GdpError {
         "conditional row {constraint:?} has an unsafe global domain for {operation}; provide global domain-safe variable bounds"
     )]
     UnsafeDomain { constraint: SmolStr, operation: &'static str },
+    /// The target supports no form of a generated row. Another method or
+    /// [`HullQuadratic`] option may use forms it supports.
+    #[error(
+        "reformulating conditional constraint {constraint:?} generates a {function} `{set}` row, which the model's target does not support"
+    )]
+    UnsupportedRow { constraint: SmolStr, function: &'static str, set: &'static str },
     #[error("conditional row {0:?} contains invalid numeric values or variable bounds")]
     InvalidExpression(SmolStr),
     #[error("GDP reformulation generates non-finite coefficients or bounds")]
@@ -782,8 +789,9 @@ pub trait GdpReformulateExt {
     /// # Errors
     /// Returns a diagnostic without changing the model on invalid options,
     /// unsafe nonlinear domains, missing finite bounds or M values, unsupported
-    /// inclusive Hull selection, excessive pattern counts, numeric overflow or
-    /// significant precision loss in reference shifts or generated rows.
+    /// inclusive Hull selection, excessive pattern counts, numeric overflow,
+    /// significant precision loss in reference shifts or generated rows, or a
+    /// generated row that the target does not support in any form.
     fn reformulate_gdp(
         &self,
         options: impl Into<GdpReformulationOptions>,

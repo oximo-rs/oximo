@@ -4,7 +4,7 @@ use super::big_m::{method_m, validate_m};
 use super::logic::LogicCompiler;
 use super::{
     GdpError, GdpModelSize, GdpPlanningLimits, GdpPlanningSummary, GdpReformulationOptions,
-    GdpSizeLimits, RowForms,
+    GdpSizeLimits, RowForms, RowFunction,
 };
 use oximo_core::ModelCore;
 use oximo_core::gdp::{
@@ -14,11 +14,11 @@ use oximo_core::gdp::{
 use oximo_core::reformulation::ReformulationWriter;
 use oximo_core::{
     Constraint, ConstraintId, Domain, EqualTo, Expr, ExprId, ExprNode, FunctionInSet, GreaterThan,
-    LessThan, ParamId, ScalarAffineFunction, ScalarDynamicFunction, SocConstraintId, SocHead,
-    UnaryOp, VarId,
+    LessThan, ParamId, ScalarAffineFunction, ScalarDynamicFunction, ScalarNonlinearFunction,
+    SocConstraintId, SocHead, UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
-use oximo_expr::{QuadraticTerms, SignedExpr};
+use oximo_expr::{ExprArena, ExprClass, QuadraticTerms, SignedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The standard cone `||members|| <= head` equivalent to a cone with this head.
@@ -177,6 +177,8 @@ struct Row {
     lower: f64,
     upper: f64,
     canonical: bool,
+    /// How to declare a row with a residual, chosen by [`PlanBuilder::validate`].
+    function: RowFunction,
 }
 
 /// Register `lower <= function <= upper` in the set its bounds describe.
@@ -192,6 +194,24 @@ where
         model.add_constraint(name, Constraint::new(function, LessThan(upper)));
     } else {
         model.add_constraint(name, Constraint::new(function, GreaterThan(lower)));
+    }
+}
+
+/// [`add_row`] for a body that is not affine, declared as `function`.
+fn add_expression_row(
+    model: &ReformulationWriter<'_>,
+    name: String,
+    (body, function): (Expr<'_>, RowFunction),
+    lower: f64,
+    upper: f64,
+) {
+    match function {
+        RowFunction::Classified => {
+            add_row(model, name, ScalarDynamicFunction::from(body), lower, upper);
+        }
+        RowFunction::Nonlinear => {
+            add_row(model, name, ScalarNonlinearFunction::from(body), lower, upper);
+        }
     }
 }
 
@@ -256,7 +276,7 @@ pub(super) struct PlanBuilder {
     size_limits: GdpSizeLimits,
     planning_limits: GdpPlanningLimits,
     cone_output: super::GdpConeOutput,
-    pub(super) nonlinear: bool,
+    pub(super) forms: RowForms,
     pub(super) logic: LogicCompiler,
     pub(super) generated_nodes: Vec<ExprNode>,
     pub(super) source_nodes: usize,
@@ -344,7 +364,7 @@ impl PlanBuilder {
             size_limits: options.size_limits,
             planning_limits: options.planning_limits,
             cone_output: options.cone_output,
-            nonlinear: forms.nonlinear,
+            forms,
             logic: LogicCompiler::new(data.booleans.len() + 2),
             generated_nodes: Vec::new(),
             source_nodes: model.arena().len(),
@@ -362,7 +382,7 @@ impl PlanBuilder {
             .collect();
 
         if !model.has_unreformulated_gdp() {
-            return plan.validate(model.arena().len());
+            return plan.validate(&model.arena(), &data);
         }
 
         let arena = model.arena();
@@ -385,7 +405,7 @@ impl PlanBuilder {
         plan.selection_rows(model, &data, disjunction_start, options, &methods)?;
         plan.plan_logic(model, &data, logical_start)?;
 
-        plan.validate(arena.len())
+        plan.validate(&arena, &data)
     }
 
     fn selection_rows(
@@ -425,8 +445,81 @@ impl PlanBuilder {
         Ok(())
     }
 
-    fn validate(mut self, arena_len: usize) -> Result<ValidatedPlan, GdpError> {
+    /// Choose how each row that is not affine is declared.
+    ///
+    /// # Errors
+    /// Fails when the target supports no declaration of a row.
+    fn choose_functions(
+        &mut self,
+        source: &ExprArena,
+        data: &oximo_core::gdp::GdpSnapshot,
+    ) -> Result<(), GdpError> {
+        let forms = self.forms;
+        let mut arena = None;
+
+        for (index, row) in self.rows.iter_mut().enumerate() {
+            if row.residual.is_empty() || forms.takes_every_class(row.lower, row.upper) {
+                continue;
+            }
+
+            let arena = arena.get_or_insert_with(|| {
+                let mut arena = source.__clone_with_additional_capacity(self.generated_nodes.len());
+                for node in &self.generated_nodes {
+                    arena.push(node.clone());
+                }
+                arena
+            });
+            let class = row
+                .residual
+                .iter()
+                .map(|term| oximo_expr::classify(arena, term.id))
+                .max()
+                .unwrap_or(ExprClass::Linear);
+
+            let Some(function) = forms.function(class, row.lower, row.upper) else {
+                let id = ConstraintId(
+                    u32::try_from(self.next_constraint + index).map_err(|_| GdpError::Capacity)?,
+                );
+                let id = GeneratedConstraintId::from_raw(id).into();
+                let rows = self.report.rows.iter();
+                let cones = self.report.soc_constraints.iter();
+                let constraint = rows
+                    .filter(|artifacts| artifacts.constraints.contains(&id))
+                    .map(|artifacts| &data.rows[artifacts.source.index()].name)
+                    .chain(
+                        cones
+                            .filter(|artifacts| artifacts.constraints.contains(&id))
+                            .map(|artifacts| &data.soc_constraints[artifacts.source.index()].name),
+                    )
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| row.name.as_str().into());
+
+                return Err(GdpError::UnsupportedRow {
+                    constraint,
+                    function: if class == ExprClass::Quadratic { "quadratic" } else { "nonlinear" },
+                    set: if row.lower == f64::NEG_INFINITY {
+                        "<="
+                    } else if row.upper == f64::INFINITY {
+                        ">="
+                    } else {
+                        "="
+                    },
+                });
+            };
+            row.function = function;
+        }
+
+        Ok(())
+    }
+
+    fn validate(
+        mut self,
+        arena: &ExprArena,
+        data: &oximo_core::gdp::GdpSnapshot,
+    ) -> Result<ValidatedPlan, GdpError> {
         self.compact_nodes();
+        self.choose_functions(arena, data)?;
 
         // Merge and validate during planning so failure cannot leave appended
         // variables or rows behind.
@@ -484,7 +577,7 @@ impl PlanBuilder {
                     .checked_add(cone.members.len() + cone.head.component_count())
                     .ok_or(GdpError::Capacity)
             })?;
-        u32::try_from(arena_len.checked_add(self.expression_nodes).ok_or(GdpError::Capacity)?)
+        u32::try_from(arena.len().checked_add(self.expression_nodes).ok_or(GdpError::Capacity)?)
             .map_err(|_| GdpError::Capacity)?;
 
         self.check_size(0, 0, self.expression_nodes)?;
@@ -698,6 +791,7 @@ impl PlanBuilder {
             lower,
             upper,
             canonical: false,
+            function: RowFunction::Classified,
         });
 
         Ok(id)
@@ -749,6 +843,17 @@ impl PlanBuilder {
     /// Whether cones must be written as quadratic rows.
     pub(super) fn algebraic_cones(&self) -> bool {
         self.cone_output == super::GdpConeOutput::Algebraic
+    }
+
+    /// Whether a cone can replace the quadratic side `lower <= body <= upper`,
+    /// as an explicit cone or as a quadratic `<=` row.
+    pub(super) fn writes_cone(&self, lower: f64, upper: f64) -> bool {
+        self.forms.writes_cone(self.cone_output, lower, upper)
+    }
+
+    /// Whether every side of `lower <= body <= upper` can be a nonlinear row.
+    pub(super) fn nonlinear(&self, lower: f64, upper: f64) -> bool {
+        self.forms.rows.nonlinear.covers(lower, upper)
     }
 
     /// Plan a relaxed cone in the backend's form, with the head copies that
@@ -1024,8 +1129,8 @@ impl ValidatedPlan {
                 add_row(model, row.name, function, row.lower, row.upper);
             } else {
                 // Nonlinear residuals retain symbolic bodies.
-                let function = ScalarDynamicFunction::from(Expr::new(id, context));
-                add_row(model, row.name, function, row.lower, row.upper);
+                let body = Expr::new(id, context);
+                add_expression_row(model, row.name, (body, row.function), row.lower, row.upper);
             }
         }
 
