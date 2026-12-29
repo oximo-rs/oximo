@@ -251,6 +251,65 @@ fn writer_round_trips_max_binary_semi_range_and_unused_variables() {
     assert!(close(quadratic_terms(&imported, true).constant(), 4.0));
 }
 
+/// Names of the columns with a `PL` record, in file order.
+fn plus_infinity_columns(text: &str) -> Vec<&str> {
+    text.lines().filter_map(|line| line.strip_prefix(" PL BND ")).map(str::trim).collect()
+}
+
+#[test]
+fn writer_round_trips_integer_bounds() {
+    let columns = [
+        ("nonneg", Domain::Integer, 0.0, f64::INFINITY),
+        ("positive_lb", Domain::Integer, 2.0, f64::INFINITY),
+        ("negative_lb", Domain::Integer, -3.0, f64::INFINITY),
+        ("free", Domain::Integer, f64::NEG_INFINITY, f64::INFINITY),
+        ("upper_only", Domain::Integer, f64::NEG_INFINITY, 5.0),
+        ("boxed", Domain::Integer, 0.0, 10.0),
+        ("real", Domain::Real, 0.0, f64::INFINITY),
+    ];
+    let model = Model::untyped("integer bounds");
+    for (name, domain, lb, ub) in columns {
+        model.__var(name).bounds(lb, ub).domain(domain).build();
+    }
+    objective!(model, Feasibility);
+
+    for format in [MpsQuadraticFormat::Gurobi, MpsQuadraticFormat::Cplex, MpsQuadraticFormat::Mosek]
+    {
+        let text = to_mps_string_with(&model, &MpsWriteOptions { quadratic_format: format })
+            .expect("write integer bounds");
+        let imported = read_mps_with(text.as_bytes(), &MpsReadOptions { quadratic_format: format })
+            .expect("read integer bounds");
+        let actual: Vec<_> = imported
+            .resolved_variables()
+            .iter()
+            .map(|v| (v.name.to_string(), v.domain, v.lb, v.ub))
+            .collect();
+        let expected = columns.map(|(name, domain, lb, ub)| (name.to_string(), domain, lb, ub));
+        assert_eq!(actual, expected, "{format:?}:\n{text}");
+        assert_eq!(
+            plus_infinity_columns(&text),
+            ["nonneg", "positive_lb", "negative_lb"],
+            "{format:?}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn indicator_writer_round_trips_unbounded_integer() {
+    let model = Model::untyped("indicator integer");
+    variable!(model, b, Binary);
+    variable!(model, n >= 0.0, Int);
+    indicator_constraint!(model, on, b == 1 => n <= 4.0);
+    objective!(model, Max, n);
+
+    let text = to_mps_string(&model).expect("write indicators");
+    assert_eq!(plus_infinity_columns(&text), ["n"], "{text}");
+
+    let imported = read_mps(text.as_bytes()).expect("read indicators");
+    let n = &imported.resolved_variables()[1];
+    assert_eq!((n.domain, n.lb, n.ub), (Domain::Integer, 0.0, f64::INFINITY));
+}
+
 #[test]
 fn writer_round_trips_quadratic_objective_and_constraints_for_mps_dialects() {
     let model = Model::untyped("quadratic roundtrip");

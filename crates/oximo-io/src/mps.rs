@@ -1632,6 +1632,9 @@ pub fn write_mps_with<W: Write>(
                 if lb != 0.0 {
                     writeln!(out, " LO BND       {column_name:<10} {lb}")?;
                 }
+                if matches!(v.domain, Domain::Integer) {
+                    writeln!(out, " PL BND       {column_name}")?;
+                }
             }
             (false, false) => {
                 if lb != 0.0 {

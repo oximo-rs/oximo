@@ -58,6 +58,7 @@ Widely supported by commercial and open-source solvers.
 | ------------------ | ---------------------------------------------------------------------------------------------------------- |
 | Objective sense    | Written with `OBJSENSE`                                                                                    |
 | Linear models      | `ROWS`, `COLUMNS`, `RHS`, `RANGES`, bounds, integer markers, binary and semi domains                       |
+| Integer bounds     | No upper bound is written as `PL`. On import, a marker integer with no bound record gets [0, 1]            |
 | Quadratic import   | `QUADOBJ`, `QMATRIX`, `QCMATRIX`, and `QSECTION`. Gurobi, CPLEX or MOSEK constraint scaling is selectable. |
 | Quadratic export   | `QUADOBJ`/`QCMATRIX` for Gurobi and CPLEX, `QSECTION` for MOSEK                                            |
 | SOS sections       | Native SOS1/SOS2 sections are imported and exported. MOSEK MPS export rejects SOS                          |
