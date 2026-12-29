@@ -482,6 +482,265 @@ fn numeric_cancellation_under_symbolic_parents_stays_affine_after_rebinding() {
 }
 
 #[test]
+fn cancellation_beside_a_parameter_does_not_depend_on_operand_ownership() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 64);
+    let sum = || vars.iter().cloned().reduce(|a, b| a + b).unwrap();
+    let parameter = arena.borrow_mut().new_param(2.0);
+    let p = Expr::from_param(&arena, parameter);
+    let x = vars[0].clone();
+
+    let nested = sum() - sum();
+    let shift = sum() + p;
+    let read = sum() + p;
+    let _ = read.id();
+    let published = sum() + p;
+    drop(arena.borrow());
+    let (left, right) = (sum() + p, sum() + p);
+    let affine = [
+        ((&shift - sum()) * x.clone()).as_dynamic(),
+        ((shift.clone() - sum()) * x.clone()).as_dynamic(),
+        ((read - sum()) * x.clone()).as_dynamic(),
+        ((published - sum()) * x.clone()).as_dynamic(),
+        (-(sum() - &shift) * x.clone()).as_dynamic(),
+        ((2.0 * p - (sum() + p) + sum()) * x.clone()).as_dynamic(),
+        ((&left + &right - &left - sum()) * x.clone()).as_dynamic(),
+        ((0.5 * sum() + p - 0.5 * sum()) * x.clone()).as_dynamic(),
+        ((vars[1].clone() + p - vars[1].clone()) * x.clone()).as_dynamic(),
+        ((sum() + (sum() - sum() + 2.0) * (0.5 * p) - sum()) * x.clone()).as_dynamic(),
+        ((sum() - sum() + p) * x.clone()).as_dynamic(),
+        ((nested.clone() + p) * x.clone()).as_dynamic(),
+        ((sum() + p - sum()) * x.clone()).as_dynamic(),
+        (-(sum() - sum() + p) * -x.clone()).as_dynamic(),
+        ((sum() - sum() + 0.5 * p + 0.5 * p) * x.clone()).as_dynamic(),
+        (((sum() + 3.0) - (sum() + 3.0) + p) * x.clone()).as_dynamic(),
+    ];
+
+    for value in [2.0, -3.0, 0.0] {
+        p.set_param_value(value).unwrap();
+        let snapshot = arena.borrow();
+        for (case, expression) in affine.iter().enumerate() {
+            assert!(expression.as_affine().is_ok(), "case {case}");
+            let terms = extract_linear(&snapshot, expression.id()).unwrap();
+            assert_eq!(terms.coeffs.iter().map(|(_, c)| c).sum::<f64>(), value, "case {case}");
+            assert_eq!(
+                evaluate(&snapshot, expression.id(), &&vec![4.0; 64][..]).unwrap(),
+                4.0 * value,
+                "case {case}"
+            );
+        }
+    }
+
+    let remaining = (sum() - sum() + vars[1].clone() + p) * x.clone();
+    assert_eq!(remaining.__class(), ExprClass::Quadratic);
+
+    let infinite = f64::INFINITY * sum();
+    let undefined = (infinite.clone() - infinite + p) * x;
+    assert!(evaluate(&arena.borrow(), undefined.id(), &&vec![1.0; 64][..]).unwrap().is_nan());
+}
+
+#[test]
+fn collapse_beside_a_parameter_keeps_the_order_of_the_constants() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 64);
+    let sum = || vars.iter().cloned().reduce(|a, b| a + b).unwrap();
+    let parameter = arena.borrow_mut().new_param(1.0);
+    let p = Expr::from_param(&arena, parameter);
+    let ones = vec![1.0; 64];
+
+    let ordered = sum() + 1e16 + p + 1.0 - sum() - 1e16;
+    let product = ordered.clone() * vars[0].clone();
+    assert!(product.as_affine().is_ok());
+
+    for expression in [ordered.as_dynamic(), product.as_dynamic()] {
+        assert_eq!(evaluate(&arena.borrow(), expression.id(), &&ones[..]).unwrap(), 0.0);
+    }
+
+    p.set_param_value(-1e308).unwrap();
+    let large = (sum() + 1e308 + p + 1e308 - sum()) * vars[0].clone();
+    assert!(large.as_affine().is_ok());
+    assert_eq!(evaluate(&arena.borrow(), large.id(), &&ones[..]).unwrap(), 1e308);
+}
+
+#[test]
+fn sharing_parts_of_a_sum_never_changes_the_degree_of_its_products() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 48);
+    let parameter = arena.borrow_mut().new_param(2.0);
+    let p = Expr::from_param(&arena, parameter);
+    let blocks: Vec<_> = (0..4)
+        .map(|b| vars[b * 12..(b + 1) * 12].iter().cloned().reduce(|a, b| a + b).unwrap() * 0.1)
+        .collect();
+    let point: Vec<_> = (0..48_u32).map(|i| f64::from(i % 5) - 1.0).collect();
+    let mut state = 7_u32;
+    let mut random = |n: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 16) % n
+    };
+    let mut affine = 0;
+    for _ in 0..300 {
+        let count = 2 + random(5);
+        let added: Vec<_> = (0..count).map(|_| random(8)).collect();
+        let mut steps: Vec<_> = added.iter().map(|&term| (term, false)).collect();
+        steps.extend(added.iter().filter(|_| random(8) != 0).map(|&term| (term, true)));
+        let sharing: Vec<_> = steps.iter().map(|_| random(4)).collect();
+        let build = |shared: bool| {
+            let mut sum = (1.0 * vars[0].clone() + p).into_dynamic();
+            for (&(term, subtract), &share) in steps.iter().zip(&sharing) {
+                let all = || blocks.iter().cloned().reduce(|a, b| a + b).unwrap();
+                let term = match term {
+                    0..4 => blocks[term as usize].clone().into_dynamic(),
+                    4 => (0.5 * p + 1.0).into_dynamic(),
+                    5 => all().into_dynamic(),
+                    6 => (2.0 * (all() + p)).into_dynamic(),
+                    _ => (all() * -0.5).into_dynamic(),
+                };
+                match if shared { share } else { 0 } {
+                    1 => drop(sum.clone()),
+                    2 => _ = sum.id(),
+                    3 => drop(arena.borrow()),
+                    _ => {}
+                }
+                if subtract { sum -= term } else { sum += term }
+            }
+            sum -= vars[0].clone();
+            (sum.clone(), sum * vars[1].clone())
+        };
+        let (owned, shared) = (build(false), build(true));
+        assert_eq!(owned.1.__class(), shared.1.__class(), "{steps:?} {sharing:?}");
+
+        let snapshot = arena.borrow();
+        let zero = |sum: &Expr<'_>| {
+            extract_linear(&snapshot, sum.id()).unwrap().coeffs.iter().all(|&(_, c)| c == 0.0)
+        };
+        assert_eq!(owned.1.__class() == ExprClass::Linear, zero(&owned.0), "{steps:?}");
+
+        affine += usize::from(zero(&owned.0));
+        for (sum, product) in [&owned, &shared] {
+            let sum = evaluate(&snapshot, sum.id(), &&point[..]).unwrap();
+            let product = evaluate(&snapshot, product.id(), &&point[..]).unwrap();
+            assert!((product - sum * point[1]).abs() < 1e-9, "{steps:?}");
+        }
+    }
+    assert!((30..270).contains(&affine), "both outcomes must be common, got {affine}");
+}
+
+#[test]
+fn heavily_shared_sums_cancel_without_expanding() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 40);
+    let parameter = arena.borrow_mut().new_param(2.0);
+    let p = Expr::from_param(&arena, parameter);
+    let mut doubled = vars.iter().cloned().reduce(|a, b| a + b).unwrap() + p;
+    let plain = doubled.clone();
+    for _ in 0..60 {
+        doubled = &doubled + &doubled;
+    }
+
+    let cancelled = (&doubled - &doubled + p) * vars[0].clone();
+    assert!(cancelled.as_affine().is_ok());
+
+    let remaining = (&doubled - &plain) * vars[0].clone();
+    assert_eq!(remaining.__class(), ExprClass::Quadratic);
+}
+
+#[test]
+fn scaled_wide_sums_cancel_beside_a_parameter() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 64);
+    let sum = || vars.iter().cloned().reduce(|a, b| a + b).unwrap();
+    let parameter = arena.borrow_mut().new_param(2.0);
+    let p = Expr::from_param(&arena, parameter);
+    for (cancelled, constant) in [
+        (2.0 * (sum() + p) - 2.0 * sum(), 2.0),
+        (&(2.0 * (sum() + p)) - &(2.0 * sum()), 2.0),
+        ((sum() + p) * 2.0 - (sum() + sum()), 2.0),
+        ((sum() + p) / 2.0 - 0.5 * sum(), 0.5),
+        (2.0 * (sum() + p) + -2.0 * sum(), 2.0),
+        (-(4.0 * (0.5 * (sum() + p))) + 2.0 * sum(), -2.0),
+        (3.0 * (2.0 * (sum() + p) - 2.0 * sum()), 6.0),
+    ] {
+        let product = &cancelled * vars[1].clone();
+        assert!(product.as_affine().is_ok());
+        for value in [2.0, -3.0, 0.0] {
+            p.set_param_value(value).unwrap();
+            let snapshot = arena.borrow();
+            let terms = extract_linear(&snapshot, product.id()).unwrap();
+            let coefficient: f64 = terms.coeffs.iter().map(|(_, c)| c).sum();
+            assert_eq!(coefficient, constant * value);
+        }
+    }
+
+    for remaining in [
+        2.0 * (sum() + p) - sum(),
+        2.0 * (sum() + p) + 2.0 * sum(),
+        2.0 * (sum() + p) - 2.0 * (sum() - vars[63].clone()),
+    ] {
+        assert_eq!((&remaining * vars[1].clone()).__class(), ExprClass::Quadratic);
+    }
+}
+
+#[test]
+fn every_factor_of_a_nested_loop_is_compacted_once() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 64);
+    let sum = || vars.iter().cloned().reduce(|a, b| a + b).unwrap();
+    let factors: Vec<_> = (0..200).map(|i| sum() + f64::from(i)).collect();
+    let multiply = |x: &Expr<'_, _>| {
+        let before = arena.borrow().len();
+        for factor in &factors {
+            std::hint::black_box(factor * x.clone());
+        }
+        arena.borrow().len() - before
+    };
+
+    multiply(&vars[0]);
+    for x in &vars[1..4] {
+        assert_eq!(multiply(x), factors.len(), "one product each");
+    }
+}
+
+#[test]
+fn a_shared_factor_is_compacted_once() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 64);
+    let sum = || vars.iter().cloned().reduce(|a, b| a + b).unwrap();
+    let parameter = arena.borrow_mut().new_param(2.0);
+    let p = Expr::from_param(&arena, parameter);
+    let len = || arena.borrow().len();
+    for (factor, degree) in [
+        (sum() + 1.0, ExprClass::Quadratic),
+        (sum() + p, ExprClass::Quadratic),
+        (&(0.5 * sum()) + p, ExprClass::Quadratic),
+        (&(sum() + p) - sum(), ExprClass::Linear),
+    ] {
+        let first = &factor * vars[0].clone();
+        let before = len();
+        for x in &vars[1..] {
+            assert_eq!((&factor * x.clone()).__class(), degree);
+        }
+        assert_eq!(len() - before, 63, "one product each");
+        assert_eq!(first.__class(), degree);
+
+        for value in [3.0, 5.0] {
+            p.set_param_value(value).unwrap();
+            let snapshot = arena.borrow();
+            let at = |id| evaluate(&snapshot, id, &&vec![2.0; 64][..]).unwrap();
+            assert_eq!(at(first.id()), 2.0 * at(factor.id()));
+        }
+    }
+
+    let mut grown = sum() + p;
+    for x in &vars {
+        let product = &grown * x.clone();
+        grown += x.clone();
+        let snapshot = arena.borrow();
+        let at = |id| evaluate(&snapshot, id, &&vec![1.0; 64][..]).unwrap();
+        assert_eq!(at(product.id()) + 1.0, at(grown.id()));
+    }
+}
+
+#[test]
 fn compaction_is_explicit_immutable_and_preserves_parameter_rebinding() {
     let arena = ExprArenaCell::new(ExprArena::new());
     let vars = variables(&arena, 100);

@@ -288,6 +288,7 @@ fn into_id_and_raw_parent_publication_keep_roots_immutable() {
 }
 
 #[test]
+#[expect(clippy::assign_op_pattern, reason = "covers the consuming `+` operator")]
 fn coefficient_boundaries_reuse_through_32_and_defer_33() {
     for count in [31_u32, 32, 33] {
         let arena = ExprArenaCell::new(ExprArena::new());
@@ -323,6 +324,7 @@ fn coefficient_boundaries_reuse_through_32_and_defer_33() {
 }
 
 #[test]
+#[expect(clippy::assign_op_pattern, reason = "covers the consuming `+` operator")]
 fn duplicate_at_the_coefficient_limit_does_not_force_a_new_root() {
     let arena = ExprArenaCell::new(ExprArena::new());
     let vars = variables(&arena, 32);
@@ -342,6 +344,7 @@ fn duplicate_at_the_coefficient_limit_does_not_force_a_new_root() {
 }
 
 #[test]
+#[expect(clippy::assign_op_pattern, reason = "covers the consuming `+` operator")]
 fn oversized_linear_operand_falls_back_without_partially_mutating_the_prefix() {
     let arena = ExprArenaCell::new(ExprArena::new());
     let vars = variables(&arena, 34);
