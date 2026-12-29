@@ -2783,14 +2783,14 @@ mod tests {
         let mut q = x * x;
         let original = q.id;
         for _ in 0..4096 {
-            q = q + x * y;
+            q += x * y;
         }
         assert_eq!(q.id, original, "unique accumulation must not copy the prefix");
 
         {
             let _alias = q.clone();
         }
-        q = q + x * y;
+        q += x * y;
         assert_ne!(q.id, original, "dropping an alias must not recover uniqueness");
 
         let snapshot = arena.borrow();
@@ -2819,7 +2819,7 @@ mod tests {
                     let _ = Expr::new(original, &arena);
                 }
             }
-            q = q + x * x;
+            q += x * x;
             assert_ne!(q.id, original);
 
             let snapshot = arena.borrow();

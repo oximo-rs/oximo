@@ -227,6 +227,21 @@ impl<'a, D: Degree> Expr<'a, D> {
         }
     }
 
+    /// Copy the handle, ownership included, without publishing the node.
+    /// Only one of the two may be used afterwards.
+    #[inline]
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            id: self.id,
+            arena: self.arena,
+            variable_id: self.variable_id,
+            has_variable_id: self.has_variable_id,
+            owned: self.owned,
+            publication: D::Publication::new(self.publication.is_published()),
+            degree: std::marker::PhantomData,
+        }
+    }
+
     pub(crate) fn needs_sealing(&self) -> bool {
         self.owned && !self.publication.is_published()
     }

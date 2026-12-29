@@ -396,8 +396,8 @@ impl<'a, D: ExpressionDegree> QuadraticProduct<'a, D> {
         let mut left = self.left;
         let mut right = self.right;
         match self.order {
-            Order::WeightLeft => left = left * self.weight,
-            Order::WeightRight => right = right * self.weight,
+            Order::WeightLeft => left *= self.weight,
+            Order::WeightRight => right *= self.weight,
             Order::Plain | Order::WeightProduct => {}
         }
         let left = normalized_factor(left, normalized);
@@ -438,8 +438,8 @@ impl<'a, D: ExpressionDegree> ProductOperand for QuadraticProduct<'a, D> {
             right = left.clone();
         }
         match self.order {
-            Order::WeightLeft => left = left * self.weight,
-            Order::WeightRight => right = right * self.weight,
+            Order::WeightLeft => left *= self.weight,
+            Order::WeightRight => right *= self.weight,
             Order::Plain | Order::WeightProduct => {}
         }
         let product = if factored { left.mul_factored(&right) } else { left * right };

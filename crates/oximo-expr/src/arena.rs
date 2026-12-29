@@ -404,84 +404,85 @@ pub enum ExprNode {
     Quadratic(Arc<crate::QuadraticTerms>),
 }
 
-#[derive(Debug)]
-enum OwnedIds {
-    Inline(SmallVec<[ExprId; 4]>),
-    Hashed(FxHashSet<ExprId>),
-}
-
-impl Default for OwnedIds {
-    fn default() -> Self {
-        Self::Inline(SmallVec::new())
-    }
+/// Bit set of owned roots.
+#[derive(Debug, Default)]
+struct OwnedIds {
+    first: usize,
+    head: u64,
+    rest: Vec<u64>,
+    len: usize,
 }
 
 impl OwnedIds {
+    const fn position(id: ExprId) -> (usize, u64) {
+        (id.0 as usize / 64, 1 << (id.0 % 64))
+    }
+
+    #[inline]
     fn contains(&self, id: ExprId) -> bool {
-        match self {
-            Self::Inline(ids) => ids.contains(&id),
-            Self::Hashed(ids) => ids.contains(&id),
-        }
+        let (word, bit) = Self::position(id);
+        let bits = match word.wrapping_sub(self.first) {
+            0 => self.head,
+            offset => self.rest.get(offset - 1).copied().unwrap_or(0),
+        };
+
+        bits & bit != 0
     }
 
+    #[inline]
     fn insert(&mut self, id: ExprId) -> bool {
-        match self {
-            Self::Inline(ids) => {
-                if ids.contains(&id) {
-                    return false;
-                }
-                if ids.len() < ids.inline_size() {
-                    ids.push(id);
-                    return true;
-                }
-
-                let mut hashed =
-                    FxHashSet::with_capacity_and_hasher(ids.len() + 1, rustc_hash::FxBuildHasher);
-                hashed.extend(ids.iter().copied());
-                hashed.insert(id);
-                *self = Self::Hashed(hashed);
-                true
-            }
-
-            Self::Hashed(ids) => ids.insert(id),
+        let (word, bit) = Self::position(id);
+        if self.len == 0 {
+            self.first = word;
+            self.head = 0;
+            self.rest.clear();
         }
+
+        let bits = if word == self.first { &mut self.head } else { self.word_mut(word) };
+        let added = *bits & bit == 0;
+        *bits |= bit;
+        self.len += usize::from(added);
+
+        added
     }
 
-    fn remove(&mut self, id: ExprId) -> bool {
-        match self {
-            Self::Inline(ids) => {
-                let Some(index) = ids.iter().position(|owned| *owned == id) else {
-                    return false;
-                };
-                ids.swap_remove(index);
-                true
-            }
-            Self::Hashed(ids) => ids.remove(&id),
+    /// The word after the first at index `word`, extending the window if needed.
+    #[inline(never)]
+    fn word_mut(&mut self, word: usize) -> &mut u64 {
+        debug_assert!(word > self.first, "a new owned root is the newest node");
+        let index = word - self.first - 1;
+        if index >= self.rest.len() {
+            self.rest.resize(index + 1, 0);
         }
+
+        &mut self.rest[index]
+    }
+
+    #[inline]
+    fn remove(&mut self, id: ExprId) -> bool {
+        let (word, bit) = Self::position(id);
+        let bits = match word.wrapping_sub(self.first) {
+            0 => &mut self.head,
+            offset => match self.rest.get_mut(offset - 1) {
+                Some(bits) => bits,
+                None => return false,
+            },
+        };
+
+        let removed = *bits & bit != 0;
+        *bits &= !bit;
+        self.len -= usize::from(removed);
+
+        removed
     }
 
     fn clear(&mut self) {
-        // Publication resets the common case and releases any hash-table allocation.
+        // Publication also releases the allocation.
         *self = Self::default();
     }
 
     fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            Self::Inline(ids) => ids.len(),
-            Self::Hashed(ids) => ids.len(),
-        }
-    }
-
-    #[cfg(test)]
-    fn spilled(&self) -> bool {
-        match self {
-            Self::Inline(ids) => ids.spilled(),
-            Self::Hashed(_) => true,
-        }
+        self.len == 0
     }
 }
 
@@ -491,6 +492,7 @@ struct RootOwnership {
     sum_owned: OwnedIds,
     quadratic_pending: bool,
     oversized_affine: FxHashSet<ExprId>,
+    compacted: Option<Box<FxHashMap<ExprId, ExprId>>>,
     #[cfg(test)]
     child_inspections: usize,
     prefix: usize,
@@ -499,7 +501,7 @@ struct RootOwnership {
 }
 
 const MAX_OVERSIZED_AFFINE_ROOTS: usize = 64;
-const MAX_OWNED_SUMS: usize = 64;
+const MAX_COMPACTED_ROOTS: usize = 4096;
 
 impl RootOwnership {
     fn needs_child_sealing(&self) -> bool {
@@ -518,17 +520,6 @@ impl RootOwnership {
             ExprNode::Quadratic(_) => self.seal(id),
             _ => {}
         }
-    }
-
-    /// Create a fresh oversized sum root.
-    /// Dropped sums remain listed until the next snapshot, so all listed
-    /// sums are released past the cap, as in `mark_oversized_affine`.
-    fn own_sum(&mut self, id: ExprId) {
-        if self.sum_owned.len() == MAX_OWNED_SUMS {
-            self.sum_owned.clear();
-        }
-
-        self.sum_owned.insert(id);
     }
 
     /// Check whether `term` can be added to `sum`.
@@ -565,6 +556,15 @@ impl RootOwnership {
             self.oversized_affine.clear();
         }
         self.oversized_affine.insert(id);
+    }
+
+    fn remember_compacted(&mut self, id: ExprId, compacted: ExprId) {
+        let roots = self.compacted.get_or_insert_default();
+        if roots.len() == MAX_COMPACTED_ROOTS {
+            roots.clear();
+        }
+
+        roots.insert(id, compacted);
     }
 
     fn finish_affine_merge(&mut self, lhs: ExprId, rhs: ExprId, destination: ExprId, linear: bool) {
@@ -618,6 +618,7 @@ impl Recover for ExprArena {
             let len = self.nodes.len();
             ownership.get_mut().seal_all(len);
         }
+
         *self.classifications.get_mut() = None;
         self.analysis.take();
     }
@@ -929,7 +930,7 @@ impl ExprArena {
                 ownership.affine_owned.insert(id);
             }
             if owned_sum {
-                ownership.own_sum(id);
+                ownership.sum_owned.insert(id);
             }
             if matches!(node, ExprNode::Quadratic(_)) {
                 ownership.quadratic_pending = true;
@@ -967,6 +968,9 @@ impl ExprArena {
         // rebinding parameters preserve structural degree and need no reset.
         *self.classifications.get_mut() = None;
         self.analysis.take();
+        if let Some(ownership) = self.ownership.get_mut() {
+            ownership.get_mut().compacted = None;
+        }
         &mut Arc::make_mut(&mut self.nodes)[id.index()]
     }
 
@@ -1236,6 +1240,32 @@ pub(crate) trait ArenaAccess {
     ) -> Option<ExprId> {
         None
     }
+    /// Add `scale * source` to an owned affine root in place.
+    ///
+    /// Returns `None`, changing nothing, if `source` is not a numeric
+    /// leaf or the result is too large.
+    fn accumulate_scaled_linear(
+        &mut self,
+        _destination: ExprId,
+        _source: ExprId,
+        _scale: f64,
+    ) -> Option<ExprId> {
+        None
+    }
+    /// Multiply an owned affine root by `scale` in place.
+    fn scale_linear(&mut self, _id: ExprId, _scale: f64) -> Option<ExprId> {
+        None
+    }
+    /// [`crate::linear::leaf_sum`] in a single dynamic call.
+    fn leaf_sum(&self, sum: ExprId) -> Option<crate::linear::LeafSum> {
+        crate::linear::leaf_sum(self, sum)
+    }
+    /// The remembered compacted form of `id`, if any.
+    fn compacted(&mut self, _id: ExprId) -> Option<ExprId> {
+        None
+    }
+    /// Remember the compacted form of `id`, which must not be an owned root.
+    fn remember_compacted(&mut self, _id: ExprId, _compacted: ExprId) {}
     /// Add `value` to an owned affine root without creating a constant node.
     fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId>;
     /// Push a root owned by its result handle:
@@ -1286,7 +1316,24 @@ pub(crate) trait ArenaAccess {
     }
 }
 
-/// Borrow a local destination and its source without cloning either node.
+/// Borrow two distinct nodes, the first of them mutably.
+#[inline]
+fn disjoint_nodes(
+    nodes: &mut [ExprNode],
+    destination: usize,
+    source: usize,
+) -> (&mut ExprNode, &ExprNode) {
+    debug_assert_ne!(destination, source, "a node cannot be borrowed twice");
+    if destination < source {
+        let (before, after) = nodes.split_at_mut(source);
+        (&mut before[destination], &after[0])
+    } else {
+        let (before, after) = nodes.split_at_mut(destination);
+        (&mut after[0], &before[source])
+    }
+}
+
+/// Merge a local source into its destination without cloning either node.
 fn accumulate_local_linear(
     nodes: &mut [ExprNode],
     destination: usize,
@@ -1297,13 +1344,7 @@ fn accumulate_local_linear(
         return crate::linear::NormalizedLinearMut::from_owned_root(&mut nodes[destination])?
             .double();
     }
-    let (destination, source) = if destination < source {
-        let (before, after) = nodes.split_at_mut(source);
-        (&mut before[destination], &after[0])
-    } else {
-        let (before, after) = nodes.split_at_mut(destination);
-        (&mut after[0], &before[source])
-    };
+    let (destination, source) = disjoint_nodes(nodes, destination, source);
     crate::linear::NormalizedLinearMut::from_owned_root(destination)?
         .accumulate(source, destination_is_left)
 }
@@ -1348,10 +1389,57 @@ impl ArenaAccess for ExprArena {
         Some(destination)
     }
 
+    fn accumulate_scaled_linear(
+        &mut self,
+        destination: ExprId,
+        source: ExprId,
+        scale: f64,
+    ) -> Option<ExprId> {
+        if destination == source || !self.linear_root(destination) {
+            return None;
+        }
+
+        let nodes = Arc::get_mut(&mut self.nodes)?;
+        let (node, source_node) = disjoint_nodes(nodes, destination.index(), source.index());
+        crate::linear::NormalizedLinearMut::from_owned_root(node)?
+            .accumulate_scaled(source_node, scale)?;
+        let linear = matches!(node, ExprNode::Linear { .. });
+        self.ownership.get_mut()?.get_mut().finish_affine_merge(
+            destination,
+            source,
+            destination,
+            linear,
+        );
+        *self.classifications.get_mut() = None;
+        self.analysis.take();
+
+        Some(destination)
+    }
+
     fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId> {
         self.update_owned_linear(destination, |node| {
             crate::linear::accumulate_constant_in_place(node, value)
         })
+    }
+
+    fn scale_linear(&mut self, id: ExprId, scale: f64) -> Option<ExprId> {
+        self.update_owned_linear(id, |node| crate::linear::scale_in_place(node, scale))
+    }
+
+    fn compacted(&mut self, id: ExprId) -> Option<ExprId> {
+        self.ownership.get_mut()?.get_mut().compacted.as_ref()?.get(&id).copied()
+    }
+
+    fn remember_compacted(&mut self, id: ExprId, compacted: ExprId) {
+        let prefix = ArenaAccess::len(self);
+        self.ownership.get_or_init(|| {
+            Box::new(Mutex::new(RootOwnership { prefix, ..RootOwnership::default() }))
+        });
+        self.ownership
+            .get_mut()
+            .expect("root ownership")
+            .get_mut()
+            .remember_compacted(id, compacted);
     }
 
     fn push_owned(&mut self, node: ExprNode) -> ExprId {
@@ -1611,7 +1699,7 @@ impl ForkedExprArena {
                 ownership.affine_owned.insert(id);
             }
             if owned_sum {
-                ownership.own_sum(id);
+                ownership.sum_owned.insert(id);
             }
             if matches!(node, ExprNode::Quadratic(_)) {
                 ownership.quadratic_pending = true;
@@ -1672,10 +1760,59 @@ impl ArenaAccess for ForkedExprArena {
         Some(destination)
     }
 
+    fn accumulate_scaled_linear(
+        &mut self,
+        destination: ExprId,
+        source: ExprId,
+        scale: f64,
+    ) -> Option<ExprId> {
+        if destination == source || !self.linear_root(destination) {
+            return None;
+        }
+
+        let index = destination.index().checked_sub(self.base.len())?;
+        let (node, source_node) = match source.index().checked_sub(self.base.len()) {
+            Some(source_index) => disjoint_nodes(&mut self.nodes, index, source_index),
+            None => (&mut self.nodes[index], &self.base.nodes[source.index()]),
+        };
+        crate::linear::NormalizedLinearMut::from_owned_root(node)?
+            .accumulate_scaled(source_node, scale)?;
+        let linear = matches!(node, ExprNode::Linear { .. });
+        self.ownership.get_mut()?.get_mut().finish_affine_merge(
+            destination,
+            source,
+            destination,
+            linear,
+        );
+        *self.classifications.get_mut() = None;
+
+        Some(destination)
+    }
+
     fn accumulate_linear_constant(&mut self, destination: ExprId, value: f64) -> Option<ExprId> {
         self.update_owned_linear(destination, |node| {
             crate::linear::accumulate_constant_in_place(node, value)
         })
+    }
+
+    fn scale_linear(&mut self, id: ExprId, scale: f64) -> Option<ExprId> {
+        self.update_owned_linear(id, |node| crate::linear::scale_in_place(node, scale))
+    }
+
+    fn compacted(&mut self, id: ExprId) -> Option<ExprId> {
+        self.ownership.get_mut()?.get_mut().compacted.as_ref()?.get(&id).copied()
+    }
+
+    fn remember_compacted(&mut self, id: ExprId, compacted: ExprId) {
+        let prefix = ArenaAccess::len(self);
+        self.ownership.get_or_init(|| {
+            Box::new(RefCell::new(RootOwnership { prefix, ..RootOwnership::default() }))
+        });
+        self.ownership
+            .get_mut()
+            .expect("root ownership")
+            .get_mut()
+            .remember_compacted(id, compacted);
     }
 
     fn push_owned(&mut self, node: ExprNode) -> ExprId {
@@ -2595,48 +2732,70 @@ mod tests {
     }
 
     #[test]
-    fn affine_owned_ids_inline_capacity_dedup_remove_and_clear() {
+    fn mutable_node_access_forgets_compacted_roots() {
+        let mut arena = ExprArena::new();
+        let sum = arena.constant(1.0);
+        let compacted = arena.constant(2.0);
+        arena.remember_compacted(sum, compacted);
+        assert_eq!(ArenaAccess::compacted(&mut arena, sum), Some(compacted));
+
+        *arena.get_mut(sum) = ExprNode::Const(3.0);
+        assert_eq!(ArenaAccess::compacted(&mut arena, sum), None);
+    }
+
+    #[test]
+    fn owned_ids_match_a_reference_set() {
         let mut ids = OwnedIds::default();
-        assert!(ids.is_empty());
-        assert!(!ids.spilled());
-        assert!(!ids.contains(ExprId(0)));
-        assert!(!ids.remove(ExprId(0)));
+        let mut expected = FxHashSet::default();
+        let mut state = 1_u32;
+        let mut newest = 100;
+        for step in 0..20_000_u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mut id = ExprId(newest - ((state >> 8) % 700).min(newest));
+            if state >> 30 == 0 || step % 4000 > 3000 {
+                assert_eq!(ids.remove(id), expected.remove(&id));
+            } else if state >> 30 == 1 {
+                newest += (state >> 8) % 3 * ((state >> 12) % 40);
+                id = ExprId(newest);
+                assert_eq!(ids.insert(id), expected.insert(id));
+            }
 
-        for i in 0..4 {
-            assert!(ids.insert(ExprId(i)));
-            assert!(!ids.insert(ExprId(i)));
-            assert_eq!(ids.len(), i as usize + 1);
-            assert!(!ids.spilled());
+            assert_eq!(ids.contains(id), expected.contains(&id));
+            assert_eq!(ids.len, expected.len());
+            assert_eq!(ids.is_empty(), expected.is_empty());
+
+            if step % 500 == 0 {
+                assert!(
+                    (0..=newest).all(|i| ids.contains(ExprId(i)) == expected.contains(&ExprId(i)))
+                );
+            }
         }
-
-        assert!(!ids.insert(ExprId(0)));
-        assert!(!ids.spilled());
-        assert!(ids.remove(ExprId(1)));
-        assert!(!ids.remove(ExprId(1)));
-        assert!(!ids.contains(ExprId(1)));
-        for i in [0, 2, 3] {
-            assert!(ids.contains(ExprId(i)));
-        }
-
-        assert!(ids.insert(ExprId(4)));
-        assert_eq!(ids.len(), 4);
-        assert!(!ids.spilled());
 
         ids.clear();
         assert!(ids.is_empty());
-        assert!(!ids.spilled());
-        for i in 0..4 {
-            assert!(!ids.contains(ExprId(i)));
-            assert!(ids.insert(ExprId(i)));
-            assert!(!ids.spilled());
-        }
+        assert!((0..4000).all(|i| !ids.contains(ExprId(i)) && !ids.remove(ExprId(i))));
+    }
 
-        for i in 0..4 {
-            assert!(ids.remove(ExprId(i)));
-        }
+    #[test]
+    fn owned_ids_store_one_bit_per_node_from_the_oldest_root() {
+        let mut ids = OwnedIds::default();
+        let start = 1_000_000;
+        assert!(ids.insert(ExprId(start)));
+        assert_eq!(ids.rest.len(), 0);
 
-        assert!(ids.is_empty());
-        assert!(!ids.spilled());
+        for id in start + 1..start + 6400 {
+            assert!(ids.insert(ExprId(id)));
+        }
+        assert_eq!(ids.rest.len(), 99);
+        assert!(!ids.contains(ExprId(0)));
+        assert!(!ids.contains(ExprId(u32::MAX)));
+
+        for id in start..start + 6400 {
+            assert!(ids.remove(ExprId(id)));
+        }
+        assert!(ids.insert(ExprId(u32::MAX)));
+        assert_eq!(ids.rest.len(), 0);
+        assert!(ids.contains(ExprId(u32::MAX)));
     }
 
     #[test]
@@ -2660,55 +2819,6 @@ mod tests {
             assert!(ownership.oversized_affine.len() <= MAX_OVERSIZED_AFFINE_ROOTS);
             assert!(ownership.oversized_affine.contains(&ExprId(index)));
         }
-    }
-
-    #[test]
-    fn affine_owned_ids_spill_preserves_set_semantics_and_clear_resets_inline() {
-        let mut ids = OwnedIds::default();
-        for i in 0..256 {
-            assert!(ids.insert(ExprId(i)));
-            assert_eq!(ids.len(), i as usize + 1);
-            assert_eq!(ids.spilled(), i >= 4);
-        }
-
-        for i in 0..256 {
-            assert!(ids.contains(ExprId(i)));
-            assert!(!ids.insert(ExprId(i)));
-        }
-
-        assert_eq!(ids.len(), 256);
-        for i in (0..256).step_by(2) {
-            assert!(ids.remove(ExprId(i)));
-            assert!(!ids.remove(ExprId(i)));
-        }
-
-        assert_eq!(ids.len(), 128);
-        for i in 0..256 {
-            assert_eq!(ids.contains(ExprId(i)), i % 2 != 0);
-        }
-
-        ids.clear();
-        assert!(ids.is_empty());
-        assert!(!ids.spilled());
-        for i in 0..256 {
-            assert!(!ids.contains(ExprId(i)));
-            assert!(!ids.remove(ExprId(i)));
-        }
-
-        for i in 0..5 {
-            assert!(ids.insert(ExprId(i)));
-        }
-
-        for i in 0..5 {
-            assert!(ids.remove(ExprId(i)));
-        }
-        assert!(ids.is_empty());
-        assert!(ids.spilled(), "removal retains hash storage until clear");
-
-        ids.clear();
-        assert!(!ids.spilled());
-        assert!(ids.insert(ExprId(0)));
-        assert!(!ids.spilled());
     }
 
     fn check_linear_ownership(arena: &mut dyn ArenaAccess) {
@@ -2778,8 +2888,7 @@ mod tests {
         }
 
         let ownership = arena.ownership.get_mut().unwrap().get_mut();
-        assert_eq!(ownership.affine_owned.len(), 1);
-        assert!(!ownership.affine_owned.spilled());
+        assert_eq!(ownership.affine_owned.len, 1);
         assert!(ownership.affine_owned.contains(owned));
         assert!(ownership.sealed.is_empty());
         assert!(ownership.slots.is_empty());
@@ -2801,8 +2910,7 @@ mod tests {
         }
 
         let ownership = fork.ownership.get_mut().unwrap().get_mut();
-        assert_eq!(ownership.affine_owned.len(), 1);
-        assert!(!ownership.affine_owned.spilled());
+        assert_eq!(ownership.affine_owned.len, 1);
         assert!(ownership.affine_owned.contains(owned));
         assert!(ownership.sealed.is_empty());
         assert!(ownership.slots.is_empty());
@@ -2826,8 +2934,7 @@ mod tests {
         ownership: fn(&mut A) -> &mut RootOwnership,
     ) {
         let roots: Vec<_> = (0..256).map(|_| arena.push_owned(linear_node(1.0, 0.0))).collect();
-        assert_eq!(ownership(arena).affine_owned.len(), roots.len());
-        assert!(ownership(arena).affine_owned.spilled());
+        assert_eq!(ownership(arena).affine_owned.len, roots.len());
 
         for pair in roots.as_chunks::<2>().0 {
             assert!(arena.linear_root(pair[0]));
@@ -2836,7 +2943,7 @@ mod tests {
             assert!(!arena.linear_root(pair[1]));
             assert!(arena.linear_root(pair[0]));
         }
-        assert_eq!(ownership(arena).affine_owned.len(), roots.len() / 2);
+        assert_eq!(ownership(arena).affine_owned.len, roots.len() / 2);
 
         for pair in roots.as_chunks::<2>().0 {
             arena.push_immutable(ExprNode::Unary(UnaryOp::Sin, pair[0]));
@@ -2851,12 +2958,10 @@ mod tests {
         let prefix = arena.len();
         ownership(arena).seal_all(prefix);
         assert!(!arena.linear_root(fresh));
-        assert!(!ownership(arena).affine_owned.spilled());
 
         let fresh = arena.push_owned(linear_node(4.0, 0.0));
         assert!(arena.linear_root(fresh));
-        assert_eq!(ownership(arena).affine_owned.len(), 1);
-        assert!(!ownership(arena).affine_owned.spilled());
+        assert_eq!(ownership(arena).affine_owned.len, 1);
     }
 
     #[test]
@@ -2874,17 +2979,15 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_resets_spilled_affine_ownership_and_forks_track_ids_independently() {
+    fn snapshot_resets_affine_ownership_and_forks_track_ids_independently() {
         let mut arena = ExprArena::new();
         let roots: Vec<_> =
             (0..16).map(|_| ArenaAccess::push_owned(&mut arena, linear_node(1.0, 0.0))).collect();
-        assert!(canonical_ownership(&mut arena).affine_owned.spilled());
 
         let cell = ExprArenaCell::new(arena);
         let batch = cell.__begin_batch();
         let snapshot = batch.snapshot();
         assert!(canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.is_empty());
-        assert!(!canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.spilled());
 
         for &root in &roots {
             assert!(!ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), root));
@@ -2893,12 +2996,10 @@ mod tests {
         let mut first = ForkedExprArena::new(snapshot.clone());
         let mut second = ForkedExprArena::new(snapshot);
         let mut first_roots = Vec::new();
-        for i in 0..16 {
+        for _ in 0..16 {
             let left = first.push_owned(linear_node(2.0, 0.0));
             let right = second.push_owned(linear_node(3.0, 0.0));
             assert_eq!(left, right);
-            assert_eq!(fork_ownership(&mut first).affine_owned.spilled(), i >= 4);
-            assert_eq!(fork_ownership(&mut second).affine_owned.spilled(), i >= 4);
 
             first_roots.push(left);
         }
@@ -2914,13 +3015,12 @@ mod tests {
             assert!(second.linear_root(root));
         }
         assert!(fork_ownership(&mut first).affine_owned.is_empty());
-        assert_eq!(fork_ownership(&mut second).affine_owned.len(), 16);
+        assert_eq!(fork_ownership(&mut second).affine_owned.len, 16);
 
         drop(first);
         drop(second);
         let fresh = ArenaAccess::push_owned(&mut *batch.cell.inner.lock(), linear_node(4.0, 0.0));
         assert!(ArenaAccess::linear_root(&mut *batch.cell.inner.lock(), fresh));
-        assert!(!canonical_ownership(&mut batch.cell.inner.lock()).affine_owned.spilled());
     }
 
     fn check_affine_child_scan_gating<A: ArenaAccess>(
@@ -3010,24 +3110,25 @@ mod tests {
         let plain = arena.push(ExprNode::Add(smallvec::smallvec![x, z]));
         assert_eq!(arena.append_sum(plain, y), None);
 
-        let sums: Vec<_> = (0..=MAX_OWNED_SUMS)
-            .map(|_| arena.push_owned(ExprNode::Add(smallvec::smallvec![x, y])))
-            .collect();
-        assert!(ownership(arena).sum_owned.len() <= MAX_OWNED_SUMS);
-        assert!(!arena.reusable_root(sums[0]));
-        assert_eq!(arena.append_sum(sums[0], z), None);
+        let sums: Vec<_> =
+            (0..1000).map(|_| arena.push_owned(ExprNode::Add(smallvec::smallvec![x, y]))).collect();
+        for &sum in &sums {
+            assert_eq!(arena.append_sum(sum, z), Some(sum));
+        }
 
-        let last = *sums.last().unwrap();
-        assert_eq!(arena.append_sum(last, z), Some(last));
+        let prefix = arena.len();
+        ownership(arena).seal_all(prefix);
+        assert!(ownership(arena).sum_owned.is_empty());
+        assert_eq!(arena.append_sum(sums[0], z), None);
     }
 
     #[test]
-    fn canonical_owned_sums_reject_self_append_and_stay_bounded() {
+    fn canonical_many_owned_sums_reject_self_append_and_grow_until_sealed() {
         check_owned_sum_append_guards(&mut ExprArena::new(), canonical_ownership);
     }
 
     #[test]
-    fn fork_owned_sums_reject_self_append_and_stay_bounded() {
+    fn fork_many_owned_sums_reject_self_append_and_grow_until_sealed() {
         check_owned_sum_append_guards(
             &mut ForkedExprArena::new(FrozenExprArena::default()),
             fork_ownership,
@@ -3729,7 +3830,7 @@ mod tests {
         for _ in 0..100 {
             let mut sum = 1.0 * vars[0];
             for (j, &var) in vars.iter().enumerate().skip(1) {
-                sum = sum + f64::from(u32::try_from(j).unwrap()) * var;
+                sum += f64::from(u32::try_from(j).unwrap()) * var;
             }
             let _ = sum.into_id();
         }
@@ -3742,12 +3843,14 @@ mod tests {
     }
 
     #[test]
-    fn consuming_affine_transform_retires_copied_source_roots() {
+    fn stored_scaled_roots_release_root_ownership() {
         let cell = ExprArenaCell::new(ExprArena::new());
         let x = Expr::from_var(&cell, VarId(0));
         let mut result = None;
         for _ in 0..10_000 {
-            result = Some((x + x) * 2.0);
+            let scaled = (x + x) * 2.0;
+            assert!(scaled.owned);
+            result = Some(scaled.into_id());
         }
 
         let arena = cell.inner.lock();
@@ -3757,8 +3860,7 @@ mod tests {
 
         drop(ownership);
         drop(arena);
-        let expression = result.unwrap();
-        assert_eq!(evaluate(&cell.borrow(), expression.id(), &&[3.0][..]).unwrap(), 12.0);
+        assert_eq!(evaluate(&cell.borrow(), result.unwrap(), &&[3.0][..]).unwrap(), 12.0);
     }
 
     #[test]
@@ -3782,7 +3884,6 @@ mod tests {
         let arena = cell.inner.lock();
         let ownership = arena.ownership.get().unwrap().lock();
         assert!(ownership.affine_owned.is_empty());
-        assert!(!ownership.affine_owned.spilled());
 
         drop(ownership);
         drop(arena);
