@@ -1157,6 +1157,9 @@ fn parse_bound(line: &str, line_no: usize, p: &mut ParsedLp) -> Result<(), IoErr
 /// [`IoError::Nonlinear`]; second-order cone constraints raise
 /// [`IoError::Conic`].
 ///
+/// A nonzero objective constant is written as the coefficient of an extra
+/// variable, `Constant`, fixed to 1 in `Bounds`.
+///
 /// A feasibility model (`objective!(m, Feasibility)`) is written as
 /// `Minimize` with a zero objective row, which [`read_lp`] reads back as a
 /// feasibility model.
@@ -1190,11 +1193,19 @@ pub fn write_lp<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError>
     };
     writeln!(out, "{sense_kw}")?;
     write!(out, " obj:")?;
-    write_quadratic(out, &obj_terms, &vars, false)?;
-    if obj_terms.constant() != 0.0 {
-        let sign = if obj_terms.constant() < 0.0 { '-' } else { '+' };
-        write!(out, " {sign} {}", obj_terms.constant().abs())?;
+    let constant_var = (obj_terms.constant() != 0.0).then(|| {
+        let mut names = vars.iter().map(|v| v.name.to_string()).collect();
+        unique_label(&mut names, "Constant")
+    });
+    let mut first = obj_terms.linear().is_empty() && obj_terms.quadratic().is_empty();
+    if !first || constant_var.is_none() {
+        write_quadratic(out, &obj_terms, &vars, false)?;
     }
+
+    if let Some(name) = &constant_var {
+        write_signed_term(out, &mut first, obj_terms.constant(), name)?;
+    }
+
     writeln!(out)?;
 
     // A collapsed range row is split into `{name}_lo` / `{name}_hi` labels at
@@ -1287,6 +1298,11 @@ pub fn write_lp<W: Write>(model: &ModelCore, out: &mut W) -> Result<(), IoError>
     }
 
     let mut wrote_bounds_header = false;
+    if let Some(name) = &constant_var {
+        writeln!(out, "Bounds")?;
+        writeln!(out, " {name} = 1")?;
+        wrote_bounds_header = true;
+    }
     for v in &vars {
         if matches!(v.domain, Domain::Binary) {
             continue;
@@ -1407,7 +1423,7 @@ pub fn to_lp_string(model: &ModelCore) -> Result<String, IoError> {
     Ok(String::from_utf8(buf).expect("LP writer emits ASCII"))
 }
 
-/// Reserve a unique row label. Returns `base` if free, otherwise appends
+/// Reserve a unique name. Returns `base` if free, otherwise appends
 /// `_2`, `_3`, ... until it no longer collides with a name in `used`. The chosen
 /// label is recorded so later split rows cannot reuse it.
 fn unique_label(used: &mut FxHashSet<String>, base: &str) -> String {
@@ -1467,6 +1483,9 @@ fn write_quadratic<W: Write>(
     }
     if first {
         write!(out, " 0")?;
+        if constraint {
+            write!(out, " {}", vars.first().map_or("_empty", |v| v.name.as_str()))?;
+        }
     }
     Ok(())
 }

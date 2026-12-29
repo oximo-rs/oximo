@@ -105,7 +105,8 @@ Human-readable CPLEX LP format. Sections emitted: header comment, `Minimize`/`Ma
 | Integer variables  | `General` section (integer/semi-integer), `Binaries` section                     |
 | Semicont variables | `Semi-Continuous` section, threshold emitted as the lower bound                  |
 | Bounds             | Free variables declared with `free`; default lb=0, ub=+inf omitted               |
-| Objective constant | Written as a final numeric term if non-zero                                      |
+| Constant rows      | Written with a zero coefficient on the first variable, as in `0 x >= 5`          |
+| Objective constant | Non-zero: coefficient of an extra variable `Constant` fixed to 1 in `Bounds`     |
 | Indicators         | Inline `binary = 0\|1 -> affine relation` rows; ranged bodies expand to two rows |
 
 ```rust,ignore

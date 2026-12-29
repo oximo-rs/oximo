@@ -208,6 +208,63 @@ fn writer_output_round_trips() {
 }
 
 #[test]
+fn writer_keeps_constant_rows() {
+    let model = Model::untyped("constant rows");
+
+    variable!(model, b, Binary);
+    variable!(model, x <= 9.0);
+    let none = 0..0usize;
+    constraint!(model, empty, sum!(x for _i in none.clone()) >= 5.0);
+    constraint!(model, cancelled, x - x == 5.0);
+    constraint!(model, shifted, 0.0 * x + 2.0 <= 5.0);
+    model.__add_constraint_interval("band", 0.0 * x, 1.0, 2.0);
+    indicator_constraint!(model, gated, b == 1 => sum!(x for _i in none.clone()) >= 5.0);
+    objective!(model, Max, b + x);
+
+    let text = to_lp_string(&model).expect("write constant rows");
+    for row in [
+        " empty: 0 b >= 5",
+        " cancelled: 0 b = 5",
+        " shifted: 0 b <= 3",
+        " band_lo: 0 b >= 1",
+        " band_hi: 0 b <= 2",
+        " gated: b = 1 -> 0 b >= 5",
+    ] {
+        assert!(text.lines().any(|line| line == row), "missing {row:?} in:\n{text}");
+    }
+
+    let imported = read_lp(text.as_bytes()).expect("read constant rows");
+    assert_eq!(imported.num_variables(), 2);
+    assert_eq!(imported.num_indicator_constraints(), 1);
+
+    let bounds: Vec<_> =
+        imported.constraints().algebraic().iter().map(|c| (c.lower, c.upper)).collect();
+    assert_eq!(
+        bounds,
+        [
+            (5.0, f64::INFINITY),
+            (5.0, 5.0),
+            (f64::NEG_INFINITY, 3.0),
+            (1.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 2.0),
+        ]
+    );
+}
+
+#[test]
+fn writer_keeps_constant_rows_without_variables() {
+    let model = Model::untyped("no variables");
+    model.__add_constraint("c", model.__constant(0.0).ge(5.0));
+    objective!(model, Feasibility);
+
+    let text = to_lp_string(&model).expect("write constant row");
+    assert!(text.contains(" c: 0 _empty >= 5\n"), "{text}");
+
+    let imported = read_lp(text.as_bytes()).expect("read constant row");
+    assert_eq!(imported.num_constraints(), 1);
+}
+
+#[test]
 fn writer_preserves_objective_constant() {
     let m = Model::untyped("constant");
     variable!(m, x);
@@ -225,6 +282,37 @@ fn writer_formats_negative_objective_constant() {
     objective!(m, Min, x - 4.0);
     let text = to_lp_string(&m).expect("write LP");
     assert!(text.contains("obj: x - 4"), "{text}");
+}
+
+#[test]
+fn writer_keeps_constant_only_objective() {
+    for (constant, row) in [(4.0, " obj: 4 Constant"), (-4.0, " obj: - 4 Constant")] {
+        let model = Model::untyped("constant objective");
+        variable!(model, x <= 9.0);
+        objective!(model, Max, 0.0 * x + constant);
+
+        let text = to_lp_string(&model).expect("write constant objective");
+        assert!(text.lines().any(|line| line == row), "missing {row:?} in:\n{text}");
+
+        let imported = read_lp(text.as_bytes()).expect("read constant objective");
+        assert_eq!(imported.try_objective().expect("objective").sense, ObjectiveSense::Maximize);
+
+        let vars = imported.resolved_variables();
+        let fixed = vars.iter().find(|v| v.name == "Constant").expect("constant variable");
+        assert_eq!((fixed.lb, fixed.ub), (1.0, 1.0));
+        assert_eq!(objective_terms(&imported).linear(), vec![(fixed.id, constant)]);
+    }
+}
+
+#[test]
+fn objective_constant_name_avoids_model_variables() {
+    let model = Model::untyped("constant name");
+    let used = model.__var("Constant").bounds(0.0, 9.0).build();
+    model.__minimize(used + 4.0);
+
+    let text = to_lp_string(&model).expect("write LP");
+    assert!(text.contains(" obj: Constant + 4 Constant_2\n"), "{text}");
+    assert!(text.contains(" Constant_2 = 1\n"), "{text}");
 }
 
 #[test]
