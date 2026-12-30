@@ -1690,7 +1690,11 @@ pub fn write_mps_with<W: Write>(
     Ok(())
 }
 
-fn rebuild_quadratic<'a>(model: &'a ModelCore, terms: &QuadraticTerms) -> Expr<'a> {
+fn rebuild_quadratic<'a>(
+    model: &'a ModelCore,
+    variables: &[Expr<'a>],
+    terms: &QuadraticTerms,
+) -> Expr<'a> {
     let mut expr = model.__constant(terms.constant()).as_dynamic();
     for &(var, coefficient) in terms.linear() {
         expr.add_term(coefficient, &variables[var.index()]);
