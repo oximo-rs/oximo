@@ -2,7 +2,8 @@
 
 #[cfg(test)]
 use crate::arena::ArenaAccess;
-use crate::classify::Degree;
+use crate::classify::{Degree, function_degree};
+use crate::constant::is_constant;
 use crate::{BinaryOp, ExprArena, ExprId, ExprNode, UnaryOp};
 
 /// Expression vocabulary consumed by an adapter before constant folding.
@@ -382,9 +383,13 @@ impl ExpressionAnalysis {
                         };
                         self.known_node(arena, *base).expect("base summary").degree.pow(n)
                     }
-                    _ => Degree::Higher,
+                    _ => function_degree(arena, id),
                 },
-                _ => Degree::Higher,
+                ExprNode::Div(numerator, denominator) if is_constant(arena, *denominator) => {
+                    self.known_node(arena, *numerator).expect("numerator summary").degree
+                }
+                ExprNode::Div(..) => Degree::Higher,
+                _ => function_degree(arena, id),
             };
             summary.operators |= operator.bit();
             let nonsmooth = matches!(operator, ExpressionOperator::Min | ExpressionOperator::Max)

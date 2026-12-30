@@ -94,8 +94,9 @@ fn main() {
     support::measure("linear_hidden_overflow/64", || {
         extract_linear(&snapshot, overflow.id()).unwrap()
     });
+    assert!(extract_quadratic(&snapshot, overflow.id()).is_none());
     support::measure("quadratic_hidden_overflow/64", || {
-        extract_quadratic(&snapshot, overflow.id()).unwrap()
+        extract_quadratic(&snapshot, overflow.id())
     });
 }
 

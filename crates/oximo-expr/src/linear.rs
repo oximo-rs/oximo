@@ -501,6 +501,11 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
     id: ExprId,
     resolve_params: bool,
 ) -> Option<LinearTerms<'a>> {
+    let constant = || {
+        crate::constant::constant_value_access(arena, id, resolve_params)
+            .filter(|value| value.is_finite())
+            .map(|value| LinearTerms::borrowed(&[], value))
+    };
     match arena.get(id) {
         ExprNode::Const(c) => Some(LinearTerms::borrowed(&[], *c)),
         ExprNode::Param(p) if resolve_params => {
@@ -542,12 +547,12 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
             Some(product)
         }
         ExprNode::Pow(base, exp) => {
-            let ExprNode::Const(exponent) = *arena.get(*exp) else { return None };
+            let ExprNode::Const(exponent) = *arena.get(*exp) else { return constant() };
             if !exponent.is_finite()
                 || (exponent - exponent.round()).abs() >= f64::EPSILON
                 || exponent < 0.0
             {
-                return None;
+                return constant();
             }
             if exponent.round() == 0.0 {
                 return Some(LinearTerms::borrowed(&[], 1.0));
@@ -555,7 +560,18 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
             let terms = recursive_linear(arena, *base, resolve_params)?;
             affine_power(terms, exponent.round())
         }
-        _ => None,
+        ExprNode::Div(numerator, denominator) => {
+            let divisor =
+                crate::constant::constant_value_access(arena, *denominator, resolve_params)
+                    .filter(|divisor| divisor.is_finite() && *divisor != 0.0)?;
+            let mut terms = recursive_linear(arena, *numerator, resolve_params)?.into_owned();
+            for (_, c) in terms.coeffs.to_mut() {
+                *c /= divisor;
+            }
+            terms.constant /= divisor;
+            Some(terms)
+        }
+        _ => constant(),
     }
 }
 
@@ -749,6 +765,7 @@ enum LinearState<'a> {
     Scale { child: Option<ExprId>, value: Option<LinearTerms<'a>>, scalar: f64, negate: bool },
     Product { rest: &'a [ExprId], value: Option<LinearTerms<'a>> },
     Power { child: Option<ExprId>, value: Option<LinearTerms<'a>>, exponent: f64 },
+    Quotient { child: Option<ExprId>, value: Option<LinearTerms<'a>>, divisor: f64 },
 }
 
 #[expect(clippy::float_cmp, reason = "the exponent has been validated and rounded to an integer")]
@@ -773,6 +790,22 @@ fn multiply_linear<'a>(left: LinearTerms<'a>, right: LinearTerms<'a>) -> Option<
         return None;
     };
     Some(scale_linear_terms(terms, scalar))
+}
+
+/// The rounded value of a constant, nonnegative integer exponent.
+fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64> {
+    let ExprNode::Const(exponent) = *arena.get(id) else { return None };
+    let rounded = exponent.round();
+    (exponent >= 0.0 && (exponent - rounded).abs() < f64::EPSILON).then_some(rounded)
+}
+
+impl<A: ArenaAccess + ?Sized> LinearFolder<'_, '_, A> {
+    /// The finite value of an operator node without variables.
+    fn constant<'v>(&self, id: ExprId) -> Option<LinearTerms<'v>> {
+        crate::constant::constant_value_access(self.arena, id, self.resolve_params)
+            .filter(|value| value.is_finite())
+            .map(|value| LinearTerms::borrowed(&[], value))
+    }
 }
 
 impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A> {
@@ -845,24 +878,34 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 }
                 Some(LinearTerms::owned(Vec::new(), scalar))
             }
-            ExprNode::Pow(base, exp) => {
-                let ExprNode::Const(exponent) = *self.arena.get(*exp) else { return Break(None) };
-                if !exponent.is_finite()
-                    || (exponent - exponent.round()).abs() >= f64::EPSILON
-                    || exponent < 0.0
-                {
+            ExprNode::Pow(base, exp) => match whole_exponent(self.arena, *exp) {
+                None => self.constant(id),
+                Some(0.0) => Some(LinearTerms::borrowed(&[], 1.0)),
+                Some(exponent) => {
+                    return Continue(LinearState::Power {
+                        child: Some(*base),
+                        value: None,
+                        exponent,
+                    });
+                }
+            },
+            ExprNode::Div(numerator, denominator) => {
+                let divisor = self.constant(*denominator).map(|terms| terms.constant);
+                let Some(divisor) = divisor.filter(|&divisor| divisor != 0.0) else {
                     return Break(None);
-                }
-                if exponent.round() == 0.0 {
-                    return Break(Some(LinearTerms::borrowed(&[], 1.0)));
-                }
-                return Continue(LinearState::Power {
-                    child: Some(*base),
+                };
+                return Continue(LinearState::Quotient {
+                    child: Some(*numerator),
                     value: None,
-                    exponent: exponent.round(),
+                    divisor,
                 });
             }
-            _ => None,
+            ExprNode::Param(_) | ExprNode::Quadratic(_) => None,
+            ExprNode::Unary(..)
+            | ExprNode::Atan2(..)
+            | ExprNode::Binary(..)
+            | ExprNode::Min(_)
+            | ExprNode::Max(_) => self.constant(id),
         })
     }
 
@@ -932,6 +975,18 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                     LinearTerms::owned(coeffs, -t.constant)
                 }))
             }
+            LinearState::Quotient { child, value, divisor } => {
+                if let Some(child) = child.take() {
+                    return Continue(child);
+                }
+                Break(value.take().map(|terms| {
+                    let mut coeffs = terms.coeffs.into_owned();
+                    for (_, c) in &mut coeffs {
+                        *c /= *divisor;
+                    }
+                    LinearTerms::owned(coeffs, terms.constant / *divisor)
+                }))
+            }
             LinearState::Product { rest, value } => {
                 if value.is_some()
                     && let Some((&child, tail)) = rest.split_first()
@@ -954,7 +1009,9 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                     value.constant.abs() + value.coeffs.iter().map(|(_, c)| c.abs()).sum::<f64>(),
                 );
             }
-            LinearState::Scale { value: slot, .. } | LinearState::Power { value: slot, .. } => {
+            LinearState::Scale { value: slot, .. }
+            | LinearState::Power { value: slot, .. }
+            | LinearState::Quotient { value: slot, .. } => {
                 *slot = Some(value);
             }
             LinearState::Product { value: slot, .. } => {
@@ -2112,7 +2169,7 @@ pub(crate) fn pow_into(
 
 /// Build `num / den`. If `den` is a nonzero constant `c`, fold to `num * (1/c)`
 /// so a constant-denominator division stays on the linear fast-path. Otherwise
-/// produce a `Div` node (always nonlinear, even when the numerator is linear).
+/// produce a `Div` node, which keeps the degree of `num` if `den` has no variables.
 pub(crate) fn div_into(
     arena: &mut (impl ArenaAccess + ?Sized),
     num: ExprId,
@@ -2163,7 +2220,9 @@ pub(crate) fn neg_into(arena: &mut (impl ArenaAccess + ?Sized), rhs: ExprId) -> 
 /// snapshot independently of the arena.
 ///
 /// Parameters are folded to their current arena values, so the returned terms
-/// reflect the latest [`ExprArena::set_param_value`] binding.
+/// reflect the latest [`ExprArena::set_param_value`] binding. Functions of
+/// parameters count as constants, so `x / p` and `exp(p) * x` are linear. While
+/// such a constant is not finite, or a divisor is zero, the result is `None`.
 ///
 /// [`ExprArena::set_param_value`]: crate::ExprArena::set_param_value
 pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerms<'a>> {

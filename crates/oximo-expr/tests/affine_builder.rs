@@ -998,3 +998,46 @@ fn cancellation_under_a_deep_symbolic_spine_stays_affine_after_rebinding() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn quotients_and_functions_of_parameters_stay_live() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 40);
+    let parameter = arena.borrow_mut().new_param(4.0);
+    let p = Expr::from_param(&arena, parameter);
+    let mut builder = AffineBuilder::new(&arena);
+    for x in &vars {
+        builder.add_term(1.0, x);
+        builder.add_term(2.0, x / p);
+    }
+
+    builder.add_term(1.0, p.sqrt());
+    let built: Expr<'_, Affine> = builder.finish();
+    let mut added = vars[0].clone() / p;
+    for x in &vars[1..] {
+        added += x / p;
+    }
+
+    added = (added * 2.0 + p.sqrt()) / 1.0;
+    let summed: Expr<'_, Affine> = vars.iter().map(|x| x / p).sum();
+    for value in [4.0, 0.0, 9.0] {
+        p.set_param_value(value).unwrap();
+        let snapshot = arena.borrow();
+        for (expression, coefficient, constant) in [
+            (&built, 1.0 + 2.0 / value, value.sqrt()),
+            (&added, 2.0 / value, value.sqrt()),
+            (&summed, 1.0 / value, 0.0),
+        ] {
+            assert_eq!(classify(&snapshot, expression.id()), ExprClass::Linear);
+
+            let terms = extract_linear(&snapshot, expression.id());
+            assert_eq!(terms.is_some(), value != 0.0);
+            assert_eq!(extract_quadratic(&snapshot, expression.id()).is_some(), value != 0.0);
+
+            let Some(terms) = terms else { continue };
+            assert_eq!(terms.coeffs.len(), 40);
+            assert!(terms.coeffs.iter().all(|(_, c)| (c - coefficient).abs() < 1e-12));
+            assert!((terms.constant - constant).abs() < 1e-12);
+        }
+    }
+}

@@ -317,6 +317,15 @@ impl Poly {
         self
     }
 
+    fn divide(mut self, divisor: f64) -> Self {
+        self.constant /= divisor;
+        for c in self.coefficients_mut() {
+            *c /= divisor;
+        }
+
+        self
+    }
+
     fn neg(self) -> Self {
         self.scale(-1.0)
     }
@@ -381,10 +390,12 @@ fn square_linear(p: &Poly) -> Poly {
 }
 
 /// Recursively interpret `id` as a polynomial of degree `<= 2`. Returns `None`
-/// for anything of higher degree, transcendentals, or division. Parameters fold
-/// to their live arena value (a degree-0 constant).
+/// for anything of higher degree and for functions of variables. Parameters and
+/// functions of them fold to their live value (a degree-0 constant).
 #[cfg(test)]
 fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
+    let constant =
+        || crate::constant_value(arena, id).filter(|value| value.is_finite()).map(Poly::constant);
     match arena.node(id) {
         ExprNode::Const(c) => Some(Poly::constant(*c)),
         ExprNode::Var(v) => Some(Poly::var(*v)),
@@ -422,9 +433,9 @@ fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
             Some(acc)
         }
         ExprNode::Pow(base, exp) => {
-            let ExprNode::Const(e) = arena.node(*exp) else { return None };
+            let ExprNode::Const(e) = arena.node(*exp) else { return constant() };
             if !e.is_finite() || (*e - e.round()).abs() >= f64::EPSILON || *e < 0.0 {
-                return None;
+                return constant();
             }
             match e.round() {
                 n if n < 0.5 => Some(Poly::constant(1.0)),
@@ -436,16 +447,20 @@ fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
                     }
                     Some(mul_linear(&p, &p))
                 }
-                _ => None,
+                _ => constant(),
             }
         }
         ExprNode::Param(p) => Some(Poly::constant(arena.param_value(*p))),
-        ExprNode::Div(_, _)
-        | ExprNode::Atan2(_, _)
+        ExprNode::Div(num, den) => {
+            let divisor = crate::constant_value(arena, *den)
+                .filter(|divisor| divisor.is_finite() && *divisor != 0.0)?;
+            recursive_poly(arena, *num).map(|poly| poly.divide(divisor))
+        }
+        ExprNode::Atan2(_, _)
         | ExprNode::Binary(_, _, _)
         | ExprNode::Min(_)
         | ExprNode::Max(_)
-        | ExprNode::Unary(_, _) => None,
+        | ExprNode::Unary(_, _) => constant(),
     }
 }
 
@@ -606,12 +621,22 @@ enum PolyOp {
     Neg,
     Identity,
     Square,
+    Divide(f64),
 }
 struct PolyState<'a> {
     rest: &'a [ExprId],
     pending: crate::fold::SumFrames<'a>,
     value: Option<Poly>,
     op: PolyOp,
+}
+
+impl<A: ArenaAccess + ?Sized> PolyFolder<'_, A> {
+    /// The finite value of an operator node without variables.
+    fn constant(&self, id: ExprId) -> Option<Poly> {
+        crate::constant::constant_value_access(self.arena, id, true)
+            .filter(|value| value.is_finite())
+            .map(Poly::constant)
+    }
 }
 
 impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for PolyFolder<'a, A> {
@@ -646,19 +671,32 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for PolyFolder<'a, A> {
                 (std::slice::from_ref(c), PolyOp::Neg, Poly::default())
             }
             ExprNode::Pow(base, exp) => {
-                let ExprNode::Const(e) = self.arena.get(*exp) else { return Break(None) };
+                let ExprNode::Const(e) = self.arena.get(*exp) else {
+                    return Break(self.constant(id));
+                };
                 if !e.is_finite() || (*e - e.round()).abs() >= f64::EPSILON || *e < 0.0 {
-                    return Break(None);
+                    return Break(self.constant(id));
                 }
                 let op = match e.round() {
                     n if n < 0.5 => return Break(Some(Poly::constant(1.0))),
                     n if n < 1.5 => PolyOp::Identity,
                     n if n < 2.5 => PolyOp::Square,
-                    _ => return Break(None),
+                    _ => return Break(self.constant(id)),
                 };
                 (std::slice::from_ref(base), op, Poly::default())
             }
-            _ => return Break(None),
+            ExprNode::Div(numerator, denominator) => {
+                let divisor = self.constant(*denominator).map(|poly| poly.constant);
+                let Some(divisor) = divisor.filter(|&divisor| divisor != 0.0) else {
+                    return Break(None);
+                };
+                (std::slice::from_ref(numerator), PolyOp::Divide(divisor), Poly::default())
+            }
+            ExprNode::Unary(..)
+            | ExprNode::Atan2(..)
+            | ExprNode::Binary(..)
+            | ExprNode::Min(_)
+            | ExprNode::Max(_) => return Break(self.constant(id)),
         };
         Continue(PolyState { rest, pending: None, op, value: Some(value) })
     }
@@ -764,6 +802,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for PolyFolder<'a, A> {
             PolyOp::Mul if acc.is_linear() && p.is_linear() => Some(mul_linear(&acc, &p)),
             PolyOp::Neg => Some(p.neg()),
             PolyOp::Identity => Some(p),
+            PolyOp::Divide(divisor) => Some(p.divide(divisor)),
             PolyOp::Square if p.is_linear() => Some(square_linear(&p)),
             PolyOp::Mul | PolyOp::Square => None,
         };
@@ -846,8 +885,9 @@ fn as_poly(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> Option<Poly> 
 ///
 /// `None` is returned for any expression `classify` would call
 /// `Nonlinear` (degree `> 2`, transcendentals, non-integer/negative powers,
-/// division). Parameters are folded to their current arena values, so a
-/// polynomial whose coefficients are parameters is still extracted.
+/// division by an expression with variables). Parameters are folded to their
+/// current arena values, so a polynomial whose coefficients are parameters or
+/// functions of them is still extracted.
 ///
 /// A purely linear (or constant) expression yields no quadratic terms.
 /// Nonfinite extracted coefficients (including arithmetic overflow) return `None`.

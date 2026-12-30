@@ -235,22 +235,31 @@ pub(crate) fn test_arena() -> (crate::ExprArena, Vec<ExprId>) {
         coeffs: vec![(VarId(2), -0.0), (VarId(0), 1e16), (VarId(0), -1e16)],
         constant: -0.0,
     }));
+    let parameters = [0.0, 0.5, -3.0].map(|value| {
+        let parameter = arena.new_param(value);
+        arena.param(parameter)
+    });
+    ids.extend(parameters);
     let mut seed = 1_234_567_u32;
     let mut previous = 0..ids.len();
     for _ in 0..6 {
         let start = ids.len();
-        for i in 0..40 {
+        for i in 0..60 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let a = ids[previous.start + seed as usize % previous.len()];
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let b = ids[previous.start + seed as usize % previous.len()];
-            let node = match i % 8 {
+            let node = match i % 12 {
                 0 | 1 => ExprNode::Add(smallvec![a, b, a]),
                 2 => ExprNode::Mul(smallvec![a, b]),
                 3 => ExprNode::Unary(UnaryOp::Neg, a),
-                4 => ExprNode::Pow(a, ids[(i / 8) % 5]),
+                4 => ExprNode::Pow(a, ids[(i / 12) % 5]),
                 5 => ExprNode::Mul(smallvec![ids[6], a, ids[8]]),
                 6 => ExprNode::Unary(UnaryOp::Sin, a),
+                7 => ExprNode::Div(a, b),
+                8 => ExprNode::Div(a, parameters[i / 12 % 3]),
+                9 => ExprNode::Mul(smallvec![a, ids[3], parameters[i / 12 % 3]]),
+                10 => ExprNode::Max(smallvec![a, parameters[1]]),
                 _ => ExprNode::Add(smallvec![a, ids[6], ids[7], b]),
             };
             ids.push(arena.push(node));

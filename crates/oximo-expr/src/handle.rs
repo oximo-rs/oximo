@@ -5,6 +5,7 @@ use crate::degree::{
     Affine, Constant, Degree, Dynamic, MulDegree, Nonlinear, ParameterDegree, Quadratic,
     VariableDegree,
 };
+use crate::degree::{BinaryDegree, PowDegree, UnaryDegree};
 
 /// An arena expression.
 pub struct Expr<'a, D: Degree = Dynamic> {
@@ -463,8 +464,8 @@ impl<'a, D: Degree> Expr<'a, D> {
         Expr::build(self.arena, |arena| crate::linear::pow_into(arena, self.id, exponent.id))
     }
 
-    pub fn powi(&self, n: i32) -> Expr<'a> {
-        self.powf(f64::from(n))
+    pub fn powi(&self, n: i32) -> Expr<'a, PowDegree<D>> {
+        self.powf(f64::from(n)).into_degree()
     }
 
     #[expect(
@@ -484,7 +485,7 @@ impl<'a, D: Degree> Expr<'a, D> {
         })
     }
 
-    fn unary(&self, op: UnaryOp) -> Expr<'a, Nonlinear> {
+    fn unary(&self, op: UnaryOp) -> Expr<'a, UnaryDegree<D>> {
         let id = self.arena.with_mut(|arena| {
             self.seal_in(arena);
             arena.push_immutable(ExprNode::Unary(op, self.id))
@@ -503,142 +504,142 @@ impl<'a, D: Degree> Expr<'a, D> {
         Expr::from_id(id, self.arena)
     }
 
-    pub fn abs(&self) -> Expr<'a, Nonlinear> {
+    pub fn abs(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Abs)
     }
 
-    pub fn sqrt(&self) -> Expr<'a, Nonlinear> {
+    pub fn sqrt(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Sqrt)
     }
 
-    pub fn cbrt(&self) -> Expr<'a, Nonlinear> {
+    pub fn cbrt(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Cbrt)
     }
 
-    pub fn exp(&self) -> Expr<'a, Nonlinear> {
+    pub fn exp(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Exp)
     }
 
-    pub fn exp2(&self) -> Expr<'a, Nonlinear> {
+    pub fn exp2(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Exp2)
     }
 
-    pub fn expm1(&self) -> Expr<'a, Nonlinear> {
+    pub fn expm1(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Expm1)
     }
 
     /// Alias for [`Expr::expm1`], matching Rust's `f64::exp_m1` spelling.
-    pub fn exp_m1(&self) -> Expr<'a, Nonlinear> {
+    pub fn exp_m1(&self) -> Expr<'a, UnaryDegree<D>> {
         self.expm1()
     }
 
-    pub fn log(&self) -> Expr<'a, Nonlinear> {
+    pub fn log(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Log)
     }
 
     /// Alias for [`Expr::log`], matching Rust's `f64::ln` spelling.
-    pub fn ln(&self) -> Expr<'a, Nonlinear> {
+    pub fn ln(&self) -> Expr<'a, UnaryDegree<D>> {
         self.log()
     }
 
-    pub fn log2(&self) -> Expr<'a, Nonlinear> {
+    pub fn log2(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Log2)
     }
 
-    pub fn log10(&self) -> Expr<'a, Nonlinear> {
+    pub fn log10(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Log10)
     }
 
-    pub fn log1p(&self) -> Expr<'a, Nonlinear> {
+    pub fn log1p(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Log1p)
     }
 
     /// Alias for [`Expr::log1p`], matching Rust's `f64::ln_1p` spelling.
-    pub fn ln_1p(&self) -> Expr<'a, Nonlinear> {
+    pub fn ln_1p(&self) -> Expr<'a, UnaryDegree<D>> {
         self.log1p()
     }
 
-    pub fn sin(&self) -> Expr<'a, Nonlinear> {
+    pub fn sin(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Sin)
     }
 
-    pub fn cos(&self) -> Expr<'a, Nonlinear> {
+    pub fn cos(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Cos)
     }
 
-    pub fn tan(&self) -> Expr<'a, Nonlinear> {
+    pub fn tan(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Tan)
     }
 
-    pub fn asin(&self) -> Expr<'a, Nonlinear> {
+    pub fn asin(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Asin)
     }
 
-    pub fn acos(&self) -> Expr<'a, Nonlinear> {
+    pub fn acos(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Acos)
     }
 
-    pub fn atan(&self) -> Expr<'a, Nonlinear> {
+    pub fn atan(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Atan)
     }
 
-    pub fn sinh(&self) -> Expr<'a, Nonlinear> {
+    pub fn sinh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Sinh)
     }
 
-    pub fn cosh(&self) -> Expr<'a, Nonlinear> {
+    pub fn cosh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Cosh)
     }
 
-    pub fn tanh(&self) -> Expr<'a, Nonlinear> {
+    pub fn tanh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Tanh)
     }
 
-    pub fn asinh(&self) -> Expr<'a, Nonlinear> {
+    pub fn asinh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Asinh)
     }
 
-    pub fn acosh(&self) -> Expr<'a, Nonlinear> {
+    pub fn acosh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Acosh)
     }
 
-    pub fn atanh(&self) -> Expr<'a, Nonlinear> {
+    pub fn atanh(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Atanh)
     }
 
     /// Largest integer not greater than the expression.
-    pub fn floor(&self) -> Expr<'a, Nonlinear> {
+    pub fn floor(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Floor)
     }
 
     /// Smallest integer not less than the expression.
-    pub fn ceil(&self) -> Expr<'a, Nonlinear> {
+    pub fn ceil(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Ceil)
     }
 
     /// Integer part, rounding toward zero.
-    pub fn trunc(&self) -> Expr<'a, Nonlinear> {
+    pub fn trunc(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Trunc)
     }
 
     /// Nearest integer, rounding halves away from zero (Rust's `f64::round`).
-    pub fn round(&self) -> Expr<'a, Nonlinear> {
+    pub fn round(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Round)
     }
 
     /// Fractional part `x - trunc(x)`, which has the sign of `x`
     /// (Rust's `f64::fract`).
-    pub fn fract(&self) -> Expr<'a, Nonlinear> {
+    pub fn fract(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Fract)
     }
 
     /// Entropy `-x ln(x)` for `x >= 0`, with `entropy(0) = 0`.
-    pub fn entropy(&self) -> Expr<'a, Nonlinear> {
+    pub fn entropy(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::Entropy)
     }
 
     /// Standard normal cumulative distribution function `phi(x)`.
-    pub fn norm_cdf(&self) -> Expr<'a, Nonlinear> {
+    pub fn norm_cdf(&self) -> Expr<'a, UnaryDegree<D>> {
         self.unary(UnaryOp::NormCdf)
     }
 
@@ -646,7 +647,7 @@ impl<'a, D: Degree> Expr<'a, D> {
     ///
     /// # Panics
     /// Panics unless `p` is finite and positive.
-    pub fn signpow(&self, p: f64) -> Expr<'a, Nonlinear> {
+    pub fn signpow(&self, p: f64) -> Expr<'a, UnaryDegree<D>> {
         assert!(p.is_finite() && p > 0.0, "signpow exponent must be finite and positive, got {p}");
         let id = self.arena.with_mut(|arena| {
             self.seal_in(arena);
@@ -658,16 +659,20 @@ impl<'a, D: Degree> Expr<'a, D> {
 
     /// Cross-entropy `x ln((x + Z) / (y + Z))` with `Z =` [`crate::CENTROPY_Z`],
     /// which is `0` at `x = 0`.
-    pub fn centropy<E: ExprInput<'a>>(&self, y: E) -> Expr<'a, Nonlinear> {
+    pub fn centropy<E: ExprInput<'a>>(&self, y: E) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         self.binary(crate::BinaryOp::CEntropy, y.as_expression())
     }
 
     /// Truncated remainder `x - c trunc(x / c)`, the same as the `%` operator.
-    pub fn modulo<E: ExprInput<'a>>(&self, divisor: E) -> Expr<'a, Nonlinear> {
+    pub fn modulo<E: ExprInput<'a>>(&self, divisor: E) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         self.binary(crate::BinaryOp::Rem, divisor.as_expression())
     }
 
-    fn binary<E: Degree>(&self, op: crate::BinaryOp, other: &Expr<'a, E>) -> Expr<'a, Nonlinear> {
+    fn binary<E: Degree>(
+        &self,
+        op: crate::BinaryOp,
+        other: &Expr<'a, E>,
+    ) -> Expr<'a, BinaryDegree<D, E>> {
         self.assert_same_arena(other);
         let id = self.arena.with_mut(|arena| {
             self.seal_in(arena);
@@ -678,7 +683,11 @@ impl<'a, D: Degree> Expr<'a, D> {
         Expr::from_id(id, self.arena)
     }
 
-    pub(crate) fn binary_scalar(&self, op: crate::BinaryOp, value: f64) -> Expr<'a, Nonlinear> {
+    pub(crate) fn binary_scalar(
+        &self,
+        op: crate::BinaryOp,
+        value: f64,
+    ) -> Expr<'a, UnaryDegree<D>> {
         let id = self.arena.with_mut(|arena| {
             self.seal_in(arena);
             let constant = arena.constant(value);
@@ -689,7 +698,7 @@ impl<'a, D: Degree> Expr<'a, D> {
     }
 
     /// Two-argument arctangent in Rust's `y.atan2(x)` argument order.
-    pub fn atan2<E: ExprInput<'a>>(&self, x: E) -> Expr<'a, Nonlinear> {
+    pub fn atan2<E: ExprInput<'a>>(&self, x: E) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         let x = x.as_expression();
         self.assert_same_arena(x);
         let id = self.arena.with_mut(|arena| arena.push(ExprNode::Atan2(self.id, x.id)));
@@ -700,7 +709,7 @@ impl<'a, D: Degree> Expr<'a, D> {
         &self,
         other: E,
         kind: crate::ops::Extremum,
-    ) -> Expr<'a, Nonlinear> {
+    ) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         use crate::ops::matching_children;
 
         let other = other.as_expression();
@@ -727,7 +736,7 @@ impl<'a, D: Degree> Expr<'a, D> {
     /// # Panics
     ///
     /// Panics if the operands belong to different expression arenas.
-    pub fn min<E: ExprInput<'a>>(&self, other: E) -> Expr<'a, Nonlinear> {
+    pub fn min<E: ExprInput<'a>>(&self, other: E) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         self.extrema(other, crate::ops::Extremum::Min)
     }
 
@@ -736,7 +745,7 @@ impl<'a, D: Degree> Expr<'a, D> {
     /// # Panics
     ///
     /// Panics if the operands belong to different expression arenas.
-    pub fn max<E: ExprInput<'a>>(&self, other: E) -> Expr<'a, Nonlinear> {
+    pub fn max<E: ExprInput<'a>>(&self, other: E) -> Expr<'a, BinaryDegree<D, E::Degree>> {
         self.extrema(other, crate::ops::Extremum::Max)
     }
 

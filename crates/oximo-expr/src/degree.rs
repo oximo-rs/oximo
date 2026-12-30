@@ -1,9 +1,12 @@
 //! Conservative static expression degrees. Dynamic expressions retain runtime classification.
 mod sealed {
+    use super::ExpressionDegree;
+
     pub trait Sealed {
         const MAY_BE_QUADRATIC: bool = true;
         const MAY_BE_AFFINE: bool = true;
         type Publication: PublicationState;
+        type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree>: ExpressionDegree;
     }
 
     pub trait PublicationState: Send + Sync {
@@ -61,6 +64,16 @@ pub trait Degree: sealed::Sealed + Copy + std::fmt::Debug + Send + Sync + 'stati
     type Computed: ExpressionDegree<Computed = Self::Computed>;
 }
 
+/// Degree of a function such as `exp` of an expression, that is [`Constant`] if
+/// the expression is, [`Nonlinear`] otherwise.
+pub type UnaryDegree<D> = <D as sealed::Sealed>::IfConstant<Constant, Nonlinear>;
+
+/// Degree of a function of two expressions, such as `atan2`.
+pub type BinaryDegree<L, R> = <L as sealed::Sealed>::IfConstant<UnaryDegree<R>, Nonlinear>;
+
+/// Degree of an integer power, that is [`Constant`] if the base is, [`Dynamic`] otherwise.
+pub type PowDegree<D> = <D as sealed::Sealed>::IfConstant<Constant, Dynamic>;
+
 /// Degrees of computed, non-Copy expression handles.
 #[doc(hidden)]
 pub trait ExpressionDegree: Degree {}
@@ -91,6 +104,7 @@ impl sealed::Sealed for Constant {
     const MAY_BE_QUADRATIC: bool = false;
     const MAY_BE_AFFINE: bool = false;
     type Publication = sealed::ComputedPublication;
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Then;
 }
 impl Degree for Constant {
     type Computed = Self;
@@ -104,6 +118,7 @@ impl sealed::Sealed for Affine {
     const MAY_BE_QUADRATIC: bool = false;
     const MAY_BE_AFFINE: bool = true;
     type Publication = sealed::ComputedPublication;
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Else;
 }
 impl Degree for Affine {
     type Computed = Self;
@@ -116,6 +131,7 @@ pub struct Quadratic;
 impl sealed::Sealed for Quadratic {
     const MAY_BE_AFFINE: bool = false;
     type Publication = sealed::ComputedPublication;
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Else;
 }
 impl Degree for Quadratic {
     type Computed = Self;
@@ -128,6 +144,7 @@ pub struct Nonlinear;
 impl sealed::Sealed for Nonlinear {
     const MAY_BE_AFFINE: bool = false;
     type Publication = sealed::ComputedPublication;
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Else;
 }
 impl Degree for Nonlinear {
     type Computed = Self;
@@ -139,6 +156,7 @@ impl ExpressionDegree for Nonlinear {}
 pub struct Dynamic;
 impl sealed::Sealed for Dynamic {
     type Publication = sealed::ComputedPublication;
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Else;
 }
 impl Degree for Dynamic {
     type Computed = Self;
@@ -160,17 +178,17 @@ macro_rules! pair {
     };
 }
 
-pair!(Constant, Constant => Constant, Constant, Nonlinear);
+pair!(Constant, Constant => Constant, Constant, Constant);
 pair!(Constant, Affine => Affine, Affine, Nonlinear);
 pair!(Constant, Quadratic => Quadratic, Quadratic, Nonlinear);
 pair!(Constant, Nonlinear => Nonlinear, Nonlinear, Nonlinear);
 pair!(Constant, Dynamic => Dynamic, Dynamic, Dynamic);
-pair!(Affine, Constant => Affine, Affine, Nonlinear);
+pair!(Affine, Constant => Affine, Affine, Affine);
 pair!(Affine, Affine => Affine, Quadratic, Nonlinear);
 pair!(Affine, Quadratic => Quadratic, Nonlinear, Nonlinear);
 pair!(Affine, Nonlinear => Nonlinear, Nonlinear, Nonlinear);
 pair!(Affine, Dynamic => Dynamic, Dynamic, Dynamic);
-pair!(Quadratic, Constant => Quadratic, Quadratic, Nonlinear);
+pair!(Quadratic, Constant => Quadratic, Quadratic, Quadratic);
 pair!(Quadratic, Affine => Quadratic, Nonlinear, Nonlinear);
 pair!(Quadratic, Quadratic => Quadratic, Nonlinear, Nonlinear);
 pair!(Quadratic, Nonlinear => Nonlinear, Nonlinear, Nonlinear);
@@ -193,6 +211,7 @@ pub struct VariableDegree;
 impl sealed::Sealed for VariableDegree {
     const MAY_BE_QUADRATIC: bool = false;
     type Publication = ();
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Else;
 }
 impl Degree for VariableDegree {
     type Computed = Affine;
@@ -206,6 +225,7 @@ pub struct ParameterDegree;
 impl sealed::Sealed for ParameterDegree {
     const MAY_BE_QUADRATIC: bool = false;
     type Publication = ();
+    type IfConstant<Then: ExpressionDegree, Else: ExpressionDegree> = Then;
 }
 impl Degree for ParameterDegree {
     type Computed = Constant;

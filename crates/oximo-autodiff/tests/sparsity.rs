@@ -229,20 +229,28 @@ fn zero_power_excludes_inactive_variables_from_nonlinear_jacobians() {
 }
 
 #[test]
-fn nonlinear_composition_of_zero_power_has_empty_derivative_patterns() {
+fn nonlinear_composition_of_zero_power_ignores_its_base() {
     let mut arena = ExprArena::new();
     let x = var(&mut arena, 11);
+    let y = var(&mut arena, 3);
     let base = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
     let zero = arena.constant(0.0);
     let power = arena.push(ExprNode::Pow(base, zero));
-    let root = arena.push(ExprNode::Unary(UnaryOp::Sin, power));
-
-    let slot = FunctionSlot::classify(&arena, root);
-    assert!(slot.is_nonlinear());
+    let constant = arena.push(ExprNode::Unary(UnaryOp::Sin, power));
+    let slot = FunctionSlot::classify(&arena, constant);
+    assert!(!slot.is_nonlinear());
     assert_eq!(slot.support, []);
     assert_eq!(slot.hess_pairs, []);
     assert_eq!(jacobian_structure(&[slot]), []);
-    assert_eq!(variable_support(&arena, root), vec![11]);
+    assert_eq!(variable_support(&arena, constant), vec![11]);
+
+    let sum = arena.push(ExprNode::Add([power, y].into_iter().collect()));
+    let root = arena.push(ExprNode::Unary(UnaryOp::Sin, sum));
+    let slot = FunctionSlot::classify(&arena, root);
+    assert!(slot.is_nonlinear());
+    assert_eq!(slot.support, vec![3]);
+    assert_eq!(slot.hess_pairs, vec![(3, 3)]);
+    assert_eq!(variable_support(&arena, root), vec![3, 11]);
 }
 
 #[test]
