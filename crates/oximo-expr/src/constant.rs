@@ -620,6 +620,37 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_powers_have_no_coefficients() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let parameter = arena.new_param(709.0);
+        let p = arena.param(parameter);
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, p));
+        let [two, large] = [2.0, 200.0].map(|value| arena.constant(value));
+        let square = arena.push(ExprNode::Pow(exp, two));
+        let roots = [
+            square,
+            arena.push(ExprNode::Pow(p, large)),
+            arena.push(ExprNode::Mul(smallvec![square, x])),
+            arena.push(ExprNode::Add(smallvec![x, square])),
+        ];
+
+        for (value, finite) in [(709.0, false), (2.0, true), (709.0, false)] {
+            arena.set_param_value(parameter, value).unwrap();
+            for root in roots {
+                assert_eq!(classify(&arena, root), ExprClass::Linear);
+                assert_eq!(extract_linear(&arena, root).is_some(), finite);
+                assert_eq!(extract_quadratic(&arena, root).is_some(), finite);
+                assert_eq!(split_linear(&arena, root).1.is_empty(), finite);
+            }
+        }
+
+        let infinity = arena.constant(f64::INFINITY);
+        let power = arena.push(ExprNode::Pow(infinity, two));
+        assert_eq!(extract_linear(&arena, power).unwrap().constant, f64::INFINITY);
+    }
+
+    #[test]
     fn overflowing_scalar_factors_have_no_coefficients() {
         let mut arena = ExprArena::new();
         let x = arena.var(VarId(0));

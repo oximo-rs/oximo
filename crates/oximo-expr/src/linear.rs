@@ -560,7 +560,7 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
                 return Some(LinearTerms::borrowed(&[], 1.0));
             }
             let terms = recursive_linear(arena, *base, resolve_params)?;
-            affine_power(terms, exponent.round())
+            affine_power(terms, exponent.round(), resolve_params)
         }
         ExprNode::Div(numerator, denominator) => {
             let divisor =
@@ -768,14 +768,22 @@ enum LinearState<'a> {
 }
 
 #[expect(clippy::float_cmp, reason = "the exponent has been validated and rounded to an integer")]
-fn affine_power(terms: LinearTerms<'_>, exponent: f64) -> Option<LinearTerms<'_>> {
+fn affine_power(
+    terms: LinearTerms<'_>,
+    exponent: f64,
+    resolve_params: bool,
+) -> Option<LinearTerms<'_>> {
     if exponent == 1.0 {
-        Some(terms)
-    } else if terms.coeffs.is_empty() {
-        Some(LinearTerms::borrowed(&[], terms.constant.powf(exponent)))
-    } else {
-        None
+        return Some(terms);
     }
+    if !terms.coeffs.is_empty() {
+        return None;
+    }
+
+    // While parameters are resolved, a finite base must have a finite power.
+    let power = terms.constant.powf(exponent);
+    (!resolve_params || power.is_finite() || !terms.constant.is_finite())
+        .then(|| LinearTerms::borrowed(&[], power))
 }
 
 /// Multiply affine terms only when one side has no decision variables.
@@ -976,7 +984,11 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 if let Some(child) = child.take() {
                     return Continue(child);
                 }
-                Break(value.take().and_then(|terms| affine_power(terms, *exponent)))
+                Break(
+                    value
+                        .take()
+                        .and_then(|terms| affine_power(terms, *exponent, self.resolve_params)),
+                )
             }
             LinearState::Sum { rest, pending, acc, constant } => {
                 loop {
@@ -2300,8 +2312,8 @@ pub(crate) fn neg_into(arena: &mut (impl ArenaAccess + ?Sized), rhs: ExprId) -> 
 /// Parameters are folded to their current arena values, so the returned terms
 /// reflect the latest [`ExprArena::set_param_value`] binding. Functions of
 /// parameters count as constants, so `x / p` and `exp(p) * x` are linear. While
-/// such a constant is not finite, a divisor is zero, or a product or quotient of
-/// finite values overflows, the result is `None`.
+/// such a constant is not finite, a divisor is zero, or a product, quotient or
+/// power of finite values overflows, the result is `None`.
 ///
 /// [`ExprArena::set_param_value`]: crate::ExprArena::set_param_value
 pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerms<'a>> {
