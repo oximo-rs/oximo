@@ -153,6 +153,16 @@ backend!("scip", scip, Scip, ScipOptions, 7, true, persistent);
 backend!("gams", gams, Gams, GamsOptions, 6, false);
 backend!("baron", baron, Baron, BaronOptions, 6, false);
 
+/// Whether `format` can represent the model named `kind`.
+fn exports(format: &str, kind: &str) -> bool {
+    match kind {
+        "row" | "logarithm" | "objective" | "quadratic" => true,
+        "indicator" => format != "nl",
+        "cone member" | "cone head" | "matrix" => false,
+        _ => unreachable!(),
+    }
+}
+
 #[cfg(feature = "io")]
 #[test]
 fn exporters() {
@@ -161,15 +171,23 @@ fn exporters() {
         let model = Model::untyped(kind);
         param!(model, p = 4.0);
         build(&model, p, kind);
-        for value in [4.0, 0.0] {
+        for value in [4.0, 0.0, 2.0] {
             p.set_param_value(value).unwrap();
             for (format, result) in [
                 ("lp", to_lp_string(&model)),
                 ("mps", to_mps_string(&model)),
                 ("nl", to_nl_string(&model)),
             ] {
-                let rejects = value == 0.0 && format != "nl";
-                assert!(!rejects || result.is_err(), "{format} {kind}");
+                if value != 0.0 {
+                    let error = result.as_ref().err();
+                    assert_eq!(
+                        result.is_ok(),
+                        exports(format, kind),
+                        "{format} {kind} at {value}: {error:?}"
+                    );
+                } else if format != "nl" {
+                    assert!(result.is_err(), "{format} {kind} at {value}");
+                }
             }
         }
     }
