@@ -13,7 +13,7 @@ use oximo_core::{
     ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId, SocForm, VarId,
 };
 use oximo_expr::{
-    BinaryOp, CENTROPY_Z, EvalContext, ExprArena, ExprId, ExprNode, LinearTerms, ParamId, UnaryOp,
+    BinaryOp, CENTROPY_Z, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, constant_value,
 };
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
@@ -535,7 +535,7 @@ fn write_equations(
         writeln!(bar, "CONVEX_EQUATIONS {};", convex_names.join(", ")).unwrap();
     }
     bar.push_str(&bodies);
-    write_soc_rows(bar, &soc_rows);
+    write_soc_rows(bar, &soc_rows)?;
     writeln!(bar).unwrap();
     Ok((emit_map, soc_order))
 }
@@ -589,7 +589,7 @@ type SocRows<'f> = (SocConstraintId, &'f SocForm, Vec<(&'static str, &'f LinearT
 /// Standard `||terms||_2 <= t`: `(term_1)^2 + ... - (t)^2 <= 0` and `t >= 0`.
 /// Rotated `||terms||_2^2 <= 2 u v`: `(term_1)^2 + ... - 2 * (u) * (v) <= 0`
 /// with `u >= 0` and `v >= 0`.
-fn write_soc_rows(bar: &mut String, socs: &[SocRows<'_>]) {
+fn write_soc_rows(bar: &mut String, socs: &[SocRows<'_>]) -> Result<(), SolverError> {
     for (id, form, signs) in socs {
         let i = id.index();
         write!(bar, "soc{i}: ").unwrap();
@@ -598,29 +598,30 @@ fn write_soc_rows(bar: &mut String, socs: &[SocRows<'_>]) {
                 write!(bar, " + ").unwrap();
             }
             write!(bar, "(").unwrap();
-            write_linear(bar, term, true);
+            write_linear(bar, term, true)?;
             write!(bar, ")^2").unwrap();
         }
         match &form.head {
             oximo_core::SocHead::Standard(t) => {
                 write!(bar, " - (").unwrap();
-                write_linear(bar, t, true);
+                write_linear(bar, t, true)?;
                 writeln!(bar, ")^2 <= 0;").unwrap();
             }
             oximo_core::SocHead::Rotated(u, v) => {
                 write!(bar, " - 2 * (").unwrap();
-                write_linear(bar, u, true);
+                write_linear(bar, u, true)?;
                 write!(bar, ") * (").unwrap();
-                write_linear(bar, v, true);
+                write_linear(bar, v, true)?;
                 writeln!(bar, ") <= 0;").unwrap();
             }
         }
         for (suffix, head) in signs {
             write!(bar, "soc{i}{suffix}: ").unwrap();
-            write_linear(bar, head, true);
+            write_linear(bar, head, true)?;
             writeln!(bar, " >= 0;").unwrap();
         }
     }
+    Ok(())
 }
 
 /// Emit one constraint body `<lhs> <op> <rhs>;`. Linear constraints fold the
@@ -637,7 +638,7 @@ fn write_constraint_body(
     let arena = prepared.arena();
     if let Some(t) = prepared.linear(lhs) {
         let adjusted_rhs = rhs - t.constant;
-        write_linear(bar, &t, false);
+        write_linear(bar, &t, false)?;
         writeln!(bar, " {op} {};", fmt(adjusted_rhs)).unwrap();
     } else {
         write_bar_expr(bar, arena, lhs, is_integer)?;
@@ -664,7 +665,7 @@ fn write_objective(
             };
             write!(bar, "{kw} ").unwrap();
             if let Some(t) = prepared.linear(o.expr) {
-                write_linear(bar, &t, true);
+                write_linear(bar, &t, true)?;
             } else {
                 write_bar_expr(bar, arena, o.expr, is_integer)?;
             }
@@ -690,12 +691,18 @@ fn write_starting_point(bar: &mut String, vars: &[ResolvedVariable]) {
 }
 
 /// Append the linear expression `t` to `bar` as a standalone BARON expression.
-fn write_linear(bar: &mut String, t: &LinearTerms<'_>, include_constant: bool) {
+fn write_linear(
+    bar: &mut String,
+    t: &LinearTerms<'_>,
+    include_constant: bool,
+) -> Result<(), SolverError> {
+    check_finite(t.constant)?;
     let mut first = true;
     for &(v, coef) in t.coeffs.iter() {
         if coef == 0.0 {
             continue;
         }
+        check_finite(coef)?;
         let idx = v.index();
         if first {
             write!(bar, "{}*x{idx}", fmt(coef)).unwrap();
@@ -719,6 +726,17 @@ fn write_linear(bar: &mut String, t: &LinearTerms<'_>, include_constant: bool) {
     if first {
         write!(bar, "0").unwrap();
     }
+    Ok(())
+}
+
+/// Check if a value is finite.
+/// BARON reports optimal solutions for models with undefined or infinite numbers.
+fn check_finite(value: f64) -> Result<(), SolverError> {
+    if value.is_finite() {
+        return Ok(());
+    }
+
+    Err(SolverError::Backend(format!("a constant or coefficient has the value {value}")))
 }
 
 /// Stack-safe infix printer for a BARON-compatible expression.
@@ -754,19 +772,26 @@ fn write_bar_expr(
             Task::Node(id) => id,
         };
         loop {
+            if let Some(value) = constant_value(arena, id) {
+                check_finite(value)?;
+                write_bar_constant(bar, value);
+
+                break;
+            }
+
             match arena.get(id) {
-                ExprNode::Const(c) => write_bar_constant(bar, *c),
                 ExprNode::Var(v) => write!(bar, "x{}", v.index()).unwrap(),
-                ExprNode::Param(p) => write_bar_constant(bar, arena.param_value(*p)),
+                ExprNode::Const(_) | ExprNode::Param(_) => unreachable!("written above"),
                 ExprNode::Linear { coeffs, constant } => {
                     bar.push('(');
-                    write_linear(bar, &LinearTerms::borrowed(coeffs, *constant), true);
+                    write_linear(bar, &LinearTerms::borrowed(coeffs, *constant), true)?;
                     bar.push(')');
                 }
                 ExprNode::Quadratic(q) => {
                     bar.push('(');
-                    write_linear(bar, &LinearTerms::borrowed(q.linear(), q.constant()), true);
+                    write_linear(bar, &LinearTerms::borrowed(q.linear(), q.constant()), true)?;
                     for (a, b, c) in q.quadratic().iter().copied() {
+                        check_finite(c)?;
                         write!(bar, " + ({} * x{} * x{})", fmt(c), a.index(), b.index()).unwrap();
                     }
                     bar.push(')');
@@ -802,6 +827,9 @@ fn write_bar_expr(
                     ]);
                 }
                 ExprNode::Div(num, den) => {
+                    if constant_argument(arena, *den) == Some(0.0) {
+                        return Err(division_by_zero());
+                    }
                     bar.push('(');
                     pending.extend([
                         Task::Text(")"),
@@ -935,21 +963,18 @@ const _: () = assert!(CENTROPY_Z == 1e-20);
 
 /// The value of a constant or parameter argument, as BARON reads it.
 fn constant_argument(arena: &ExprArena, id: ExprId) -> Option<f64> {
-    struct NoVariables;
-    impl EvalContext for NoVariables {
-        fn var(&self, _: VarId) -> Option<f64> {
-            None
-        }
-        fn param(&self, _: ParamId) -> Option<f64> {
-            None
-        }
-    }
     match arena.get(id) {
         ExprNode::Linear { coeffs, constant } if coeffs.iter().all(|(_, c)| *c == 0.0) => {
             Some(*constant)
         }
-        _ => oximo_expr::evaluate(arena, id, &NoVariables).ok(),
+        _ => constant_value(arena, id),
     }
+}
+
+/// Raise an error if we have a division by zero.
+/// BARON reports optimal solutions for models that divide by zero.
+fn division_by_zero() -> SolverError {
+    SolverError::Backend("division by zero: constant denominator is 0".into())
 }
 
 /// BARON accepts `x ^ y` natively, but a negative constant base with a
@@ -961,8 +986,8 @@ fn check_power(
     exponent: ExprId,
     is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(), SolverError> {
-    let negative_base = constant_argument(arena, base).is_some_and(|b| b < 0.0);
-    if !negative_base || constant_argument(arena, exponent).is_some() {
+    let negative = constant_argument(arena, base).is_some_and(|base| base < 0.0);
+    if !negative || constant_argument(arena, exponent).is_some() {
         return Ok(());
     }
 
@@ -1804,6 +1829,100 @@ mod tests {
     }
     fn render(model: &Model) -> String {
         build_bar(model, &BaronOptions::default()).expect("build_bar").0
+    }
+
+    #[test]
+    fn constant_zero_divisors_are_rejected() {
+        let model = Model::untyped("zero divisor");
+        variable!(model, 1.0 <= x <= 9.0);
+        variable!(model, 1.0 <= y <= 9.0);
+        param!(model, p = 1.0);
+        let bodies = [
+            (x / p).into_dynamic(),
+            (x.sin() / p).into_dynamic(),
+            (x * y / (3.0 * p)).into_dynamic(),
+            (x / p.sin()).into_dynamic(),
+            (x + (y / p).exp()).into_dynamic(),
+        ];
+        reject_at_zero(&model, p, bodies, "division by zero");
+
+        let body = x / y + p.powi(2) * x + p.pow(y);
+        objective!(model, Min, body);
+        p.set_param_value(0.0).unwrap();
+        assert!(build_bar(&model, &BaronOptions::default()).is_ok());
+    }
+
+    #[test]
+    fn constants_without_a_finite_value_are_rejected() {
+        let model = Model::untyped("undefined constant");
+        variable!(model, 1.0 <= x <= 9.0);
+        variable!(model, 1.0 <= y <= 9.0);
+        param!(model, p = 1.0);
+        let huge = 1e200 / (p + 1e-200);
+        let bodies = [
+            (p.log() * x).into_dynamic(),
+            (x * y * p.log()).into_dynamic(),
+            (x.exp() + p.log()).into_dynamic(),
+            (x.exp() * (p - 0.5).sqrt()).into_dynamic(),
+            (p.powi(-1) * x).into_dynamic(),
+            (p.powf(-0.5) * x.sin()).into_dynamic(),
+            (x.sin() / (1.0 / p)).into_dynamic(),
+            (&huge * x).into_dynamic(),
+            (x.sin() + (&huge * x).exp()).into_dynamic(),
+        ];
+        reject_at_zero(&model, p, bodies, "a constant or coefficient has the value");
+
+        soc_constraint!(model, cone, [1e200 * p * p * x] <= y);
+        objective!(model, Min, x);
+        for (value, accepted) in [(1.0, true), (1e100, false)] {
+            p.set_param_value(value).unwrap();
+            assert_eq!(build_bar(&model, &BaronOptions::default()).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn parts_without_variables_are_written_as_values() {
+        let model = Model::untyped("values");
+        variable!(model, x >= 1.0);
+        param!(model, p = 0.0);
+        let body = x.exp() * p.tan() + x.pow(p.exp() * 3.0) - (p.cos() + x).log();
+        constraint!(model, row, body <= 5.0);
+        objective!(model, Min, x);
+        let output = render(&model);
+        assert!(output.contains("(exp(x0) * 0)"), "{output}");
+        assert!(output.contains("(x0 ^ 3)"), "{output}");
+        assert!(output.contains("log((1 + x0))"), "{output}");
+    }
+
+    /// Use each body in a row and in the objective. Only `p = 0` is an error.
+    fn reject_at_zero<'a>(
+        model: &Model,
+        p: Expr<'_, oximo_expr::ParameterDegree>,
+        bodies: impl IntoIterator<Item = Expr<'a>>,
+        message: &str,
+    ) {
+        let options = BaronOptions::default();
+        for body in bodies {
+            objective!(model, Min, 0.0);
+            let row = model
+                .add_constraint(format!("row{}", model.num_constraints()), body.clone().le(5.0));
+            for in_objective in [false, true] {
+                if in_objective {
+                    model.set_constraint_active(row, false).unwrap();
+                    objective!(model, Min, body.clone());
+                }
+                for value in [1.0, 0.0, -0.0, 2.0] {
+                    p.set_param_value(value).unwrap();
+                    let result = build_bar(model, &options).map(|_| ());
+                    if value == 0.0 {
+                        let error = result.unwrap_err().to_string();
+                        assert!(error.contains(message), "{error}");
+                    } else {
+                        result.unwrap();
+                    }
+                }
+            }
+        }
     }
 
     #[test]
