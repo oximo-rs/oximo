@@ -578,4 +578,39 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn overflowing_products_and_quotients_have_no_coefficients() {
+        let mut arena = ExprArena::new();
+        let mut node = |node| arena.push(node);
+        let x = node(ExprNode::Var(VarId(0)));
+        let terms = node(ExprNode::Linear { coeffs: vec![(VarId(0), 10.0)], constant: 1.0 });
+        let parameter = arena.new_param(709.0);
+        let factor = arena.new_param(1e10);
+        let (p, q) = (arena.param(parameter), arena.param(factor));
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, p));
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, p));
+        let tiny = arena.push(ExprNode::Unary(UnaryOp::Exp, negated));
+        let scaled = arena.push(ExprNode::Mul(smallvec![q, exp]));
+        let roots = [
+            ExprNode::Mul(smallvec![exp, terms]),
+            ExprNode::Mul(smallvec![terms, exp]),
+            ExprNode::Mul(smallvec![scaled, x]),
+            ExprNode::Div(terms, tiny),
+        ]
+        .map(|node| arena.push(node));
+
+        for (value, finite) in [(709.0, false), (2.0, true), (709.0, false)] {
+            arena.set_param_value(parameter, value).unwrap();
+            for root in roots {
+                assert_eq!(classify(&arena, root), ExprClass::Linear);
+                assert_eq!(extract_linear(&arena, root).is_some(), finite);
+                assert_eq!(extract_quadratic(&arena, root).is_some(), finite);
+                assert_eq!(split_linear(&arena, root).1.is_empty(), finite);
+            }
+
+            let single = arena.push(ExprNode::Mul(smallvec![exp, x]));
+            assert_eq!(extract_linear(&arena, single).unwrap().coeffs[0].1, value.exp());
+        }
+    }
 }
