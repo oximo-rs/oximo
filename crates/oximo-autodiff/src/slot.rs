@@ -278,7 +278,7 @@ fn power_of_two(exponent: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oximo_expr::{ExprArenaCell, ExprNode, QuadraticBuilder, VarId};
+    use oximo_expr::{ExprArenaCell, ExprNode, QuadraticBuilder, UnaryOp, VarId};
 
     fn exact_power(exponent: i32) -> f64 {
         if exponent > 1023 {
@@ -290,6 +290,24 @@ mod tests {
         } else {
             power_of_two(exponent)
         }
+    }
+
+    #[test]
+    fn overflowing_scalar_factors_are_evaluated_in_order() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let parameters = [1e200, 1e200, 0.0].map(|value| arena.new_param(value));
+        let [p, q, r] = parameters.map(|parameter| arena.param(parameter));
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, r));
+        let quotient = arena.push(ExprNode::Div(x, exp));
+        let root = arena.push(ExprNode::Mul(vec![p, quotient, q].into()));
+
+        let SlotKind::Nonlinear(tape) = FunctionSlot::classify(&arena, root).kind else {
+            panic!("coefficients are not finite")
+        };
+        let mut regs = vec![0.0; tape.n_regs()];
+        let value = tape.value(&[1e-200], &[1e200, 1e200, 0.0], &[], &mut regs);
+        assert!((value / 1e200 - 1.0).abs() < 1e-12);
     }
 
     #[test]

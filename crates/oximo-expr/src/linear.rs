@@ -822,6 +822,15 @@ fn scale_extracted(
     Some(LinearTerms::owned(coeffs, constant))
 }
 
+/// Whether `node` is a leaf with decision variables.
+fn has_variables(node: &ExprNode) -> bool {
+    match node {
+        ExprNode::Var(_) => true,
+        ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
+        _ => false,
+    }
+}
+
 /// The rounded value of a constant, nonnegative integer exponent.
 fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64> {
     let ExprNode::Const(exponent) = *arena.get(id) else { return None };
@@ -873,20 +882,17 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
             }
             ExprNode::Mul(children) => {
                 let mut scalar = 1.0;
+                let mut finite_factors = true;
                 let mut linear = None;
                 for &child in children {
-                    match self.arena.get(child) {
-                        ExprNode::Const(c) => scalar *= c,
-                        ExprNode::Param(p) if self.resolve_params => {
-                            scalar *= self.arena.param_value(*p);
+                    let factor = match self.arena.get(child) {
+                        ExprNode::Const(c) => *c,
+                        ExprNode::Param(p) if self.resolve_params => self.arena.param_value(*p),
+                        _ if linear.is_none() => {
+                            linear = Some(child);
+                            continue;
                         }
-                        _ if linear.is_none() => linear = Some(child),
                         node => {
-                            let has_variables = |node: &ExprNode| match node {
-                                ExprNode::Var(_) => true,
-                                ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
-                                _ => false,
-                            };
                             if has_variables(node)
                                 && has_variables(self.arena.get(linear.expect("first factor")))
                             {
@@ -897,9 +903,16 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                                 value: Some(LinearTerms::borrowed(&[], 1.0)),
                             });
                         }
-                    }
+                    };
+                    scalar *= factor;
+                    finite_factors &= factor.is_finite();
                 }
+
                 if linear.is_some() {
+                    // An overflowed scalar would pass for a nonfinite input in `scale_extracted`.
+                    if self.resolve_params && finite_factors && !scalar.is_finite() {
+                        return Break(None);
+                    }
                     return Continue(LinearState::Scale {
                         child: linear,
                         value: None,

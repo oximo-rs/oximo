@@ -620,6 +620,43 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_scalar_factors_have_no_coefficients() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let parameters = [1e200, 1e200, 0.0].map(|value| arena.new_param(value));
+        let [p, q, r] = parameters.map(|parameter| arena.param(parameter));
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, r));
+        let quotient = arena.push(ExprNode::Div(x, exp));
+        let roots = [
+            smallvec![p, quotient, q],
+            smallvec![quotient, p, q],
+            smallvec![p, q, quotient],
+            smallvec![p, x, q],
+        ]
+        .map(|factors| arena.push(ExprNode::Mul(factors)));
+
+        for (value, finite) in [(1e200, false), (2.0, true), (1e200, false)] {
+            arena.set_param_value(parameters[1], value).unwrap();
+            for root in roots {
+                assert_eq!(classify(&arena, root), ExprClass::Linear);
+                assert_eq!(extract_linear(&arena, root).is_some(), finite);
+                assert_eq!(extract_quadratic(&arena, root).is_some(), finite);
+                assert_eq!(split_linear(&arena, root).1.is_empty(), finite);
+            }
+        }
+
+        let infinity = arena.constant(f64::INFINITY);
+        for factors in [
+            smallvec![infinity, quotient],
+            smallvec![p, quotient, infinity],
+            smallvec![p, q, infinity, quotient],
+        ] {
+            let root = arena.push(ExprNode::Mul(factors));
+            assert_eq!(extract_linear(&arena, root).unwrap().coeffs[0].1, f64::INFINITY);
+        }
+    }
+
+    #[test]
     fn only_nonnegative_exponents_round_to_the_zero_power() {
         let mut arena = ExprArena::new();
         let x = arena.var(VarId(0));
