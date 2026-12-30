@@ -782,7 +782,7 @@ fn build_model(
                 if v >= vars.len() {
                     return Err(invalid("J", "variable index out of range"));
                 }
-                e = e + c * &vars[v];
+                e.add_term(c, &vars[v]);
             }
         }
         exprs.push(e);
@@ -812,7 +812,7 @@ fn build_model(
             if v >= vars.len() {
                 return Err(invalid("G", "variable index out of range"));
             }
-            e = e + c * &vars[v];
+            e.add_term(c, &vars[v]);
         }
         match sense {
             ObjectiveSense::Minimize => m.__minimize(e),

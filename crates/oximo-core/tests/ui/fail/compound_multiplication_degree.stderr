@@ -1,0 +1,7 @@
+error[E0271]: type mismatch resolving `<Affine as MulDegree<VariableDegree>>::Output == Affine`
+ --> tests/ui/fail/compound_multiplication_degree.rs:7:12
+  |
+7 |     affine *= x;
+  |            ^^ expected `Affine`, found `Quadratic`
+  |
+  = note: required for `Expr<'_, oximo_core::Affine>` to implement `MulAssign<Expr<'_, oximo_expr::degree::VariableDegree>>`

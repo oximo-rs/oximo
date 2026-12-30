@@ -1,11 +1,11 @@
 use crate::degree::{AddDegree, Degree, DivDegree, ExpressionDegree, MulDegree, Nonlinear};
-use std::ops::{Add, Div, Mul, Neg, Rem, Sub};
+use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, Sub, SubAssign};
 
 use crate::arena::{Children, ExprArenaCell, ExprId, ExprNode};
-use crate::handle::Expr;
+use crate::handle::{Expr, ExprInput};
 use crate::linear::{
-    add_into, add_n, add_scalar_leaf_into, add_with_ownership, div_into, mul_affine_into, mul_into,
-    neg_into, scale_leaf_into, sub_into,
+    add_into, add_n, add_scalar_leaf_into, add_scaled_leaves, add_with_ownership, div_into,
+    mul_affine_into, mul_into, neg_into, scale_leaf_into, sub_into,
 };
 
 /// Construction-local ownership view.
@@ -116,6 +116,22 @@ fn owned_sum(arena: &mut dyn crate::arena::ArenaAccess, operand: &Operand<'_, '_
         && arena.reusable_root(operand.id)
 }
 
+/// Scale a consumed small affine or quadratic root in place.
+#[inline]
+fn scale_owned(
+    arena: &mut dyn crate::arena::ArenaAccess,
+    input: &Operand<'_, '_>,
+    scale: f64,
+) -> Option<ExprId> {
+    if input.owned { scale_root(arena, input.id, scale) } else { None }
+}
+
+// Kept out of line because most scaled operands are variables, which are never owned.
+#[inline(never)]
+fn scale_root(arena: &mut dyn crate::arena::ArenaAccess, id: ExprId, scale: f64) -> Option<ExprId> {
+    arena.scale_linear(id, scale).or_else(|| arena.scale_quadratic(id, scale))
+}
+
 /// Append `value` to a consumed oversized sum, as if adding a constant node.
 fn append_constant(
     arena: &mut dyn crate::arena::ArenaAccess,
@@ -152,47 +168,58 @@ fn add_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'
     Expr::build(lhs.arena, |arena| {
         lhs.seal_in(arena);
         rhs.seal_in(arena);
+        add_operands(arena, &lhs, &rhs, may_be_affine)
+    })
+}
 
-        // `accumulate_linear` only succeeds for an owned linear root.
-        if may_be_affine && (lhs.owned || rhs.owned) {
-            if lhs.owned
-                && let Some(id) = arena.accumulate_linear(lhs.id, rhs.id, lhs.id)
-            {
-                return finish_binary(arena, id, &lhs, &rhs);
-            }
-            if rhs.owned
-                && let Some(id) = arena.accumulate_linear(lhs.id, rhs.id, rhs.id)
-            {
-                return finish_binary(arena, id, &lhs, &rhs);
-            }
-        }
-
-        // An owned oversized sum takes the new term as one more child.
-        // This runs before quadratic accumulation on purpose.
+/// Add two sealed operands, in place if one of them is owned.
+#[inline]
+fn add_operands(
+    arena: &mut dyn crate::arena::ArenaAccess,
+    lhs: &Operand<'_, '_>,
+    rhs: &Operand<'_, '_>,
+    may_be_affine: bool,
+) -> ExprId {
+    // `accumulate_linear` only succeeds for an owned linear root.
+    if may_be_affine && (lhs.owned || rhs.owned) {
         if lhs.owned
-            && let Some(id) = arena.append_sum(lhs.id, rhs.id)
+            && let Some(id) = arena.accumulate_linear(lhs.id, rhs.id, lhs.id)
         {
-            return finish_binary(arena, id, &lhs, &rhs);
-        }
-
-        let prefer_right = prefer_right_destination(arena, &lhs, &rhs);
-        if prefer_right && let Some(id) = arena.accumulate_quadratic(rhs.id, lhs.id, 1.0) {
-            return finish_binary(arena, id, &lhs, &rhs);
-        }
-        if lhs.owned
-            && let Some(id) = arena.accumulate_quadratic(lhs.id, rhs.id, 1.0)
-        {
-            return finish_binary(arena, id, &lhs, &rhs);
+            return finish_binary(arena, id, lhs, rhs);
         }
         if rhs.owned
-            && !prefer_right
-            && let Some(id) = arena.accumulate_quadratic(rhs.id, lhs.id, 1.0)
+            && let Some(id) = arena.accumulate_linear(lhs.id, rhs.id, rhs.id)
         {
-            return finish_binary(arena, id, &lhs, &rhs);
+            return finish_binary(arena, id, lhs, rhs);
         }
-        let id = add_with_ownership(arena, lhs.id, rhs.id, !lhs.owned && !rhs.owned).id;
-        finish_binary(arena, id, &lhs, &rhs)
-    })
+    }
+
+    // An owned oversized sum takes the new term as one more child.
+    // We run this before quadratic accumulation on purpose.
+    if lhs.owned
+        && let Some(id) = arena.append_sum(lhs.id, rhs.id)
+    {
+        return finish_binary(arena, id, lhs, rhs);
+    }
+
+    let prefer_right = prefer_right_destination(arena, lhs, rhs);
+    if prefer_right && let Some(id) = arena.accumulate_quadratic(rhs.id, lhs.id, 1.0) {
+        return finish_binary(arena, id, lhs, rhs);
+    }
+    if lhs.owned
+        && let Some(id) = arena.accumulate_quadratic(lhs.id, rhs.id, 1.0)
+    {
+        return finish_binary(arena, id, lhs, rhs);
+    }
+    if rhs.owned
+        && !prefer_right
+        && let Some(id) = arena.accumulate_quadratic(rhs.id, lhs.id, 1.0)
+    {
+        return finish_binary(arena, id, lhs, rhs);
+    }
+
+    let id = add_with_ownership(arena, lhs.id, rhs.id, !lhs.owned && !rhs.owned).id;
+    finish_binary(arena, id, lhs, rhs)
 }
 
 #[inline]
@@ -201,6 +228,12 @@ fn sub_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'
     Expr::build(lhs.arena, |arena| {
         lhs.seal_in(arena);
         rhs.seal_in(arena);
+
+        if lhs.owned
+            && let Some(id) = arena.accumulate_scaled_linear(lhs.id, rhs.id, -1.0)
+        {
+            return finish_binary(arena, id, &lhs, &rhs);
+        }
 
         // An owned oversized sum takes `-rhs` as one more child.
         if owned_sum(arena, &lhs) {
@@ -248,19 +281,19 @@ fn subtract_into_right(
 #[inline]
 fn mul_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'a, D> {
     build_binary(lhs, rhs, |arena, lhs, rhs| {
+        if lhs.owned
+            && let ExprNode::Const(c) = *arena.get(rhs.id)
+            && let Some(id) = scale_owned(arena, lhs, c)
+        {
+            return id;
+        }
+        if rhs.owned
+            && let ExprNode::Const(c) = *arena.get(lhs.id)
+            && let Some(id) = scale_owned(arena, rhs, c)
+        {
+            return id;
+        }
         if crate::degree::may_be_quadratic::<D>() {
-            if lhs.owned
-                && let ExprNode::Const(c) = arena.get(rhs.id)
-                && let Some(id) = arena.scale_quadratic(lhs.id, *c)
-            {
-                return id;
-            }
-            if rhs.owned
-                && let ExprNode::Const(c) = arena.get(lhs.id)
-                && let Some(id) = arena.scale_quadratic(rhs.id, *c)
-            {
-                return id;
-            }
             mul_into(arena, lhs.id, rhs.id)
         } else {
             mul_affine_into(arena, lhs.id, rhs.id)
@@ -270,18 +303,22 @@ fn mul_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'
 
 #[inline]
 fn div_expr<'a, D: Degree>(lhs: Operand<'a, '_>, rhs: Operand<'a, '_>) -> Expr<'a, D> {
-    build_binary(lhs, rhs, |arena, lhs, rhs| div_into(arena, lhs.id, rhs.id))
+    build_binary(lhs, rhs, |arena, lhs, rhs| {
+        if lhs.owned
+            && let ExprNode::Const(c) = *arena.get(rhs.id)
+            && c != 0.0
+            && let Some(id) = scale_owned(arena, lhs, 1.0 / c)
+        {
+            return id;
+        }
+        div_into(arena, lhs.id, rhs.id)
+    })
 }
 
 #[inline]
 fn neg_expr<'a, D: Degree>(input: Operand<'a, '_>) -> Expr<'a, D> {
     build_unary(input, |arena, input| {
-        if input.owned
-            && let Some(id) = arena.scale_quadratic(input.id, -1.0)
-        {
-            return id;
-        }
-        neg_into(arena, input.id)
+        scale_owned(arena, input, -1.0).unwrap_or_else(|| neg_into(arena, input.id))
     })
 }
 
@@ -319,6 +356,108 @@ binary_ops!(Add, add, AddDegree, add_expr);
 binary_ops!(Sub, sub, AddDegree, sub_expr);
 binary_ops!(Mul, mul, MulDegree, mul_expr);
 binary_ops!(Div, div, DivDegree, div_expr);
+
+impl<'a, D: Degree> Expr<'a, D> {
+    /// Move the expression out for an operation that assigns its result back.
+    #[inline]
+    fn take_operand(&mut self) -> Self {
+        let placeholder = self.duplicate();
+        std::mem::replace(self, placeholder)
+    }
+}
+
+impl<'a, D: Degree> Expr<'a, D> {
+    /// Add `coefficient * expression`, which cannot raise the static degree of `self`.
+    ///
+    /// Numeric terms are added in place while `self` is a uniquely owned numeric
+    /// quadratic, or a uniquely owned numeric sum of at most 32 distinct variables.
+    /// Other calls create nodes, so prefer [`AffineBuilder`](crate::AffineBuilder)
+    /// for long affine expressions.
+    ///
+    /// # Panics
+    /// Panics, leaving `self` unchanged, if `expression` belongs to another arena.
+    pub fn add_term<E>(&mut self, coefficient: f64, expression: E) -> &mut Self
+    where
+        E: ExprInput<'a>,
+        D: AddDegree<E::Degree, Output = D>,
+    {
+        let expression = expression.as_expression();
+        *self = build_binary(
+            Operand::owned(self.take_operand()),
+            Operand::borrowed(expression),
+            |arena, sum, term| {
+                let long = matches!(arena.get(sum.id), ExprNode::Add(_));
+                if !long {
+                    if sum.owned
+                        && let Some(id) = arena
+                            .accumulate_scaled_linear(sum.id, term.id, coefficient)
+                            .or_else(|| arena.accumulate_quadratic(sum.id, term.id, coefficient))
+                    {
+                        return id;
+                    }
+                    if let Some(id) = add_scaled_leaves(arena, sum.id, term.id, coefficient) {
+                        return id;
+                    }
+                }
+
+                let id = scale_leaf_into(arena, term.id, coefficient).unwrap_or_else(|| {
+                    let coefficient = arena.constant(coefficient);
+                    if crate::degree::may_be_quadratic::<E::Degree>() {
+                        mul_into(arena, term.id, coefficient)
+                    } else {
+                        mul_affine_into(arena, term.id, coefficient)
+                    }
+                });
+                if long
+                    && sum.owned
+                    && let Some(sum) = arena.append_sum(sum.id, id)
+                {
+                    return sum;
+                }
+
+                let owned = arena.reusable_root(id);
+                let scaled = Operand { id, arena: term.arena, owned, publication: None };
+                add_operands(arena, sum, &scaled, crate::degree::may_be_affine::<D>())
+            },
+        );
+
+        self
+    }
+}
+
+// Forward to the consuming operators, which update an owned left operand in place.
+// The result must keep the static degree of the left operand.
+macro_rules! assign_ops {
+    ($trait:ident, $method:ident, $bound:ident, $op:tt) => {
+        impl<'a, L: $bound<R, Output = L>, R: Degree> $trait<Expr<'a, R>> for Expr<'a, L> {
+            fn $method(&mut self, rhs: Expr<'a, R>) {
+                *self = self.take_operand() $op rhs;
+            }
+        }
+        impl<'a, L: $bound<R, Output = L>, R: Degree> $trait<&Expr<'a, R>> for Expr<'a, L> {
+            fn $method(&mut self, rhs: &Expr<'a, R>) {
+                *self = self.take_operand() $op rhs;
+            }
+        }
+    };
+}
+macro_rules! assign_scalar_ops {
+    ($trait:ident, $method:ident, $op:tt, $($scalar:ty),+) => {$(
+        impl<'a, D: Degree<Computed = D>> $trait<$scalar> for Expr<'a, D> {
+            fn $method(&mut self, rhs: $scalar) {
+                *self = self.take_operand() $op rhs;
+            }
+        }
+    )+};
+}
+assign_ops!(AddAssign, add_assign, AddDegree, +);
+assign_ops!(SubAssign, sub_assign, AddDegree, -);
+assign_ops!(MulAssign, mul_assign, MulDegree, *);
+assign_ops!(DivAssign, div_assign, DivDegree, /);
+assign_scalar_ops!(AddAssign, add_assign, +, f64, i32);
+assign_scalar_ops!(SubAssign, sub_assign, -, f64, i32);
+assign_scalar_ops!(MulAssign, mul_assign, *, f64, i32);
+assign_scalar_ops!(DivAssign, div_assign, /, f64, i32);
 
 impl<'a, D: Degree> Neg for Expr<'a, D> {
     type Output = Expr<'a, D::Computed>;
@@ -424,10 +563,7 @@ macro_rules! impl_scalar_ops {
             type Output = Expr<'a, D::Computed>;
             fn mul(self, rhs: $scalar) -> Self::Output {
                 build_unary(Operand::owned(self), |arena, input| {
-                    if crate::degree::may_be_quadratic::<D>()
-                        && input.owned
-                        && let Some(id) = arena.scale_quadratic(input.id, $to_f64(rhs))
-                    {
+                    if let Some(id) = scale_owned(arena, input, $to_f64(rhs)) {
                         return id;
                     }
                     if let Some(id) = scale_leaf_into(arena, input.id, $to_f64(rhs)) {
@@ -455,6 +591,9 @@ macro_rules! impl_scalar_ops {
             fn div(self, rhs: $scalar) -> Self::Output {
                 assert!($to_f64(rhs) != 0.0, "expression division by zero");
                 build_unary(Operand::owned(self), |arena, input| {
+                    if let Some(id) = scale_owned(arena, input, 1.0 / $to_f64(rhs)) {
+                        return id;
+                    }
                     if let Some(id) = scale_leaf_into(arena, input.id, 1.0 / $to_f64(rhs)) {
                         return id;
                     }
@@ -1185,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn scalar_subtraction_updates_owned_roots_in_place_and_scaling_copies() {
+    fn scalar_operators_update_owned_roots_in_place() {
         let arena = ExprArenaCell::new(ExprArena::new());
         let x = Expr::from_var(&arena, VarId(0));
         let y = Expr::from_var(&arena, VarId(1));
@@ -1207,13 +1346,13 @@ mod tests {
         assert_eq!(arena.__node_count(), nodes);
 
         let scaled = sum * 3.0;
-        assert_ne!(scaled.id, root);
-        assert!(!scaled.owned);
-        assert_eq!(arena.__node_count(), nodes + 1);
+        assert_eq!(scaled.id, root);
+        assert!(scaled.owned);
 
         let quotient = scaled / 2.0;
-        assert!(!quotient.owned);
-        assert_eq!(arena.__node_count(), nodes + 2);
+        assert_eq!(quotient.id, root);
+        assert!(quotient.owned);
+        assert_eq!(arena.__node_count(), nodes);
 
         let value = evaluate(&arena.borrow(), quotient.id, &&[2.0, 5.0][..]).unwrap();
         assert_eq!(value.to_bits(), 12.0_f64.to_bits());
@@ -1272,7 +1411,7 @@ mod tests {
             assert!(e.owned);
 
             let e = (e * 3.0) / 2.0;
-            assert_ne!(e.id, root);
+            assert_eq!(e.id, root);
 
             e.id
         })];
@@ -1764,5 +1903,646 @@ mod tests {
         }
         let point = chain_point();
         assert_eq!(affine_bits(&arena, flat, &point), affine_bits(&arena, nested.id, &point));
+    }
+
+    #[test]
+    fn compound_assignment_matches_the_consuming_operators_bit_for_bit() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let point = chain_point();
+        let mut assigned = 0.5 * variables[0] + variables[1];
+        let mut expected = 0.5 * variables[0] + variables[1];
+        let mut rebuilt = 0.5 * variables[0] + variables[1];
+        for j in 1..100_usize {
+            let previous = assigned.id;
+            if j.is_multiple_of(3) {
+                assigned -= chain_term(&variables, j);
+                assigned -= 1.0e-3;
+                assigned -= 2;
+                expected = expected - chain_term(&variables, j) - 1.0e-3 - 2;
+                rebuilt = &(&(&rebuilt + &-&chain_term(&variables, j)) + -1.0e-3) + -2.0;
+            } else {
+                assigned += &chain_term(&variables, j);
+                assigned += 0.37;
+                assigned += 1;
+                expected = expected + &chain_term(&variables, j) + 0.37 + 1;
+                rebuilt = &(&(&rebuilt + &chain_term(&variables, j)) + 0.37) + 1.0;
+            }
+            assert!(assigned.owned);
+            assert_eq!(assigned.id == previous, j != 32, "term {j}");
+            assert_eq!(
+                affine_bits_unsealed(&arena, assigned.id),
+                affine_bits_unsealed(&arena, expected.id),
+                "term {j}"
+            );
+            assert_eq!(
+                affine_bits_unsealed(&arena, assigned.id),
+                affine_bits_unsealed(&arena, rebuilt.id),
+                "term {j}"
+            );
+        }
+
+        assert_eq!(
+            affine_bits(&arena, assigned.id, &point),
+            affine_bits(&arena, expected.id, &point)
+        );
+    }
+
+    /// Extracted bits, read under a guard so that no root is sealed.
+    fn affine_bits_unsealed(arena: &ExprArenaCell, id: ExprId) -> (Vec<(VarId, u64)>, u64) {
+        let guard = arena.borrow_mut();
+        let terms = crate::extract_linear(&guard, id).unwrap();
+        (terms.coeffs.iter().map(|&(v, c)| (v, c.to_bits())).collect(), terms.constant.to_bits())
+    }
+
+    #[test]
+    fn compound_assignment_accepts_each_contained_degree() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let p = arena.borrow_mut().new_param(2.0);
+        let p = Expr::from_param(&arena, p);
+
+        let mut constant = Expr::constant(&arena, 1.0);
+        constant += p;
+        let mut quadratic = x.square();
+        let root = quadratic.id;
+        quadratic += x;
+        quadratic -= x * x * 3.0;
+        assert_eq!(quadratic.id, root);
+        quadratic += &constant;
+        let mut dynamic = x.into_dynamic();
+        dynamic += x.sin();
+        dynamic -= &quadratic;
+        dynamic += 1;
+
+        let value = |id| evaluate(&arena.borrow(), id, &&[3.0][..]).unwrap();
+        assert_eq!(value(constant.id).to_bits(), 3.0_f64.to_bits());
+        assert_eq!(value(quadratic.id).to_bits(), (-12.0_f64).to_bits());
+        assert!((value(dynamic.id) - (3.0 + 3.0_f64.sin() + 12.0 + 1.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn compound_assignment_leaves_clones_borrows_and_snapshots_unchanged() {
+        for terms in [5_usize, 60] {
+            for share in 0..3 {
+                let arena = ExprArenaCell::new(ExprArena::new());
+                let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+                let point = chain_point();
+                let mut sum = chain_term(&variables, 0);
+                for j in 1..terms {
+                    sum += chain_term(&variables, j);
+                }
+
+                let root = sum.id;
+                let before = {
+                    let guard = arena.borrow_mut();
+                    evaluate(&guard, root, &&point[..]).unwrap().to_bits()
+                };
+
+                let (mut alias, mut parent, mut snapshot) = (None, None, None);
+                match share {
+                    0 => alias = Some(sum.clone()),
+                    1 => parent = Some(&sum + 1.0),
+                    _ => snapshot = Some(arena.borrow()),
+                }
+
+                sum += variables[3];
+                sum -= variables[4];
+                assert_ne!(sum.id, root);
+
+                if let Some(snapshot) = &snapshot {
+                    assert_eq!(evaluate(snapshot, root, &&point[..]).unwrap().to_bits(), before);
+                }
+
+                drop(snapshot);
+                let current = arena.borrow();
+                assert_eq!(evaluate(&current, root, &&point[..]).unwrap().to_bits(), before);
+                assert!(alias.is_none_or(|alias| alias.id == root));
+
+                if let Some(parent) = parent {
+                    let value = evaluate(&current, parent.id, &&point[..]).unwrap();
+                    assert!((value - f64::from_bits(before) - 1.0).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_interleaved_sums_keep_growing_in_place() {
+        fn grow<'a>(variables: &[VariableHandle<'a>]) -> Vec<Expr<'a, crate::Affine>> {
+            let mut sums: Vec<_> = (0..1000).map(|_| chain_term(variables, 0)).collect();
+            let mut roots = Vec::new();
+            for j in 1..40 {
+                for sum in &mut sums {
+                    *sum += chain_term(variables, j);
+                }
+                if j == 32 {
+                    roots = sums.iter().map(|sum| sum.id).collect();
+                }
+            }
+
+            assert!(sums.iter().zip(&roots).all(|(sum, &root)| sum.owned && sum.id == root));
+            sums
+        }
+
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let mut batch = arena.__begin_batch();
+        let snapshot = batch.snapshot();
+        let mut forks = vec![arena.__with_fork(snapshot.clone(), || {
+            grow(&variables).into_iter().map(|sum| sum.id).collect::<Vec<_>>()
+        })];
+        drop(snapshot);
+
+        let remaps = batch.merge(&mut forks);
+        let forked: Vec<_> = forks[0].value.iter().map(|&id| remaps[0].apply(id)).collect();
+        drop(batch);
+
+        let sums = grow(&variables);
+        let point = chain_point();
+        let expected = affine_bits(&arena, sums[0].id, &point);
+        for id in [sums[999].id, forked[0], forked[999]] {
+            assert_eq!(affine_bits(&arena, id, &point), expected);
+        }
+    }
+
+    #[test]
+    fn small_subtraction_updates_the_owned_affine_root_in_place() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let y = Expr::from_var(&arena, VarId(1));
+        let z = Expr::from_var(&arena, VarId(2));
+
+        let mut e = 2.0 * x + y;
+        let root = e.id;
+        e -= z;
+        e -= 3.0 * x + 0.5 * z;
+        e -= Expr::constant(&arena, 4.0);
+        assert_eq!(e.id, root);
+        assert!(e.owned);
+
+        let one = 1.0_f64.to_bits();
+        assert_eq!(
+            affine_bits_unsealed(&arena, root),
+            (
+                vec![
+                    (VarId(0), (-1.0_f64).to_bits()),
+                    (VarId(1), one),
+                    (VarId(2), (-1.5_f64).to_bits())
+                ],
+                (-4.0_f64).to_bits()
+            )
+        );
+
+        let mut e = x + y;
+        e -= x;
+        e -= y;
+        assert!(!e.owned);
+        assert_eq!(affine_bits_unsealed(&arena, e.id), (Vec::new(), 0.0_f64.to_bits()));
+
+        e += x;
+        assert_eq!(affine_bits_unsealed(&arena, e.id).0, [(VarId(0), one)]);
+
+        for constant in [0.0, -0.0] {
+            let in_place = ((-2.0 * x) + (-1.0 * y)) - Expr::constant(&arena, constant);
+            let copied = &((-2.0 * x) + (-1.0 * y)) + -Expr::constant(&arena, constant);
+            assert_eq!(
+                affine_bits_unsealed(&arena, in_place.id),
+                affine_bits_unsealed(&arena, copied.id)
+            );
+        }
+    }
+
+    #[test]
+    fn small_subtraction_and_add_term_create_no_nodes() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let pair = 2.0 * variables[1] + 3.0 * variables[2] - 1.5;
+        let wide = variables[..20].iter().fold(1.0 * variables[0], |sum, x| sum + x);
+        let cancelled = 0.0 * variables[3];
+        for scale in [-1.0, 1.0, 2.5, -0.0, f64::INFINITY] {
+            let mut sum = variables[1] + 0.25;
+            let mut expected = variables[1] + 0.25;
+            let root = sum.id;
+            let nodes = arena.with_ref(|a| a.len());
+            sum.add_term(scale, variables[0])
+                .add_term(scale, &pair)
+                .add_term(scale, &wide)
+                .add_term(scale, &cancelled);
+            sum -= variables[4];
+            sum -= &pair;
+            sum -= &wide;
+            assert_eq!(sum.id, root);
+            assert_eq!(arena.with_ref(|a| a.len()), nodes);
+
+            expected += scale * variables[0];
+            for term in [&pair, &wide, &cancelled] {
+                expected += scale * term;
+            }
+            for term in [&(1.0 * variables[4]), &pair, &wide] {
+                expected += &-term;
+            }
+
+            let (actual, expected) =
+                (affine_bits_unsealed(&arena, sum.id), affine_bits_unsealed(&arena, expected.id));
+            let bits = |bits: u64| if f64::from_bits(bits).is_nan() { u64::MAX } else { bits };
+            assert_eq!(bits(actual.1), bits(expected.1), "scale {scale}");
+            assert!(
+                actual
+                    .0
+                    .iter()
+                    .map(|t| (t.0, bits(t.1)))
+                    .eq(expected.0.iter().map(|t| (t.0, bits(t.1)))),
+                "scale {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_small_sum_merges_existing_variables_and_rejects_new_ones() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let full = || variables[1..32].iter().fold(1.0 * variables[0], |sum, x| sum + x);
+        let wide = variables[..10].iter().fold(2.0 * variables[0], |sum, x| sum + x);
+
+        let mut sum = full();
+        let root = sum.id;
+        sum -= &wide;
+        sum -= variables[31];
+        assert_eq!(sum.id, root);
+        assert_eq!(
+            affine_bits_unsealed(&arena, root),
+            affine_bits_unsealed(&arena, (&full() + &-&wide + &-variables[31]).id)
+        );
+
+        let mut sum = full();
+        let root = sum.id;
+        let before = affine_bits_unsealed(&arena, root);
+        sum -= variables[0] + variables[32] + variables[33];
+        assert_ne!(sum.id, root);
+        assert_eq!(affine_bits_unsealed(&arena, root), before);
+        assert_eq!(sum.owned, arena.with_ref(|a| matches!(a.get(sum.id), ExprNode::Add(_))));
+
+        let terms = affine_bits_unsealed(&arena, sum.id).0;
+        assert_eq!(terms.iter().filter(|t| t.1 == (-1.0_f64).to_bits()).count(), 2);
+    }
+
+    #[test]
+    fn large_sources_merge_in_place_when_the_result_fits() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let large = |variable: fn(u32) -> u32| {
+            let coeffs = (0..40).map(|i| (VarId(variable(i)), 0.1 + f64::from(i))).collect();
+            let node = ExprNode::Linear { coeffs, constant: 2.5 };
+            Expr::<crate::Affine>::from_id(arena.with_mut(|a| a.push_immutable(node)), &arena)
+        };
+        let (repeated, distinct) = (large(|i| i % 4), large(|i| i));
+
+        let mut sum = variables[1] + variables[7];
+        let root = sum.id;
+        let nodes = arena.with_ref(|a| a.len());
+        sum -= &repeated;
+        sum.add_term(0.5, &repeated).add_term(0.0, &distinct);
+        assert_eq!(sum.id, root);
+        assert_eq!(arena.with_ref(|a| a.len()), nodes);
+
+        let mut expected = variables[1] + variables[7];
+        expected += &-&repeated;
+        expected += &(0.5 * &repeated);
+        assert_eq!(affine_bits_unsealed(&arena, root), affine_bits_unsealed(&arena, expected.id));
+
+        let mut sum = variables[1] + variables[7];
+        let root = sum.id;
+        let before = affine_bits_unsealed(&arena, root);
+        sum -= &distinct;
+        assert_ne!(sum.id, root);
+        assert_eq!(affine_bits_unsealed(&arena, root), before);
+        assert_eq!(affine_bits_unsealed(&arena, sum.id).0.len(), 40);
+    }
+
+    #[test]
+    fn add_term_shares_its_expression_and_counts_merged_variables() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let over = |range: std::ops::Range<usize>| {
+            let first = 1.0 * variables[range.start];
+            variables[range.start + 1..range.end].iter().fold(first, |sum, x| sum + x)
+        };
+
+        let mut term = over(0..30);
+        let shared = term.id;
+        let mut overlapping = over(0..5);
+        let root = overlapping.id;
+        overlapping.add_term(2.0, &term);
+        assert_eq!(overlapping.id, root);
+
+        let mut disjoint = over(35..40);
+        let root = disjoint.id;
+        disjoint.add_term(2.0, &term);
+        assert_ne!(disjoint.id, root);
+
+        let before = affine_bits_unsealed(&arena, shared);
+        term += variables[0];
+        assert_ne!(term.id, shared);
+        assert_eq!(affine_bits_unsealed(&arena, shared), before);
+    }
+
+    #[test]
+    fn scaling_an_owned_root_creates_no_node() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..3).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let (x, y) = (variables[0], variables[1]);
+        let constant = Expr::constant(&arena, 3.0);
+        let pair = x + 2.0 * y;
+
+        let mut e = 2.0 * x + y + 1.0;
+        let mut q = x.square() + x * y + 4.0;
+        let (root, quadratic_root) = (e.id, q.id);
+        let nodes = arena.with_ref(|a| a.len());
+        for _ in 0..3 {
+            e *= 1.5;
+            e.add_term(1.0, variables[2]);
+            e /= 3;
+            e *= &constant;
+            e /= 2.0;
+            e = -e;
+            q *= 2.0;
+            q.add_term(0.5, y).add_term(-1.0, &pair);
+            q /= 4.0;
+            q = -q;
+        }
+        assert_eq!((e.id, q.id), (root, quadratic_root));
+        assert_eq!(arena.with_ref(|a| a.len()), nodes);
+
+        let (mut e2, mut q2) = (2.0 * x + y + 1.0, x.square() + x * y + 4.0);
+        for _ in 0..3 {
+            e2 = &(&e2 * 1.5) + variables[2];
+            e2 = &(&(&e2 / 3) * &constant) / 2.0;
+            e2 = -&e2;
+            q2 = &(&(&q2 * 2.0) + 0.5 * y) - &pair;
+            q2 = -&(&q2 / 4.0);
+        }
+        assert_eq!(affine_bits_unsealed(&arena, root), affine_bits_unsealed(&arena, e2.id));
+
+        let point = &&[2.0, -3.0, 5.0][..];
+        let snapshot = arena.borrow();
+        assert_eq!(
+            evaluate(&snapshot, q.id, point).unwrap(),
+            evaluate(&snapshot, q2.id, point).unwrap()
+        );
+        drop(snapshot);
+
+        let copy = e.clone();
+        e *= 2.0;
+        assert_ne!(e.id, copy.id);
+
+        let mut zero = x + y + 1.0;
+        zero *= 0.0;
+        assert!(!zero.owned);
+        assert!(arena.with_ref(|a| matches!(a.get(zero.id), ExprNode::Const(0.0))));
+    }
+
+    #[test]
+    fn the_first_added_term_creates_one_node() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let pair = 3.0 * variables[1] + variables[2] - 1.5;
+        let shared = variables[1] + 0.5;
+        for left in 0..3 {
+            let make = || match left {
+                0 => Expr::constant(&arena, 0.25).into_dynamic(),
+                1 => variables[1].into_dynamic(),
+                _ => shared.clone().into_dynamic(),
+            };
+            for scale in [2.0, -0.1, 0.0] {
+                let mut sum = make();
+                let nodes = arena.with_ref(|a| a.len());
+                sum.add_term(scale, &pair);
+                assert_eq!(arena.with_ref(|a| a.len()), nodes + 1);
+                let root = sum.id;
+                sum.add_term(scale, variables[3]);
+                assert_eq!(sum.id == root, sum.owned);
+                let mut expected = make();
+                expected += scale * &pair;
+                expected += scale * variables[3];
+                let point = chain_point();
+                assert_eq!(
+                    affine_bits(&arena, sum.id, &point),
+                    affine_bits(&arena, expected.id, &point)
+                );
+            }
+        }
+
+        assert_eq!(affine_bits_unsealed(&arena, shared.id).0.len(), 1);
+    }
+
+    #[test]
+    fn add_term_matches_the_operators_for_quadratic_and_dynamic_sums() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let p = arena.borrow_mut().new_param(2.0);
+        let p = Expr::from_param(&arena, p);
+        let (x, y) = (variables[0], variables[1]);
+        let long = variables.iter().fold(1.0 * x, |sum, x| sum + x);
+        let terms = [
+            x.into_dynamic(),
+            (2.0 * x - y + 3.0).into_dynamic(),
+            (x * y + x).into_dynamic(),
+            long.into_dynamic(),
+            (p * y).into_dynamic(),
+            x.sin().into_dynamic(),
+            Expr::constant(&arena, 4.0).into_dynamic(),
+        ];
+        let point: Vec<_> = (0..40).map(|i| 0.5 + f64::from(i)).collect();
+        let value = |e: &Expr<'_>| evaluate(&arena.borrow(), e.id, &&point[..]).unwrap();
+        for start in &terms {
+            for left in &terms {
+                for right in &terms {
+                    let mut sum = start.clone();
+                    let mut expected = start.clone();
+                    for term in [left, right, left] {
+                        sum.add_term(-0.5, term);
+                        expected += -0.5 * term;
+                    }
+                    assert_eq!(value(&sum), value(&expected));
+                    assert_eq!(sum.__class(), expected.__class());
+                }
+            }
+        }
+
+        let mut cost = x * y;
+        let root = cost.id;
+        let square = y.square();
+        let nodes = arena.with_ref(|a| a.len());
+        for &variable in &variables {
+            cost.add_term(2.0, variable).add_term(-1.0, &square);
+        }
+
+        assert_eq!(cost.id, root);
+        assert_eq!(arena.with_ref(|a| a.len()), nodes);
+
+        let mut total = p + 1.0;
+        total.add_term(2.0, p);
+        assert_eq!(evaluate(&arena.borrow(), total.id, &&point[..]).unwrap(), 7.0);
+    }
+
+    #[test]
+    fn a_rejected_operation_keeps_the_cached_variable() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let other = ExprArenaCell::new(ExprArena::new());
+        let foreign = Expr::from_var(&other, VarId(0));
+        let mut e = Expr::from_var(&arena, VarId(3)).into_dynamic();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e += foreign));
+        assert!(result.is_err());
+        assert_eq!(e.cached_var_id(), Some(VarId(3)));
+    }
+
+    #[test]
+    fn add_term_matches_the_scaled_sum_for_long_symbolic_and_cancelled_operands() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let p = arena.borrow_mut().new_param(2.0);
+        let p = Expr::from_param(&arena, p);
+        let point = chain_point();
+        let long = variables.iter().fold(1.0 * variables[0], |sum, x| sum + x);
+
+        let mut sum = Expr::constant(&arena, 0.0) + 0.0 * variables[0];
+        let mut expected = Expr::constant(&arena, 0.0) + 0.0 * variables[0];
+        for j in 0..100 {
+            let term = chain_term(&variables, j);
+            sum.add_term(-0.75, &term);
+            expected += -0.75 * term;
+        }
+        let root = sum.id;
+        sum.add_term(3.0, &long).add_term(0.5, p).add_term(-1.0, p * variables[2]);
+        assert_eq!(sum.id, root);
+        assert!(sum.owned);
+
+        expected += 3.0 * &long;
+        expected += 0.5 * p;
+        expected += -1.0 * (p * variables[2]);
+        assert_eq!(affine_bits(&arena, sum.id, &point), affine_bits(&arena, expected.id, &point));
+
+        let mut sum = variables[0] + variables[1];
+        let copy = sum.clone();
+        sum.add_term(-1.0, variables[0]).add_term(-1.0, variables[1]);
+        assert_eq!(affine_bits(&arena, copy.id, &point).0.len(), 2);
+        assert_eq!(affine_bits(&arena, sum.id, &point).0, []);
+        assert!(!sum.owned);
+    }
+
+    #[test]
+    fn subtraction_and_add_term_update_roots_inside_a_worker_fork() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..4).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let shared = 3.0 * variables[2] + 1.0;
+        let batch = arena.__begin_batch();
+        let fork = arena.__with_fork(batch.snapshot(), || {
+            let local = 5.0 * variables[3] + 2.0;
+            let mut sum = variables[0] + variables[1];
+            let root = sum.id;
+            let nodes = arena.with_mut(|a| a.len());
+            sum -= &shared;
+            sum -= &local;
+            sum.add_term(2.0, &shared).add_term(2.0, &local);
+            assert_eq!(sum.id, root);
+            assert_eq!(arena.with_mut(|a| a.len()), nodes);
+
+            arena.with_mut(|a| match a.get(root) {
+                ExprNode::Linear { coeffs, constant } => (coeffs.clone(), *constant),
+                _ => panic!("the root must stay affine"),
+            })
+        });
+
+        let expected = vec![(VarId(0), 1.0), (VarId(1), 1.0), (VarId(2), 3.0), (VarId(3), 5.0)];
+        assert_eq!(fork.value, (expected, 3.0));
+    }
+
+    #[test]
+    fn a_long_sum_minus_its_clone_cancels() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        for terms in [5, 40] {
+            let mut sum = variables[1..terms].iter().fold(1.0 * variables[0], |sum, x| sum + x);
+            sum -= sum.clone();
+            let bits = affine_bits(&arena, sum.id, &chain_point());
+            assert!(bits.0.iter().all(|term| term.1 == 0.0_f64.to_bits()));
+            assert_eq!(f64::from_bits(bits.2), 0.0);
+        }
+    }
+
+    #[test]
+    fn scalar_assignment_matches_the_operators_for_each_degree() {
+        fn check<'a, D: Degree<Computed = D>>(make: impl Fn() -> Expr<'a, D>, expected: f64) {
+            let mut e = make();
+            e *= 2.0;
+            e /= 4;
+            e += 1.0;
+            e -= 3;
+            e *= -1;
+            e /= 0.5;
+            let actual = evaluate(&e.arena.borrow(), e.id, &&[3.0][..]).unwrap();
+            let expected = -(expected * 2.0 / 4.0 + 1.0 - 3.0) / 0.5;
+            assert!((actual - expected).abs() < 1e-12);
+        }
+
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        check(|| Expr::constant(&arena, 3.0), 3.0);
+        check(|| 2.0 * x + 1.0, 7.0);
+        check(|| x.square() + x, 12.0);
+        check(|| x.sin(), 3.0_f64.sin());
+        check(|| x.square().into_dynamic(), 9.0);
+
+        let mut e = 2.0 * x + 1.0;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e /= 0.0));
+        assert!(result.is_err());
+        assert_eq!(evaluate(&arena.borrow(), e.id, &&[3.0][..]).unwrap(), 7.0);
+    }
+
+    #[test]
+    fn rejected_compound_assignment_keeps_the_left_operand_and_its_ownership() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let other = ExprArenaCell::new(ExprArena::new());
+        let variables: Vec<_> = (0..40).map(|i| Expr::from_var(&arena, VarId(i))).collect();
+        let foreign = Expr::from_var(&other, VarId(0));
+        for terms in [2, 40] {
+            let mut e = variables[1..terms].iter().fold(1.0 * variables[0], |sum, x| sum + x);
+            let root = e.id;
+            let before = affine_bits_unsealed(&arena, root);
+            for operation in 0..3 {
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match operation {
+                        0 => e += foreign,
+                        1 => e -= foreign,
+                        _ => drop(e.add_term(2.0, foreign)),
+                    }));
+                assert!(result.is_err());
+                assert_eq!(affine_bits_unsealed(&arena, e.id), before);
+            }
+
+            e += variables[0];
+            e -= variables[0];
+            assert_eq!(e.id, root);
+            assert_eq!(affine_bits_unsealed(&arena, root).0, before.0);
+        }
+    }
+
+    #[test]
+    fn a_panic_during_construction_releases_the_left_operand() {
+        let arena = ExprArenaCell::new(ExprArena::new());
+        let x = Expr::from_var(&arena, VarId(0));
+        let mut e = 2.0 * x + 1.0;
+        let root = e.id;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lhs = e.take_operand();
+            e = build_unary(Operand::owned(lhs), |_, _| panic!("construction failed"));
+        }));
+        assert!(result.is_err());
+
+        e += x;
+        assert_ne!(e.id, root);
+        assert_eq!(evaluate(&arena.borrow(), root, &&[3.0][..]).unwrap(), 7.0);
+        assert_eq!(evaluate(&arena.borrow(), e.id, &&[3.0][..]).unwrap(), 10.0);
     }
 }

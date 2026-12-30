@@ -202,6 +202,55 @@ impl<'a> NormalizedLinearMut<'a> {
         Some(())
     }
 
+    /// Add `scale * source` on the right.
+    ///  Returns `None` without changing the root if they cannot be merged.
+    pub(crate) fn accumulate_scaled(self, source: &ExprNode, scale: f64) -> Option<()> {
+        // `e - nan` gives a NaN of the same sign for a scalar and an expression.
+        #[expect(clippy::float_cmp, reason = "only the exact subtraction scale negates")]
+        let negate = scale == -1.0;
+        let scaled = |value: f64| if negate { -value } else { value * scale };
+        let single;
+        let (source_coeffs, source_constant) = match source {
+            ExprNode::Var(var) => {
+                single = [(*var, 1.0)];
+                (&single[..], 0.0)
+            }
+            _ => leaf_terms(source)?,
+        };
+        let terms = source_coeffs
+            .iter()
+            .map(|&(var, coefficient)| (var, scaled(coefficient)))
+            .filter(|&(_, coefficient)| coefficient != 0.0);
+
+        let destination = self.node;
+        let ExprNode::Linear { coeffs, constant } = destination else { return None };
+        if coeffs.len() + source_coeffs.len() > MAX_EAGER_COEFFICIENTS {
+            let mut staged = SmallLinear::new();
+            staged.coeffs.extend_from_slice(coeffs);
+            for (var, coefficient) in terms {
+                if !staged.add(var, coefficient) {
+                    return None;
+                }
+            }
+            staged.constant = *constant + scaled(source_constant);
+            staged.write_into(Self { node: destination });
+            return Some(());
+        }
+
+        for (var, coefficient) in terms {
+            if let Some((_, value)) = coeffs.iter_mut().find(|(existing, _)| *existing == var) {
+                *value += coefficient;
+            } else {
+                coeffs.push((var, coefficient));
+            }
+        }
+
+        *constant += scaled(source_constant);
+        finish_linear_accumulation(destination);
+
+        Some(())
+    }
+
     /// The arena handles this case separately so all other merges use disjoint borrows.
     pub(crate) fn double(self) -> Option<()> {
         let destination = self.node;
@@ -222,6 +271,67 @@ impl<'a> NormalizedLinearMut<'a> {
 pub(crate) fn accumulate_constant_in_place(node: &mut ExprNode, value: f64) -> Option<bool> {
     NormalizedLinearMut::from_owned_root(&mut *node)?.accumulate(&ExprNode::Const(value), true)?;
     Some(matches!(node, ExprNode::Linear { .. }))
+}
+
+/// Scale an owned affine root, returning whether it remains `Linear`.
+pub(crate) fn scale_in_place(node: &mut ExprNode, scale: f64) -> Option<bool> {
+    let NormalizedLinearMut { node } = NormalizedLinearMut::from_owned_root(node)?;
+    let ExprNode::Linear { coeffs, constant } = &mut *node else { return None };
+    for (_, coefficient) in coeffs {
+        *coefficient *= scale;
+    }
+    *constant *= scale;
+    finish_linear_accumulation(node);
+
+    Some(matches!(node, ExprNode::Linear { .. }))
+}
+
+/// Coefficients and constant of a constant or `Linear` node.
+fn leaf_terms(node: &ExprNode) -> Option<(&[(VarId, f64)], f64)> {
+    match node {
+        ExprNode::Const(value) => Some((&[], *value)),
+        ExprNode::Linear { coeffs, constant } => Some((coeffs, *constant)),
+        _ => None,
+    }
+}
+
+/// Build `lhs + scale * rhs` as one owned root.
+/// Returns `None` if an operand is not a numeric leaf
+/// or the result has too many variables.
+pub(crate) fn add_scaled_leaves(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    lhs: ExprId,
+    rhs: ExprId,
+    scale: f64,
+) -> Option<ExprId> {
+    let left = arena.get(lhs);
+    if !numeric_leaf(left) {
+        return None;
+    }
+
+    let single;
+    let (coeffs, constant) = match arena.get(rhs) {
+        ExprNode::Var(var) => {
+            single = [(*var, 1.0)];
+            (&single[..], 0.0)
+        }
+        right => leaf_terms(right)?,
+    };
+
+    let mut sum = SmallLinear::new();
+    if !sum.operand(arena, left) {
+        return None;
+    }
+
+    for &(var, coefficient) in coeffs {
+        let coefficient = coefficient * scale;
+        if coefficient != 0.0 && !sum.add(var, coefficient) {
+            return None;
+        }
+    }
+    sum.constant += constant * scale;
+
+    Some(sum.push(arena).id)
 }
 
 /// Merge a small left operand while preserving the right buffer's allocation.
@@ -1378,6 +1488,15 @@ fn small_scalar(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
         ExprNode::Const(_) | ExprNode::Param(_) => true,
         ExprNode::Var(_) => false,
         ExprNode::Linear { coeffs, .. } => coeffs.is_empty(),
+        ExprNode::Add(children)
+            if children.iter().take(2).any(|child| match arena.get(*child) {
+                ExprNode::Var(_) => true,
+                ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
+                _ => false,
+            }) =>
+        {
+            false
+        }
         _ => crate::classify::is_constant_access(arena, id),
     }
 }
@@ -1388,17 +1507,97 @@ fn scalar_leaf(node: &ExprNode) -> bool {
 
 /// Compact only numeric affine operands, keeping parameters symbolic.
 pub(crate) fn compact_numeric_into(arena: &mut (impl ArenaAccess + ?Sized), id: ExprId) -> ExprId {
-    if matches!(
-        arena.get(id),
-        ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Var(_) | ExprNode::Linear { .. }
-    ) {
-        return id;
+    let compacted = match arena.get(id) {
+        ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Var(_) | ExprNode::Linear { .. } => {
+            return id;
+        }
+        ExprNode::Add(_) => {
+            if let Some(compacted) = arena.compacted(id) {
+                return compacted;
+            }
+            compact_leaf_sum(arena, id)
+        }
+        _ => None,
+    };
+    let compacted = if let Some(compacted) = compacted {
+        compacted
+    } else {
+        if crate::classify::classify_access(arena, id) != crate::ExprClass::Linear {
+            return id;
+        }
+        if let Some(compacted) = arena.compacted(id) {
+            return compacted;
+        }
+        compact_affine_into(arena, id)
+    };
+
+    if !arena.reusable_root(id) {
+        arena.remember_compacted(id, compacted);
     }
-    // A cached structural degree of a growing product makes this rejection
-    // bounded.
-    if crate::classify::classify_access(arena, id) != crate::ExprClass::Linear {
-        return id;
+
+    compacted
+}
+
+/// Classification of a sum of leaves with variables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafSum {
+    /// No parameter.
+    Numeric,
+    /// Has a parameter, and some variable remains.
+    Symbolic,
+    /// Has a parameter, and all variables may cancel.
+    MayCancel,
+}
+
+/// Classify a sum of leaves.
+/// Returns `None` if it has another child or no variable.
+pub(crate) fn leaf_sum(arena: &(impl ArenaAccess + ?Sized), sum: ExprId) -> Option<LeafSum> {
+    let ExprNode::Add(children) = arena.get(sum) else { return None };
+    let mut parameter = false;
+    let mut support = SupportBound::default();
+    for &child in children {
+        match arena.get(child) {
+            ExprNode::Const(_) => {}
+            ExprNode::Param(_) => parameter = true,
+            ExprNode::Var(_) => support.add(1),
+            ExprNode::Linear { coeffs, .. } => support.add(coeffs.len()),
+            _ => return None,
+        }
     }
+
+    if support.entries == 0 {
+        return None;
+    }
+
+    if !parameter {
+        return Some(LeafSum::Numeric);
+    }
+
+    if !support.may_cancel() {
+        return Some(LeafSum::Symbolic);
+    }
+
+    let mut probe = SignProbe::default();
+    let opposed = children.iter().any(|&child| probe.add_leaf(arena.get(child), false));
+
+    Some(if opposed || probe.undecided() { LeafSum::MayCancel } else { LeafSum::Symbolic })
+}
+
+/// Compact a sum of leaves in one pass.
+fn compact_leaf_sum(arena: &mut (impl ArenaAccess + ?Sized), id: ExprId) -> Option<ExprId> {
+    let sum = arena.leaf_sum(id)?;
+    arena.cache_degree(id, crate::classify::Degree::One);
+    Some(match sum {
+        LeafSum::Numeric => {
+            let terms = as_linear(arena, id, false)?.into_owned();
+            push_linear(arena, terms)
+        }
+        LeafSum::Symbolic => id,
+        LeafSum::MayCancel => collapse_sum(arena, id, id).unwrap_or(id),
+    })
+}
+
+fn compact_affine_into(arena: &mut (impl ArenaAccess + ?Sized), id: ExprId) -> ExprId {
     let parameter_child = match arena.get(id) {
         ExprNode::Add(children) | ExprNode::Mul(children) => {
             children.iter().any(|child| matches!(arena.get(*child), ExprNode::Param(_)))
@@ -1407,14 +1606,316 @@ pub(crate) fn compact_numeric_into(arena: &mut (impl ArenaAccess + ?Sized), id: 
         _ => false,
     };
     // A direct parameter makes numeric extraction certain to fail.
-    if parameter_child && let Some(replacement) = compact_parameter_parent(arena, id) {
-        return replacement;
-    }
     if !parameter_child && let Some(terms) = as_linear(arena, id, false) {
         let terms = terms.into_owned();
         return push_linear(arena, terms);
     }
+    if let Some(constant) = collapse_cancelled(arena, id) {
+        return constant;
+    }
+    if parameter_child && let Some(replacement) = compact_parameter_parent(arena, id) {
+        return replacement;
+    }
     compact_symbolic_numeric_children(arena, id)
+}
+
+/// Whether a node's coefficients can be read without a traversal.
+fn numeric_leaf(node: &ExprNode) -> bool {
+    matches!(node, ExprNode::Const(_) | ExprNode::Var(_) | ExprNode::Linear { .. })
+}
+
+/// The operand and factor of a negation or of a product with one number, which
+/// must not be zero or NaN.
+fn scaled_operand(arena: &(impl ArenaAccess + ?Sized), node: &ExprNode) -> Option<(ExprId, f64)> {
+    let factors = match node {
+        ExprNode::Unary(UnaryOp::Neg, child) => return Some((*child, -1.0)),
+        ExprNode::Mul(factors) => factors,
+        _ => return None,
+    };
+    let &[left, right] = factors.as_slice() else { return None };
+    let factor = |id| match arena.get(id) {
+        ExprNode::Const(value) if *value != 0.0 && !value.is_nan() => Some(*value),
+        _ => None,
+    };
+
+    factor(right).map(|value| (left, value)).or_else(|| factor(left).map(|value| (right, value)))
+}
+
+/// Skip the numeric factors above a node, returning whether they negate it.
+fn strip_factors(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> (ExprId, bool) {
+    let mut negated = false;
+    while let Some((operand, factor)) = scaled_operand(arena, arena.get(id)) {
+        id = operand;
+        negated ^= factor < 0.0;
+    }
+
+    (id, negated)
+}
+
+/// Rebuild a sum without its variables if all their coefficients cancel, looking
+/// through nested, negated and scaled sums.
+/// Returns `None` if a variable remains.
+fn collapse_cancelled(arena: &mut (impl ArenaAccess + ?Sized), root: ExprId) -> Option<ExprId> {
+    let (sum, _) = strip_factors(arena, root);
+    if may_cancel(arena, sum) { collapse_sum(arena, root, sum) } else { None }
+}
+
+/// [`collapse_cancelled`] for the `sum` under the numeric factors of `root`.
+fn collapse_sum(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    root: ExprId,
+    sum: ExprId,
+) -> Option<ExprId> {
+    if folded_linear(arena, sum, true)?.coeffs.iter().any(|&(_, c)| c != 0.0) {
+        return None;
+    }
+
+    Some(constant_part(arena, root))
+}
+
+/// Counts the coefficients in the terms of a sum.
+#[derive(Default)]
+struct SupportBound {
+    entries: usize,
+    widest: usize,
+}
+
+impl SupportBound {
+    #[inline]
+    fn add(&mut self, entries: usize) {
+        self.entries += entries;
+        self.widest = self.widest.max(entries);
+    }
+
+    /// Each variable of the widest term must appear in another one to cancel.
+    fn may_cancel(&self) -> bool {
+        self.entries != 0 && self.widest <= self.entries - self.widest
+    }
+}
+
+/// Signs of the coefficients of one variable, which cannot cancel if all agree.
+#[derive(Default)]
+struct SignProbe {
+    variable: Option<VarId>,
+    positive: bool,
+    negative: bool,
+}
+
+impl SignProbe {
+    /// Add the terms of a leaf, returning whether both signs have appeared.
+    #[inline]
+    fn add_leaf(&mut self, node: &ExprNode, negated: bool) -> bool {
+        match node {
+            ExprNode::Var(var) => self.add(&[(*var, 1.0)], negated),
+            ExprNode::Linear { coeffs, .. } => self.add(coeffs, negated),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn add(&mut self, coeffs: &[(VarId, f64)], negated: bool) -> bool {
+        let Some(&(first, _)) = coeffs.first() else { return false };
+        let variable = *self.variable.get_or_insert(first);
+        #[expect(
+            clippy::needless_bitwise_bool,
+            reason = "most terms lack the variable, and a branchless scan is faster on wide ones"
+        )]
+        let found = coeffs.iter().fold(false, |found, &(var, _)| found | (var == variable));
+        if found {
+            for &(_, coefficient) in coeffs.iter().filter(|(var, _)| *var == variable) {
+                self.positive |= if negated { coefficient < 0.0 } else { coefficient > 0.0 };
+                self.negative |= if negated { coefficient > 0.0 } else { coefficient < 0.0 };
+            }
+        }
+
+        self.positive && self.negative
+    }
+
+    /// Whether the variable may still cancel.
+    fn undecided(&self) -> bool {
+        self.positive == self.negative
+    }
+}
+
+/// Cheaply check whether all variables of a sum may cancel.
+fn may_cancel(arena: &(impl ArenaAccess + ?Sized), sum: ExprId) -> bool {
+    let ExprNode::Add(children) = arena.get(sum) else { return false };
+    let mut support = SupportBound::default();
+    let mut extracted = Vec::new();
+    let mut visited = FxHashSet::default();
+    let mut sums = SmallVec::<[(&[ExprId], bool); 4]>::new();
+    sums.push((children, false));
+
+    let mut next = 0;
+    while let Some(&(children, sum_negated)) = sums.get(next) {
+        next += 1;
+        for &child in children {
+            let (id, negated) = strip_factors(arena, child);
+            let negated = negated != sum_negated;
+            match arena.get(id) {
+                ExprNode::Const(_) | ExprNode::Param(_) => {}
+                ExprNode::Var(_) => support.add(1),
+                ExprNode::Linear { coeffs, .. } => support.add(coeffs.len()),
+                ExprNode::Add(children) => {
+                    if visited.insert((id, negated)) {
+                        sums.push((children, negated));
+                    }
+                }
+                node => {
+                    if crate::classify::is_constant_access(arena, id) {
+                        continue;
+                    }
+                    if let ExprNode::Mul(factors) = node
+                        && factors.iter().any(|f| matches!(arena.get(*f), ExprNode::Param(_)))
+                    {
+                        return false;
+                    }
+                    let Some(terms) = as_linear(arena, id, false) else { return false };
+                    support.add(terms.coeffs.len());
+                    extracted.push((terms, negated));
+                }
+            }
+        }
+    }
+
+    if !support.may_cancel() {
+        return false;
+    }
+
+    let mut probe = SignProbe::default();
+    for (children, sum_negated) in sums {
+        for &child in children {
+            let (id, negated) = strip_factors(arena, child);
+            if probe.add_leaf(arena.get(id), negated != sum_negated) {
+                return true;
+            }
+        }
+    }
+
+    extracted.iter().any(|(terms, negated)| probe.add(&terms.coeffs, *negated)) || probe.undecided()
+}
+
+/// What remains of an affine sum without its variables.
+#[derive(Clone, Copy)]
+enum ConstantPart {
+    Number(f64),
+    Symbolic(ExprId),
+}
+
+/// Copy the sum at `root` without its variables, keeping the order and grouping
+/// of the other terms so that it rounds the same.
+fn constant_part(arena: &mut (impl ArenaAccess + ?Sized), root: ExprId) -> ExprId {
+    let mut parts = FxHashMap::<ExprId, ConstantPart>::default();
+    let mut pending = vec![(root, false)];
+    while let Some((id, finish)) = pending.pop() {
+        if parts.contains_key(&id) {
+            continue;
+        }
+
+        let node = arena.get(id);
+        let scaled = scaled_operand(arena, node);
+        let children = match (node, &scaled) {
+            (ExprNode::Add(children), _) => children.as_slice(),
+            (_, Some((operand, _))) => std::slice::from_ref(operand),
+            _ => unreachable!("only sums and scaled operands are pending"),
+        };
+        if !finish {
+            pending.push((id, true));
+            for &child in children {
+                let node = arena.get(child);
+                if matches!(node, ExprNode::Add(_)) || scaled_operand(arena, node).is_some() {
+                    pending.push((child, false));
+                }
+            }
+
+            continue;
+        }
+
+        let part = if let Some((operand, factor)) = scaled {
+            match part_of(arena, &parts, operand) {
+                ConstantPart::Number(value) => ConstantPart::Number(value * factor),
+                ConstantPart::Symbolic(part) if part == operand => ConstantPart::Symbolic(id),
+                ConstantPart::Symbolic(part) => {
+                    let mut node = node.clone();
+                    match &mut node {
+                        ExprNode::Unary(_, child) => *child = part,
+                        ExprNode::Mul(factors) => {
+                            let position = factors.iter().position(|&child| child == operand);
+                            factors[position.expect("the operand is a factor")] = part;
+                        }
+                        _ => unreachable!("only negations and products scale an operand"),
+                    }
+                    ConstantPart::Symbolic(arena.push(node))
+                }
+            }
+        } else {
+            let children = Children::from_slice(children);
+            add_constant_parts(arena, id, &children, &parts)
+        };
+
+        parts.insert(id, part);
+    }
+
+    match parts[&root] {
+        ConstantPart::Number(value) => arena.constant(value),
+        ConstantPart::Symbolic(id) => id,
+    }
+}
+
+/// The constant part of a leaf or of an already visited term.
+fn part_of(
+    arena: &(impl ArenaAccess + ?Sized),
+    parts: &FxHashMap<ExprId, ConstantPart>,
+    id: ExprId,
+) -> ConstantPart {
+    match arena.get(id) {
+        ExprNode::Const(value) | ExprNode::Linear { constant: value, .. } => {
+            return ConstantPart::Number(*value);
+        }
+        ExprNode::Var(_) => return ConstantPart::Number(0.0),
+        ExprNode::Param(_) => return ConstantPart::Symbolic(id),
+        _ => {}
+    }
+    if let Some(part) = parts.get(&id) {
+        return *part;
+    }
+
+    if crate::classify::is_constant_access(arena, id) {
+        return ConstantPart::Symbolic(id);
+    }
+
+    let terms = as_linear(arena, id, false).expect("the sum was extracted before");
+
+    ConstantPart::Number(terms.constant)
+}
+
+fn add_constant_parts(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    sum: ExprId,
+    terms: &[ExprId],
+    parts: &FxHashMap<ExprId, ConstantPart>,
+) -> ConstantPart {
+    let mut prefix = 0.0;
+    let mut children = Children::new();
+    for &term in terms {
+        match part_of(arena, parts, term) {
+            ConstantPart::Number(value) if children.is_empty() => prefix += value,
+            ConstantPart::Number(0.0) => {}
+            ConstantPart::Number(value) => children.push(arena.constant(value)),
+            ConstantPart::Symbolic(id) => {
+                if children.is_empty() {
+                    children.push(arena.constant(prefix));
+                }
+                children.push(id);
+            }
+        }
+    }
+
+    match children.as_slice() {
+        [] => ConstantPart::Number(prefix),
+        [_, symbolic @ ..] if symbolic == terms => ConstantPart::Symbolic(sum),
+        _ => ConstantPart::Symbolic(arena.push(ExprNode::Add(children))),
+    }
 }
 
 /// When parameters and numeric children under one parent, extract each numeric
@@ -1461,6 +1962,26 @@ fn compact_parameter_parent(arena: &mut (impl ArenaAccess + ?Sized), id: ExprId)
     Some(arena.push(node))
 }
 
+/// Replace the factors whose variables cancel, caching results in `collapsed`.
+/// Returns whether any factor changed.
+fn collapse_factors(
+    arena: &mut (impl ArenaAccess + ?Sized),
+    factors: &mut Children,
+    collapsed: &mut FxHashMap<ExprId, Option<ExprId>>,
+) -> bool {
+    let mut changed = false;
+    for factor in factors {
+        let constant =
+            *collapsed.entry(*factor).or_insert_with(|| collapse_cancelled(arena, *factor));
+        if let Some(constant) = constant {
+            *factor = constant;
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 /// Rewrite maximal numeric regions under a symbolic affine root. Parameters
 /// are never evaluated, and shared regions are compacted at most once. Numeric
 /// prefixes stay deferred until a symbolic parent needs their normalized form.
@@ -1503,6 +2024,7 @@ fn compact_symbolic_numeric_children(
     // Only rewrite the symbolic spine.
     // Maximal numeric regions are extracted directly.
     let mut rewritten = FxHashMap::<ExprId, ExprId>::default();
+    let mut collapsed = FxHashMap::<ExprId, Option<ExprId>>::default();
     pending.push((root, false));
     while let Some((id, finish)) = pending.pop() {
         if rewritten.contains_key(&id) {
@@ -1536,6 +2058,7 @@ fn compact_symbolic_numeric_children(
             continue;
         }
         let mut node = arena.get(id).clone();
+        let scales = scaled_operand(arena, &node).is_some();
         let mut changed = false;
         let mut rewrite_child = |child: &mut ExprId| {
             let replacement = rewritten[child];
@@ -1543,9 +2066,11 @@ fn compact_symbolic_numeric_children(
             *child = replacement;
         };
         match &mut node {
-            ExprNode::Add(children) | ExprNode::Mul(children) => {
-                for child in children {
-                    rewrite_child(child);
+            ExprNode::Add(children) => children.iter_mut().for_each(rewrite_child),
+            ExprNode::Mul(children) => {
+                children.iter_mut().for_each(&mut rewrite_child);
+                if !scales {
+                    changed |= collapse_factors(arena, children, &mut collapsed);
                 }
             }
             ExprNode::Unary(UnaryOp::Neg, child) => rewrite_child(child),
@@ -1558,7 +2083,12 @@ fn compact_symbolic_numeric_children(
         let replacement = if changed { arena.push(node) } else { id };
         rewritten.insert(id, replacement);
     }
-    rewritten[&root]
+    let root = rewritten[&root];
+    if collapsed.values().any(Option::is_some) {
+        return collapse_cancelled(arena, root).unwrap_or(root);
+    }
+
+    root
 }
 
 pub(crate) fn pow_into(

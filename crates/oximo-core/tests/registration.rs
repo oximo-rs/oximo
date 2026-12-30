@@ -271,7 +271,7 @@ fn sums_grow_in_place_beside_other_model_calls() {
                 }
             }
 
-            sum = sum + 3.0 * x[i];
+            sum += 3.0 * x[i];
         }
 
         objective!(model, Min, sum);

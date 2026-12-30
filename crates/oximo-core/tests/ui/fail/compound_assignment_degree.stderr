@@ -1,0 +1,7 @@
+error[E0271]: type mismatch resolving `<Affine as AddDegree<Quadratic>>::Output == Affine`
+ --> tests/ui/fail/compound_assignment_degree.rs:7:12
+  |
+7 |     affine += x * x;
+  |            ^^ expected `Affine`, found `Quadratic`
+  |
+  = note: required for `Expr<'_, oximo_core::Affine>` to implement `AddAssign<Expr<'_, oximo_core::Quadratic>>`
