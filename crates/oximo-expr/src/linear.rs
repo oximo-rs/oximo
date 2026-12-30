@@ -846,6 +846,22 @@ impl<A: ArenaAccess + ?Sized> LinearFolder<'_, '_, A> {
             .filter(|value| value.is_finite())
             .map(|value| LinearTerms::borrowed(&[], value))
     }
+
+    /// [`scale_extracted`], recording an overflow in the magnitude bound since
+    /// another grouping of a nested sum may avoid it.
+    fn scale(
+        &self,
+        terms: LinearTerms<'_>,
+        scalar: f64,
+        apply: impl Fn(f64) -> f64,
+    ) -> Option<LinearTerms<'static>> {
+        let scaled = scale_extracted(terms, scalar, self.resolve_params, apply);
+        if scaled.is_none() {
+            self.sum_magnitude.set(f64::INFINITY);
+        }
+
+        scaled
+    }
 }
 
 impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A> {
@@ -1011,7 +1027,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 Break(value.take().and_then(|t| {
                     if !*negate {
                         let scalar = *scalar;
-                        return scale_extracted(t, scalar, self.resolve_params, |c| c * scalar);
+                        return self.scale(t, scalar, |c| c * scalar);
                     }
                     let mut coeffs = t.coeffs.into_owned();
                     for (_, c) in &mut coeffs {
@@ -1025,9 +1041,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                     return Continue(child);
                 }
                 let divisor = *divisor;
-                Break(value.take().and_then(|terms| {
-                    scale_extracted(terms, divisor, self.resolve_params, |c| c / divisor)
-                }))
+                Break(value.take().and_then(|terms| self.scale(terms, divisor, |c| c / divisor)))
             }
             LinearState::Product { rest, value } => {
                 if value.is_some()
@@ -1059,7 +1073,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
             LinearState::Product { value: slot, .. } => {
                 *slot = slot.take().and_then(|left| {
                     let (terms, scalar) = split_scalar(left, value)?;
-                    scale_extracted(terms, scalar, self.resolve_params, |c| c * scalar)
+                    self.scale(terms, scalar, |c| c * scalar)
                 });
             }
         }
@@ -1205,11 +1219,12 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
             sum_magnitude: &sum_magnitude,
             constants,
         },
-    )?;
+    );
     if flatten_sums.get() == Some(true)
         && (!sum_magnitude.get().is_finite()
-            || !value.constant.is_finite()
-            || value.coeffs.iter().any(|(_, c)| !c.is_finite()))
+            || value.as_ref().is_some_and(|terms| {
+                !terms.constant.is_finite() || terms.coeffs.iter().any(|(_, c)| !c.is_finite())
+            }))
         && crate::fold::finite_inputs(arena, id, resolve_params)
     {
         // Preserve original grouping on either side of an overflow.
@@ -1224,9 +1239,10 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
                 constants,
             },
-        )?;
+        );
     }
-    Some(value)
+
+    value
 }
 
 /// Materialize linear terms into a fresh `Linear` node in the arena.
@@ -2377,15 +2393,16 @@ pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, V
         if affine[&cur] {
             // Consume a maximal affine subtree as one term.
             // Extraction's fold memoizes its shared descendants.
-            let t = extracted.entry(cur).or_insert_with(|| {
-                as_linear_with(arena, cur, true, &constants)
-                    .expect("classified additive affine region")
-            });
-            for &(v, c) in t.coeffs.iter() {
-                lin.add(v, c * sign);
+            let terms = extracted
+                .entry(cur)
+                .or_insert_with(|| as_linear_with(arena, cur, true, &constants));
+            if let Some(t) = terms {
+                for &(v, c) in t.coeffs.iter() {
+                    lin.add(v, c * sign);
+                }
+                constant += t.constant * sign;
+                continue;
             }
-            constant += t.constant * sign;
-            continue;
         }
         match arena.get(cur) {
             ExprNode::Add(children) => {
@@ -3105,6 +3122,56 @@ mod tests {
                     "{lhs:?} + {rhs:?}"
                 );
             }
+        }
+    }
+
+    fn grouped_overflow(arena: &mut ExprArena, nested: bool, zeros: usize) -> ExprId {
+        let mut term =
+            |c| arena.push(ExprNode::Linear { coeffs: vec![(VarId(0), c)], constant: 0.0 });
+        let (small, large, negative) = (term(2.0), term(1e200), term(-1e200));
+        let (first, inner) =
+            if nested { (small, [large, negative]) } else { (large, [negative, small]) };
+
+        let mut children = vec![arena.constant(0.0); zeros];
+        children.push(first);
+        children.push(arena.push(ExprNode::Add(inner.into_iter().collect())));
+        let sum = sum_of(arena, children);
+        let scale = arena.constant(1e308);
+        arena.push(ExprNode::Mul(smallvec![scale, sum]))
+    }
+
+    #[test]
+    fn overflow_in_a_flattened_sum_retries_the_original_grouping() {
+        let mut arena = ExprArena::new();
+        let term = grouped_overflow(&mut arena, false, 0);
+        let mut children: Vec<_> = (1..70).map(|i| arena.var(VarId(i))).collect();
+        children.push(term);
+        let root = sum_of(&mut arena, children);
+
+        let terms = extract_linear(&arena, root).unwrap();
+        let mut expected: Vec<_> = (1..70).map(|i| (VarId(i), 1.0)).collect();
+        expected.push((VarId(0), 0.0));
+        assert_eq!(terms.coeffs, expected);
+
+        let (split, residual) = split_linear(&arena, root);
+        assert_eq!(terms_bits(&split), terms_bits(&terms));
+        assert_eq!(residual, Vec::<SignedExpr>::new());
+    }
+
+    #[test]
+    fn split_linear_accepts_parts_that_need_different_groupings() {
+        let mut arena = ExprArena::new();
+        let grouped = grouped_overflow(&mut arena, false, 0);
+        let flat = grouped_overflow(&mut arena, true, 70);
+        let y = arena.var(VarId(1));
+        let sum = sum_of(&mut arena, vec![grouped, flat, y]);
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, sum));
+
+        assert!(extract_linear(&arena, sum).is_none());
+        for (root, coefficient) in [(sum, 1.0), (negated, -1.0)] {
+            let (terms, residual) = split_linear(&arena, root);
+            assert_eq!(terms.coeffs.as_ref(), &[(VarId(1), coefficient)]);
+            assert_eq!(residual, Vec::<SignedExpr>::new());
         }
     }
 
