@@ -1887,9 +1887,11 @@ mod tests {
         param!(model, p = 0.0);
         let body = x.exp() * p.tan() + x.pow(p.exp() * 3.0) - (p.cos() + x).log();
         constraint!(model, row, body <= 5.0);
+        constraint!(model, powers, x.powf(-1e-17) + x.powf(1e-17) * x.exp() <= 5.0);
         objective!(model, Min, x);
         let output = render(&model);
         assert!(output.contains("(exp(x0) * 0)"), "{output}");
+        assert!(output.contains("((x0 ^ (-0.00000000000000001)) + (1 * exp(x0)))"), "{output}");
         assert!(output.contains("(x0 ^ 3)"), "{output}");
         assert!(output.contains("log((1 + x0))"), "{output}");
     }

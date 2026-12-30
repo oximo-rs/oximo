@@ -131,6 +131,11 @@ fn near(arena: &(impl ArenaAccess + ?Sized), node: &ExprNode) -> Option<bool> {
     None
 }
 
+/// Whether polynomial extraction rounds the exponent `e` to zero.
+fn is_zero_exponent(e: f64) -> bool {
+    (0.0..f64::EPSILON).contains(&e)
+}
+
 /// Whether a leaf or a special power is constant, and `None` for other operators.
 fn decided(arena: &(impl ArenaAccess + ?Sized), node: &ExprNode) -> Option<bool> {
     match node {
@@ -140,7 +145,7 @@ fn decided(arena: &(impl ArenaAccess + ?Sized), node: &ExprNode) -> Option<bool>
         ExprNode::Quadratic(q) => Some(q.linear().is_empty() && q.quadratic().is_empty()),
         ExprNode::Pow(_, exponent) => match arena.get(*exponent) {
             ExprNode::Const(e) if !e.is_finite() => Some(false),
-            ExprNode::Const(e) if e.abs() < f64::EPSILON => Some(true),
+            ExprNode::Const(e) if is_zero_exponent(*e) => Some(true),
             _ => None,
         },
         _ => None,
@@ -282,7 +287,7 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
                 let constant = q.linear().is_empty() && q.quadratic().is_empty();
                 return Break(constant.then(|| q.constant()));
             }
-            ExprNode::Pow(_, exponent) if matches!(self.arena.get(*exponent), ExprNode::Const(e) if e.abs() < f64::EPSILON) =>
+            ExprNode::Pow(_, exponent) if matches!(self.arena.get(*exponent), ExprNode::Const(e) if is_zero_exponent(*e)) =>
             {
                 return Break(Some(1.0));
             }
@@ -612,5 +617,35 @@ mod tests {
             let single = arena.push(ExprNode::Mul(smallvec![exp, x]));
             assert_eq!(extract_linear(&arena, single).unwrap().coeffs[0].1, value.exp());
         }
+    }
+
+    #[test]
+    fn only_nonnegative_exponents_round_to_the_zero_power() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let parameter = arena.new_param(0.0);
+        let p = arena.param(parameter);
+
+        for exponent in [0.0, -0.0, 1e-17] {
+            let exponent = arena.constant(exponent);
+            let power = arena.push(ExprNode::Pow(x, exponent));
+            assert_eq!(classify(&arena, power), ExprClass::Linear);
+            assert_eq!(constant_value(&arena, power), Some(1.0));
+            assert_eq!(extract_linear(&arena, power).unwrap().constant, 1.0);
+            assert_eq!(extract_quadratic(&arena, power).unwrap().constant(), 1.0);
+        }
+
+        let exponent = arena.constant(-1e-17);
+        let power = arena.push(ExprNode::Pow(x, exponent));
+        assert_eq!(classify(&arena, power), ExprClass::Nonlinear);
+        assert_eq!(constant_value(&arena, power), None);
+        assert!(extract_linear(&arena, power).is_none());
+        assert!(extract_quadratic(&arena, power).is_none());
+
+        let power = arena.push(ExprNode::Pow(p, exponent));
+        assert_eq!(classify(&arena, power), ExprClass::Linear);
+        assert_eq!(constant_value(&arena, power), Some(f64::INFINITY));
+        assert!(extract_linear(&arena, power).is_none());
+        assert!(extract_quadratic(&arena, power).is_none());
     }
 }
