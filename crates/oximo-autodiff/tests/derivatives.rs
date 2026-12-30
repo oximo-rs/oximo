@@ -474,7 +474,7 @@ fn separable_hessian_is_sparse_and_compressed() {
     // sum sin(x_i) + x0*x1, true Hessian is diagonal plus one cross entry.
     let mut obj: Expr<'_> = (xs[0] * xs[1]).into();
     for x in &xs {
-        obj = obj + x.sin();
+        obj += x.sin();
     }
     objective!(m, Min, obj);
 
