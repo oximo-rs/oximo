@@ -1903,7 +1903,7 @@ fn add_constant_parts(
             ConstantPart::Number(0.0) => {}
             ConstantPart::Number(value) => children.push(arena.constant(value)),
             ConstantPart::Symbolic(id) => {
-                if children.is_empty() && prefix != 0.0 {
+                if children.is_empty() {
                     children.push(arena.constant(prefix));
                 }
                 children.push(id);
@@ -1913,8 +1913,7 @@ fn add_constant_parts(
 
     match children.as_slice() {
         [] => ConstantPart::Number(prefix),
-        [child] => ConstantPart::Symbolic(*child),
-        children if children == terms => ConstantPart::Symbolic(sum),
+        [_, symbolic @ ..] if symbolic == terms => ConstantPart::Symbolic(sum),
         _ => ConstantPart::Symbolic(arena.push(ExprNode::Add(children))),
     }
 }

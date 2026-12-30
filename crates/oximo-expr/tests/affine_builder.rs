@@ -563,6 +563,36 @@ fn collapse_beside_a_parameter_keeps_the_order_of_the_constants() {
 }
 
 #[test]
+fn collapse_beside_a_parameter_keeps_the_sign_of_zero() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let vars = variables(&arena, 2);
+    let (x, y) = (vars[0].clone(), vars[1].clone());
+    let parameter = arena.borrow_mut().new_param(-0.0);
+    let p = Expr::from_param(&arena, parameter);
+
+    for (case, sum) in [
+        x.clone() + p - x.clone(),
+        p + x.clone() - x.clone(),
+        x.clone() - x.clone() + p,
+        x.clone() + p + p - x.clone(),
+        x.clone() + (p + p) - x.clone(),
+        -(-x.clone() - p + x.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let product = sum.clone() * y.clone();
+        assert!(product.as_affine().is_ok(), "case {case}");
+
+        let arena = arena.borrow();
+        let point = [0.0, -1.0];
+        let sum = evaluate(&arena, sum.id(), &&point[..]).unwrap();
+        let product = evaluate(&arena, product.id(), &&point[..]).unwrap();
+        assert_eq!(product.to_bits(), (-sum).to_bits(), "case {case}");
+    }
+}
+
+#[test]
 fn sharing_parts_of_a_sum_never_changes_the_degree_of_its_products() {
     let arena = ExprArenaCell::new(ExprArena::new());
     let vars = variables(&arena, 48);
