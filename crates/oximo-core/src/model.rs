@@ -392,6 +392,12 @@ impl ModelCore {
         oximo_expr::AffineBuilder::new(&self.arena)
     }
 
+    /// The affine expression `0`, a starting point for `+=`, `-=` or
+    /// [`add_term`](oximo_expr::Expr::add_term).
+    pub fn affine_zero(&self) -> Expr<'_, oximo_expr::Affine> {
+        self.affine_builder().build()
+    }
+
     /// Accumulate original numeric affine terms with compensated summation.
     /// This reduces cancellation error, but cannot prevent rounding already
     /// present in a supplied expression or an overflowed partial sum.

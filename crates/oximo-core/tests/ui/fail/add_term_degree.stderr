@@ -1,0 +1,17 @@
+error[E0271]: type mismatch resolving `<Affine as AddDegree<Quadratic>>::Output == Affine`
+ --> tests/ui/fail/add_term_degree.rs:7:26
+  |
+7 |     affine.add_term(2.0, x * x);
+  |            --------      ^^^^^ expected `Affine`, found `Quadratic`
+  |            |
+  |            required by a bound introduced by this call
+  |
+note: required by a bound in `oximo_expr::ops::<impl Expr<'a, D>>::add_term`
+ --> $WORKSPACE/crates/oximo-expr/src/ops.rs
+  |
+  | impl<'a, D: Degree> Expr<'a, D> {
+...
+  |     pub fn add_term<E>(&mut self, coefficient: f64, expression: E) -> &mut Self
+...
+  |         D: AddDegree<E::Degree, Output = D>,
+  |                                 ^^^^^^^^^^ required by this bound in `oximo_expr::ops::<impl Expr<'a, D>>::add_term`

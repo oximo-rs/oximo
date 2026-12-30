@@ -142,7 +142,7 @@ pub fn indexed_scalar_build(rows: usize, terms: usize, range: bool) -> usize {
         let mut lhs = x[i] + 1.0;
 
         for term in 1..terms {
-            lhs = lhs + (term as f64 + 1.0) * x[(i + term) % rows];
+            lhs += (term as f64 + 1.0) * x[(i + term) % rows];
         }
         lhs
     };
