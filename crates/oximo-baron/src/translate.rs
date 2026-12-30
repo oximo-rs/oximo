@@ -638,6 +638,7 @@ fn write_constraint_body(
     let arena = prepared.arena();
     if let Some(t) = prepared.linear(lhs) {
         let adjusted_rhs = rhs - t.constant;
+        check_finite(adjusted_rhs)?;
         write_linear(bar, &t, false)?;
         writeln!(bar, " {op} {};", fmt(adjusted_rhs)).unwrap();
     } else {
@@ -1877,6 +1878,44 @@ mod tests {
         for (value, accepted) in [(1.0, true), (1e100, false)] {
             p.set_param_value(value).unwrap();
             assert_eq!(build_bar(&model, &BaronOptions::default()).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn overflowing_right_hand_sides_are_rejected() {
+        for kind in ["upper", "lower", "equality", "range"] {
+            let model = Model::untyped(kind);
+            variable!(model, x);
+            param!(model, p = 708.0);
+            objective!(model, Min, x);
+            let offset = p.exp();
+            match kind {
+                "upper" => {
+                    constraint!(model, row, x - offset <= 1e308);
+                }
+                "lower" => {
+                    constraint!(model, row, x + offset >= -1e308);
+                }
+                "equality" => {
+                    constraint!(model, row, x - offset == 1e308);
+                }
+                _ => {
+                    constraint!(model, row, 0.0 <= x - offset <= 1e308);
+                }
+            }
+
+            let bound = 1e308 + 708.0_f64.exp();
+            let side = match kind {
+                "lower" => format!(">= {}", -bound),
+                "equality" => format!("== {bound}"),
+                _ => format!("<= {bound}"),
+            };
+            let output = render(&model);
+            assert!(output.contains(&format!("1*x0 {side};")), "{output}");
+
+            p.set_param_value(709.0).unwrap();
+            let error = build_bar(&model, &BaronOptions::default()).expect_err(kind);
+            assert!(error.to_string().contains("a constant or coefficient has the value"));
         }
     }
 
