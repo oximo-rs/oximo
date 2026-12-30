@@ -1576,6 +1576,12 @@ pub fn write_mps_with<W: Write>(
             None => continue,
         };
         let adjusted = rhs - t.constant();
+        if !adjusted.is_finite() {
+            return Err(IoError::InvalidNumber {
+                value: adjusted,
+                location: format!("constraint {:?} right-hand side", c.name),
+            });
+        }
         if adjusted != 0.0 {
             writeln!(out, "    RHS       {row_name:<10} {adjusted}")?;
         }

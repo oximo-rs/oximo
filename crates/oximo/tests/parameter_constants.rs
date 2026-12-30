@@ -195,6 +195,46 @@ fn exporters() {
 
 #[cfg(feature = "io")]
 #[test]
+fn mps_rejects_overflowing_right_hand_sides() {
+    use oximo_io::{IoError, to_mps_string};
+    for kind in ["upper", "lower", "equality", "range", "indicator"] {
+        let model = Model::untyped(kind);
+        variable!(model, x);
+        variable!(model, b, Bin);
+        param!(model, p = 708.0);
+        objective!(model, Min, x);
+        let offset = p.exp();
+        match kind {
+            "upper" => {
+                constraint!(model, row, x - offset <= 1e308);
+            }
+            "lower" => {
+                constraint!(model, row, x + offset >= -1e308);
+            }
+            "equality" => {
+                constraint!(model, row, x - offset == 1e308);
+            }
+            "range" => {
+                constraint!(model, row, 0.0 <= x - offset <= 1e308);
+            }
+            _ => {
+                indicator_constraint!(model, row, b == 1 => x - offset <= 1e308);
+            }
+        }
+
+        let bound = (1e308 + 708.0_f64.exp()) * if kind == "lower" { -1.0 } else { 1.0 };
+        let output = to_mps_string(&model).unwrap();
+        let expected = ["RHS", "row", &bound.to_string()];
+        assert!(output.lines().any(|line| line.split_whitespace().eq(expected)), "{output}");
+
+        p.set_param_value(709.0).unwrap();
+        let result = to_mps_string(&model);
+        assert!(matches!(result, Err(IoError::InvalidNumber { .. })), "{kind}: {result:?}");
+    }
+}
+
+#[cfg(feature = "io")]
+#[test]
 fn large_coefficients_are_exported() {
     use oximo_io::{to_lp_string, to_mps_string, to_nl_string};
     let model = Model::untyped("large coefficients");
