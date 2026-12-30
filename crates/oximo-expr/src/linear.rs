@@ -7,6 +7,7 @@ use crate::arena::{
     ArenaAccess, Children, ConstructionResult, ExprArena, ExprId, ExprNode, UnaryOp, VarId,
 };
 use crate::coeff_accum::CoeffAccum;
+use crate::constant::ConstantValues;
 
 const MAX_EAGER_COEFFICIENTS: usize = 32;
 const MAX_EAGER_NODES: usize = 64;
@@ -582,6 +583,7 @@ struct LinearFolder<'a, 'b, A: ?Sized> {
     // Decide lazily so flat sums keep their allocation-free traversal setup.
     flatten_sums: &'b std::cell::Cell<Option<bool>>,
     sum_magnitude: &'b std::cell::Cell<f64>,
+    constants: &'b ConstantValues,
 }
 
 // Keep the wide-sum loop independent of the larger deferred fold state.
@@ -802,7 +804,8 @@ fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64
 impl<A: ArenaAccess + ?Sized> LinearFolder<'_, '_, A> {
     /// The finite value of an operator node without variables.
     fn constant<'v>(&self, id: ExprId) -> Option<LinearTerms<'v>> {
-        crate::constant::constant_value_access(self.arena, id, self.resolve_params)
+        self.constants
+            .get(self.arena, id, self.resolve_params)
             .filter(|value| value.is_finite())
             .map(|value| LinearTerms::borrowed(&[], value))
     }
@@ -1100,8 +1103,18 @@ pub(crate) fn bounded_affine(
 
 pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     arena: &'a A,
+    id: ExprId,
+    resolve_params: bool,
+) -> Option<LinearTerms<'a>> {
+    as_linear_with(arena, id, resolve_params, &ConstantValues::default())
+}
+
+/// [`as_linear`] for several parts of one expression, which share `constants`.
+pub(crate) fn as_linear_with<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
     mut id: ExprId,
     resolve_params: bool,
+    constants: &ConstantValues,
 ) -> Option<LinearTerms<'a>> {
     let mut negations = 0;
     while let ExprNode::Unary(UnaryOp::Neg, child) = arena.get(id) {
@@ -1115,7 +1128,7 @@ pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     {
         return Some(terms);
     }
-    let mut value = folded_linear(arena, id, resolve_params)?;
+    let mut value = folded_linear(arena, id, resolve_params, constants)?;
     if negations != 0 {
         let coeffs = value.coeffs.to_mut();
         for (_, c) in coeffs.iter_mut() {
@@ -1135,6 +1148,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
     arena: &'a A,
     id: ExprId,
     resolve_params: bool,
+    constants: &ConstantValues,
 ) -> Option<LinearTerms<'a>> {
     let flatten_sums = std::cell::Cell::new(None);
     let sum_magnitude = std::cell::Cell::new(0.0);
@@ -1147,6 +1161,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
             root: id,
             flatten_sums: &flatten_sums,
             sum_magnitude: &sum_magnitude,
+            constants,
         },
     )?;
     if flatten_sums.get() == Some(true)
@@ -1165,6 +1180,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
                 root: id,
                 flatten_sums: &std::cell::Cell::new(Some(false)),
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
+                constants,
             },
         )?;
     }
@@ -1723,7 +1739,11 @@ fn collapse_sum(
     root: ExprId,
     sum: ExprId,
 ) -> Option<ExprId> {
-    if folded_linear(arena, sum, true)?.coeffs.iter().any(|&(_, c)| c != 0.0) {
+    if folded_linear(arena, sum, true, &ConstantValues::default())?
+        .coeffs
+        .iter()
+        .any(|&(_, c)| c != 0.0)
+    {
         return None;
     }
 
@@ -2240,7 +2260,11 @@ pub struct SignedExpr {
 
 // Classify additive regions once, rather than retrying extraction at every
 // prefix of a mixed sum.
-fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool> {
+fn additive_affinity(
+    arena: &ExprArena,
+    root: ExprId,
+    constants: &ConstantValues,
+) -> FxHashMap<ExprId, bool> {
     let mut affine = FxHashMap::default();
     let mut pending = vec![(root, false)];
     while let Some((id, finish)) = pending.pop() {
@@ -2264,7 +2288,7 @@ fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool>
             | ExprNode::Var(_)
             | ExprNode::Param(_)
             | ExprNode::Linear { .. } => true,
-            _ => as_linear(arena, id, true).is_some(),
+            _ => as_linear_with(arena, id, true, constants).is_some(),
         };
         affine.insert(id, value);
     }
@@ -2291,7 +2315,8 @@ fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool>
 /// # Panics
 /// Panics if `id` or a reachable child is not a valid ID in `arena`.
 pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, Vec<SignedExpr>) {
-    if let Some(lt) = as_linear(arena, id, true) {
+    let constants = ConstantValues::default();
+    if let Some(lt) = as_linear_with(arena, id, true, &constants) {
         return (lt, Vec::new());
     }
     // Non-additive nonlinear roots are already a single residual.
@@ -2302,7 +2327,7 @@ pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, V
     let mut lin = CoeffAccum::with_capacity(0);
     let mut constant = 0.0;
     let mut residual: Vec<SignedExpr> = Vec::new();
-    let affine = additive_affinity(arena, id);
+    let affine = additive_affinity(arena, id, &constants);
     let mut extracted = FxHashMap::default();
     let mut sign_stack: smallvec::SmallVec<[(ExprId, f64); 8]> = smallvec![(id, 1.0)];
     while let Some((cur, sign)) = sign_stack.pop() {
@@ -2310,7 +2335,8 @@ pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, V
             // Consume a maximal affine subtree as one term.
             // Extraction's fold memoizes its shared descendants.
             let t = extracted.entry(cur).or_insert_with(|| {
-                as_linear(arena, cur, true).expect("classified additive affine region")
+                as_linear_with(arena, cur, true, &constants)
+                    .expect("classified additive affine region")
             });
             for &(v, c) in t.coeffs.iter() {
                 lin.add(v, c * sign);
@@ -2432,7 +2458,7 @@ mod tests {
         for root in shapes {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             let nested = nested_flat_linear(&arena, root, children, true).expect("nested walk");
-            let folded = folded_linear(&arena, root, true).unwrap();
+            let folded = folded_linear(&arena, root, true, &ConstantValues::default()).unwrap();
             assert_eq!(terms_bits(&nested), terms_bits(&folded));
             assert_eq!(terms_bits(&as_linear(&arena, root, true).unwrap()), terms_bits(&folded));
             assert!(nested_flat_linear(&arena, root, children, false).is_none());
@@ -2445,7 +2471,8 @@ mod tests {
         let check = |arena: &ExprArena, root: ExprId| {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             assert!(nested_flat_linear(arena, root, children, true).is_none());
-            let folded = folded_linear(arena, root, true).map(|t| terms_bits(&t));
+            let folded = folded_linear(arena, root, true, &ConstantValues::default())
+                .map(|t| terms_bits(&t));
             assert_eq!(as_linear(arena, root, true).map(|t| terms_bits(&t)), folded);
         };
 

@@ -1,11 +1,12 @@
 //! Subexpressions without decision variables.
 
+use std::cell::RefCell;
 use std::ops::ControlFlow::{self, Break, Continue};
 
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode};
-use crate::fold::{Folder, fold};
 
 /// Evaluate `id` at the current parameter values, returning `None` if it
 /// contains a decision variable. `x^0` counts as the constant `1`, while a
@@ -21,7 +22,76 @@ pub(crate) fn constant_value_access(
     id: ExprId,
     resolve_params: bool,
 ) -> Option<f64> {
-    is_constant(arena, id).then(|| fold(arena, id, ValueFolder { arena, resolve_params }))?
+    ConstantValues::default().get(arena, id, resolve_params)
+}
+
+/// Values of the constant subexpressions met during one extraction.
+/// Drop it before parameters change, and use it with a single `resolve_params`.
+#[derive(Default)]
+pub(crate) struct ConstantValues(RefCell<FxHashMap<ExprId, f64>>);
+
+impl ConstantValues {
+    /// [`constant_value_access`], reusing the values found so far.
+    pub(crate) fn get(
+        &self,
+        arena: &(impl ArenaAccess + ?Sized),
+        id: ExprId,
+        resolve_params: bool,
+    ) -> Option<f64> {
+        if let Some(&value) = self.0.borrow().get(&id) {
+            return Some(value);
+        }
+
+        is_constant(arena, id).then(|| self.evaluate(&Evaluator { arena, resolve_params }, id))?
+    }
+
+    fn evaluate(
+        &self,
+        evaluator: &Evaluator<'_, impl ArenaAccess + ?Sized>,
+        root: ExprId,
+    ) -> Option<f64> {
+        /// Reading this many operands again is faster than a lookup.
+        const SMALL: usize = 4;
+
+        let mut state = match evaluator.start(root) {
+            Break(value) => return value,
+            Continue(state) => state,
+        };
+        let mut step = evaluator.next(&mut state);
+        if let Break(value) = step
+            && state.index <= SMALL
+        {
+            return Some(value);
+        }
+
+        let mut known = self.0.borrow_mut();
+        let mut stack = vec![(root, state)];
+        loop {
+            let (id, state) = stack.last_mut()?;
+            match step {
+                Continue(child) => {
+                    if let Some(&value) = known.get(&child) {
+                        state.accept(value);
+                    } else {
+                        match evaluator.start(child) {
+                            Break(value) => state.accept(value?),
+                            Continue(state) => stack.push((child, state)),
+                        }
+                    }
+                }
+                Break(value) => {
+                    known.insert(*id, value);
+                    stack.pop();
+                    match stack.last_mut() {
+                        Some((_, parent)) => parent.accept(value),
+                        None => return Some(value),
+                    }
+                }
+            }
+
+            step = evaluator.next(&mut stack.last_mut()?.1);
+        }
+    }
 }
 
 /// Whether `id` contains no decision variable.
@@ -165,7 +235,7 @@ impl ConstantCache {
 }
 
 /// Evaluates nodes without variables.
-struct ValueFolder<'a, A: ?Sized> {
+struct Evaluator<'a, A: ?Sized> {
     arena: &'a A,
     resolve_params: bool,
 }
@@ -177,11 +247,27 @@ struct ValueState<'a> {
     second: f64,
 }
 
-impl<'a, A: ArenaAccess + ?Sized> Folder for ValueFolder<'a, A> {
-    type Value = f64;
-    type State = ValueState<'a>;
+impl ValueState<'_> {
+    /// Combine the next operand with the ones so far.
+    fn accept(&mut self, value: f64) {
+        match self.node {
+            ExprNode::Add(_) => self.value += value,
+            ExprNode::Mul(_) => self.value *= value,
+            ExprNode::Min(_) => self.value = self.value.min(value),
+            ExprNode::Max(_) => self.value = self.value.max(value),
+            _ if self.index == 0 => self.value = value,
+            _ => self.second = value,
+        }
 
+        self.index += 1;
+    }
+}
+
+impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
     fn start(&self, id: ExprId) -> ControlFlow<Option<f64>, ValueState<'a>> {
+        #[cfg(test)]
+        tests::STARTED.set(tests::STARTED.get() + 1);
+
         let node = self.arena.get(id);
         let value = match node {
             ExprNode::Const(value) => return Break(Some(*value)),
@@ -209,12 +295,12 @@ impl<'a, A: ArenaAccess + ?Sized> Folder for ValueFolder<'a, A> {
         Continue(ValueState { node, index: 0, value, second: 0.0 })
     }
 
-    fn next(&self, state: &mut ValueState<'a>) -> ControlFlow<Option<f64>, ExprId> {
+    fn next(&self, state: &mut ValueState<'a>) -> ControlFlow<f64, ExprId> {
         while let Some(child) = child(state.node, state.index) {
             match self.arena.get(child) {
-                ExprNode::Const(value) => self.accept(state, *value),
+                ExprNode::Const(value) => state.accept(*value),
                 ExprNode::Param(p) if self.resolve_params => {
-                    self.accept(state, self.arena.param_value(*p));
+                    state.accept(self.arena.param_value(*p));
                 }
                 _ => {
                     return Continue(child);
@@ -223,27 +309,14 @@ impl<'a, A: ArenaAccess + ?Sized> Folder for ValueFolder<'a, A> {
         }
 
         let (a, b) = (state.value, state.second);
-        Break(Some(match state.node {
+        Break(match state.node {
             ExprNode::Unary(op, _) => op.apply(a),
             ExprNode::Pow(..) => a.powf(b),
             ExprNode::Div(..) => a / b,
             ExprNode::Atan2(..) => a.atan2(b),
             ExprNode::Binary(op, ..) => op.apply(a, b),
             _ => a,
-        }))
-    }
-
-    fn accept(&self, state: &mut ValueState<'a>, value: f64) {
-        match state.node {
-            ExprNode::Add(_) => state.value += value,
-            ExprNode::Mul(_) => state.value *= value,
-            ExprNode::Min(_) => state.value = state.value.min(value),
-            ExprNode::Max(_) => state.value = state.value.max(value),
-            _ if state.index == 0 => state.value = value,
-            _ => state.second = value,
-        }
-
-        state.index += 1;
+        })
     }
 }
 
@@ -252,9 +325,14 @@ mod tests {
     use super::*;
     use crate::{
         BinaryOp, ExprClass, UnaryOp, VarId, classify, evaluate, extract_linear, extract_quadratic,
-        split_linear,
+        split_affine, split_linear,
     };
     use smallvec::smallvec;
+
+    thread_local! {
+        /// Nodes that constant evaluation has started on this thread.
+        pub(super) static STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[test]
     fn functions_of_parameters_are_constants() {
@@ -436,5 +514,68 @@ mod tests {
         }
 
         assert!(constants > 10, "{constants}");
+    }
+
+    #[test]
+    fn extraction_evaluates_shared_constants_once() {
+        const N: u32 = 50;
+
+        let mut arena = ExprArena::new();
+        let parameters: Vec<_> = (0..N).map(|_| arena.new_param(1.0)).collect();
+        let ps: Vec<_> = parameters.iter().map(|&p| arena.param(p)).collect();
+        let total = arena.push(ExprNode::Add(ps.clone().into()));
+        let root = arena.push(ExprNode::Unary(UnaryOp::Sqrt, total));
+        let mut nested = total;
+        let mut terms = Vec::new();
+        for i in 0..N {
+            let x = arena.var(VarId(i));
+            nested = arena.push(ExprNode::Unary(UnaryOp::Tanh, nested));
+            let shifted = arena.push(ExprNode::Add(smallvec![total, ps[i as usize]]));
+            for divisor in [total, shifted, nested] {
+                terms.push(arena.push(ExprNode::Div(x, divisor)));
+            }
+            terms.push(arena.push(ExprNode::Mul(smallvec![x, root])));
+        }
+        let linear = arena.push(ExprNode::Add(terms.clone().into()));
+        let x = arena.var(VarId(0));
+        terms.push(arena.push(ExprNode::Unary(UnaryOp::Sin, x)));
+        let mixed = arena.push(ExprNode::Add(terms.into()));
+        let doubled = arena.push(ExprNode::Add(smallvec![mixed, mixed]));
+
+        for value in [1.0, 2.0] {
+            arena
+                .set_param_values(&parameters.iter().map(|&p| (p, value)).collect::<Vec<_>>())
+                .unwrap();
+            let total = f64::from(N) * value;
+            let mut nested = total;
+            let expected: Vec<_> = (0..N)
+                .map(|_| {
+                    nested = nested.tanh();
+                    1.0 / total + 1.0 / (total + value) + 1.0 / nested + total.sqrt()
+                })
+                .collect();
+            let check = |name: &str, scale: f64, extract: &dyn Fn() -> Vec<(VarId, f64)>| {
+                STARTED.set(0);
+                let mut coefficients = extract();
+                let started = STARTED.get();
+                let constants = 2 * N as usize + 2;
+                assert!(started <= 2 * constants, "{name} evaluated {started} nodes");
+
+                coefficients.sort_unstable_by_key(|(variable, _)| variable.0);
+                assert_eq!(coefficients.len(), expected.len(), "{name}");
+                for ((_, actual), expected) in coefficients.iter().zip(&expected) {
+                    assert!((actual - scale * expected).abs() < 1e-9, "{name}");
+                }
+            };
+
+            check("linear", 1.0, &|| extract_linear(&arena, linear).unwrap().coeffs.into_owned());
+            check("quadratic", 1.0, &|| {
+                extract_quadratic(&arena, linear).unwrap().linear().to_vec()
+            });
+            for (root, scale) in [(mixed, 1.0), (doubled, 2.0)] {
+                check("split_linear", scale, &|| split_linear(&arena, root).0.coeffs.into_owned());
+                check("split_affine", scale, &|| split_affine(&arena, root).0.coeffs.into_owned());
+            }
+        }
     }
 }

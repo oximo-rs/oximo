@@ -186,14 +186,19 @@ pub(crate) fn fold<F: Folder>(
     if let ControlFlow::Break(value) = step {
         return value;
     }
-    let shared = shared_nodes(arena, root);
+    let mut shared: Option<FxHashSet<ExprId>> = None;
     let mut cache = FxHashMap::<ExprId, F::Value>::default();
     let mut stack = vec![(root, state)];
     loop {
         let (id, state) = stack.last_mut()?;
         match step {
             ControlFlow::Continue(child) => {
-                if !shared.contains(&child) && folder.inline(state, child) {
+                if shared.is_none() && is_compound(arena, child) {
+                    shared = Some(shared_nodes(arena, root));
+                }
+
+                let is_shared = shared.as_ref().is_some_and(|shared| shared.contains(&child));
+                if !is_shared && folder.inline(state, child) {
                 } else if let Some(value) = cache.get(&child) {
                     folder.accept(state, value.clone());
                 } else {
@@ -205,7 +210,7 @@ pub(crate) fn fold<F: Folder>(
             }
             ControlFlow::Break(value) => {
                 let value = value?;
-                if shared.contains(id) {
+                if shared.as_ref().is_some_and(|shared| shared.contains(id)) {
                     cache.insert(*id, value.clone());
                 }
                 stack.pop();

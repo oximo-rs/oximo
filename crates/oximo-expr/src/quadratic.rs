@@ -1,6 +1,7 @@
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode, UnaryOp, VarId};
+use crate::constant::ConstantValues;
 
 /// Canonical polynomial coefficients of a degree-at-most-two expression.
 ///
@@ -469,6 +470,7 @@ struct PolyFolder<'a, A: ArenaAccess + ?Sized> {
     root: ExprId,
     flatten_sums: &'a std::cell::Cell<Option<bool>>,
     sum_magnitude: &'a std::cell::Cell<f64>,
+    constants: &'a ConstantValues,
 }
 
 /// A bounded probe for a single term.
@@ -633,7 +635,8 @@ struct PolyState<'a> {
 impl<A: ArenaAccess + ?Sized> PolyFolder<'_, A> {
     /// The finite value of an operator node without variables.
     fn constant(&self, id: ExprId) -> Option<Poly> {
-        crate::constant::constant_value_access(self.arena, id, true)
+        self.constants
+            .get(self.arena, id, true)
             .filter(|value| value.is_finite())
             .map(Poly::constant)
     }
@@ -844,10 +847,17 @@ fn as_poly(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> Option<Poly> 
     }
     let flatten_sums = std::cell::Cell::new(None);
     let sum_magnitude = std::cell::Cell::new(0.0);
+    let constants = ConstantValues::default();
     let mut value = crate::fold::fold(
         arena,
         id,
-        PolyFolder { arena, root: id, flatten_sums: &flatten_sums, sum_magnitude: &sum_magnitude },
+        PolyFolder {
+            arena,
+            root: id,
+            flatten_sums: &flatten_sums,
+            sum_magnitude: &sum_magnitude,
+            constants: &constants,
+        },
     )?;
     if flatten_sums.get() == Some(true)
         && (!sum_magnitude.get().is_finite()
@@ -863,6 +873,7 @@ fn as_poly(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> Option<Poly> 
                 root: id,
                 flatten_sums: &std::cell::Cell::new(Some(false)),
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
+                constants: &constants,
             },
         )?;
     }
