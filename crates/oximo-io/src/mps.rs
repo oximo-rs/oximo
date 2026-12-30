@@ -1090,14 +1090,14 @@ fn expression<'a>(
     let mut expr = model.__constant(constant).as_dynamic();
     for (column, coefficient) in linear {
         if coefficient != 0.0 {
-            expr = expr + coefficient * &variables[column];
+            expr.add_term(coefficient, &variables[column]);
         }
     }
     let mut quadratic: Vec<_> =
         quadratic.into_iter().filter(|(_, coefficient)| *coefficient != 0.0).collect();
     quadratic.sort_unstable_by_key(|((left, right), _)| (*left, *right));
     for ((left, right), coefficient) in quadratic {
-        expr = expr + coefficient * &variables[left] * &variables[right];
+        expr += coefficient * &variables[left] * &variables[right];
     }
     expr
 }
@@ -1701,11 +1701,11 @@ fn rebuild_quadratic<'a>(
 ) -> Expr<'a> {
     let mut expr = model.__constant(terms.constant()).as_dynamic();
     for &(var, coefficient) in terms.linear() {
-        expr = expr + coefficient * &variables[var.index()];
+        expr.add_term(coefficient, &variables[var.index()]);
     }
     for &(left, right, hessian) in terms.quadratic() {
         let coefficient = hessian;
-        expr = expr + coefficient * &variables[left.index()] * &variables[right.index()];
+        expr += coefficient * &variables[left.index()] * &variables[right.index()];
     }
     expr
 }
