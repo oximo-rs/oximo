@@ -104,40 +104,29 @@ impl ConstantValues {
             Break(value) => return value,
             Continue(state) => state,
         };
-        let mut step = evaluator.next(&mut state);
-        if let Break(value) = step
-            && state.index <= SMALL
+        if child(state.node, SMALL).is_none()
+            && let Break(value) = evaluator.next(&mut state)
         {
             return Some(value);
         }
 
         let mut known = self.0.borrow_mut();
-        let mut stack = vec![(root, state)];
-        loop {
-            let (id, state) = stack.last_mut()?;
-            match step {
-                Continue(child) => {
-                    if let Some(&value) = known.get(&child) {
-                        state.accept(value);
-                    } else {
-                        match evaluator.start(child) {
-                            Break(value) => state.accept(value?),
-                            Continue(state) => stack.push((child, state)),
-                        }
-                    }
-                }
-                Break(value) => {
-                    known.insert(*id, value);
-                    stack.pop();
-                    match stack.last_mut() {
-                        Some((_, parent)) => parent.accept(value),
-                        None => return Some(value),
-                    }
-                }
-            }
-
-            step = evaluator.next(&mut stack.last_mut()?.1);
+        if !evaluator.resolve_params {
+            return evaluator.finish(root, state, &mut known);
         }
+
+        let mut constant = None;
+        evaluator.arena.with_constants(&mut |cache| {
+            constant = cache
+                .values
+                .get(&root)
+                .copied()
+                .or_else(|| evaluator.finish(root, state, &mut cache.values));
+            true
+        });
+        known.extend(constant.map(|constant| (root, constant)));
+
+        constant
     }
 }
 
@@ -219,11 +208,13 @@ fn child(node: &ExprNode, index: usize) -> Option<ExprId> {
     }
 }
 
-/// Which operator nodes contain decision variables, filled on demand.
+/// Which operator nodes contain decision variables, and the values of the
+/// others at the current parameter values. Filled on demand.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ConstantCache {
     /// Indexed by [`ExprId`].
     known: Vec<Known>,
+    values: FxHashMap<ExprId, Constant>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,8 +226,14 @@ enum Known {
 }
 
 impl ConstantCache {
-    /// Discard the answer for `id`, whose node is about to change.
+    /// Discard the values, since parameters are about to change.
+    pub(crate) fn forget_values(&mut self) {
+        self.values.clear();
+    }
+
+    /// Discard the answers for `id`, whose node is about to change.
     pub(crate) fn forget(&mut self, id: ExprId) {
+        self.values.remove(&id);
         if let Some(known) = self.known.get_mut(id.index()) {
             *known = Known::Unknown;
         }
@@ -244,6 +241,7 @@ impl ConstantCache {
 
     pub(crate) fn clear(&mut self) {
         self.known.clear();
+        self.values.clear();
     }
 
     fn find(&mut self, arena: &(impl ArenaAccess + ?Sized), root: ExprId) -> bool {
@@ -292,6 +290,7 @@ struct Evaluator<'a, A: ?Sized> {
     resolve_params: bool,
 }
 
+#[derive(Clone, Copy)]
 struct ValueState<'a> {
     node: &'a ExprNode,
     index: usize,
@@ -377,6 +376,42 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
             leaves: 1.0,
             others: (0, 1.0),
         })
+    }
+
+    /// Evaluate the rest of `root`, keeping the values of all operators.
+    fn finish(
+        &self,
+        root: ExprId,
+        mut state: ValueState<'a>,
+        known: &mut FxHashMap<ExprId, Constant>,
+    ) -> Option<Constant> {
+        let mut step = self.next(&mut state);
+        let mut stack = vec![(root, state)];
+        loop {
+            let (id, state) = stack.last_mut()?;
+            match step {
+                Continue(child) => {
+                    if let Some(&value) = known.get(&child) {
+                        state.accept(value);
+                    } else {
+                        match self.start(child) {
+                            Break(value) => state.accept(value?),
+                            Continue(state) => stack.push((child, state)),
+                        }
+                    }
+                }
+                Break(value) => {
+                    known.insert(*id, value);
+                    stack.pop();
+                    match stack.last_mut() {
+                        Some((_, parent)) => parent.accept(value),
+                        None => return Some(value),
+                    }
+                }
+            }
+
+            step = self.next(&mut stack.last_mut()?.1);
+        }
     }
 
     fn next(&self, state: &mut ValueState<'a>) -> ControlFlow<Constant, ExprId> {
@@ -586,6 +621,66 @@ mod tests {
 
         *arena.get_mut(inner) = ExprNode::Add(smallvec![log, p]);
         assert!(is_constant(&arena, outer));
+    }
+
+    #[test]
+    fn cached_values_follow_changed_nodes() {
+        let mut arena = ExprArena::new();
+        let parameter = arena.new_param(1.0);
+        let p = arena.param(parameter);
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, p));
+        let check = |arena: &ExprArena, id: ExprId, expected: f64| {
+            for _ in 0..2 {
+                assert_eq!(constant_value(arena, id).unwrap().to_bits(), expected.to_bits());
+            }
+        };
+
+        let e = 1.0_f64.exp();
+        let sum = ArenaAccess::push_owned(&mut arena, ExprNode::Add(smallvec![exp, p]));
+        check(&arena, sum, e + 1.0);
+        assert_eq!(ArenaAccess::append_sum(&mut arena, sum, p), Some(sum));
+        check(&arena, sum, e + 1.0 + 1.0);
+
+        let outer = arena.push(ExprNode::Unary(UnaryOp::Neg, sum));
+        check(&arena, outer, -(e + 1.0 + 1.0));
+        *arena.get_mut(sum) = ExprNode::Add(smallvec![exp, exp]);
+        check(&arena, outer, -(e + e));
+
+        let snapshot = arena.clone();
+        arena.set_param_value(parameter, 0.0).unwrap();
+        check(&arena, outer, -2.0);
+        check(&snapshot, outer, -(e + e));
+    }
+
+    #[test]
+    fn extractions_share_constants_until_parameters_change() {
+        const N: u32 = 50;
+
+        let mut arena = ExprArena::new();
+        let parameters: Vec<_> = (0..N).map(|_| arena.new_param(1.0)).collect();
+        let mut total = arena.param(parameters[0]);
+        for &parameter in &parameters[1..] {
+            let p = arena.param(parameter);
+            total = arena.push(ExprNode::Add(smallvec![total, p]));
+        }
+        let rows: Vec<_> = (0..N)
+            .map(|i| {
+                let x = arena.var(VarId(i));
+                arena.push(ExprNode::Div(x, total))
+            })
+            .collect();
+
+        for value in [1.0, 2.0] {
+            arena.set_param_value(parameters[0], value).unwrap();
+            STARTED.set(0);
+            let expected = 1.0 / (value + f64::from(N - 1));
+            for &row in &rows {
+                let linear = extract_linear(&arena, row).unwrap().coeffs[0].1;
+                let quadratic = extract_quadratic(&arena, row).unwrap().linear()[0].1;
+                assert_eq!([linear, quadratic].map(f64::to_bits), [expected.to_bits(); 2]);
+            }
+            assert!(STARTED.get() <= 3 * N as usize, "{} nodes", STARTED.get());
+        }
     }
 
     #[test]
