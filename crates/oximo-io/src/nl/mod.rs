@@ -7,7 +7,7 @@
 //! Three entry points:
 //! - [`write_nl`] / [`to_nl_string`]: default ASCII output with comments.
 //! - [`write_nl_with`] / [`to_nl_string_with`]: caller controls
-//!   format / precision / comments / NaN-Inf handling / F-S-V-d hooks via
+//!   format / precision / comments / NaN-Inf handling / F-S-d hooks via
 //!   [`WriteOptions`].
 //! - [`write_nl_files`]: write `<stub>.nl` plus optional `<stub>.row` and
 //!   `<stub>.col` sidecar name files. Required by tools that look up
@@ -28,12 +28,14 @@
 // - Hollerith strings
 
 mod analyze;
+mod attachments;
 mod emit_expr;
 mod header;
 mod options;
 mod permute;
 mod reader;
 mod segments;
+mod sharing;
 mod writer;
 
 #[cfg(feature = "benchmark-support")]
@@ -41,18 +43,20 @@ mod writer;
 pub use analyze::benchmark_support;
 
 pub use options::{
-    Complementarity, DefinedVar, ImportedFunction, NlFormat, SuffixData, SuffixFlavour, SuffixKind,
-    WriteOptions,
+    ArgumentCount, ImportedFunction, NlFormat, SuffixData, SuffixTarget, SuffixValues, WriteOptions,
 };
 pub use reader::{read_nl, read_nl_file};
 
 use oximo_core::ModelCore;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::IoError;
+use attachments::Attachments;
 use permute::Permutation;
+use sharing::Sharing;
 use writer::Writer;
 
 /// Write `model` to `out` using default options (ASCII, comments on,
@@ -84,7 +88,8 @@ pub fn to_nl_string(model: &ModelCore) -> Result<String, IoError> {
 ///
 /// Returns [`IoError`] on an undeclared objective, unsupported nodes,
 /// second-order cone constraints ([`IoError::Conic`]; the NL format has no
-/// conic segment), or I/O failure.
+/// conic segment), options that do not fit the model
+/// ([`IoError::InvalidNlOption`]), or I/O failure.
 pub fn write_nl_with<W: Write>(
     model: &ModelCore,
     out: &mut W,
@@ -135,7 +140,9 @@ fn write_model<W: Write>(
         opts.nonfinite_strings,
     )?;
     let perm = Permutation::build(&vars, &analysis);
-    let stats = header::Stats::build(&vars, constraints, &analysis, &perm, opts);
+    let sharing = Sharing::build(&arena, &analysis, &perm, opts.share_expressions);
+    let attachments = Attachments::resolve(opts, &vars, constraints, &analysis, &perm)?;
+    let stats = header::Stats::build(&vars, constraints, &analysis, &sharing, &attachments, opts);
 
     let mut w = Writer::new(out, opts);
     header::write_header(&mut w, model, &stats, opts)?;
@@ -147,7 +154,8 @@ fn write_model<W: Write>(
         objective.as_ref(),
         &analysis,
         &perm,
-        &stats,
+        &sharing,
+        &attachments,
         opts,
     )?;
     Ok(perm)
@@ -192,15 +200,48 @@ pub fn write_nl_files(model: &ModelCore, stub: &Path, opts: &WriteOptions) -> Re
     Ok(())
 }
 
-/// Create `path` and write it through a buffer, reporting errors from the final flush.
+/// Write `path` through a temporary file next to it, which replaces it once it
+/// is complete.
 fn write_file<T>(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
-    let mut f = BufWriter::new(File::create(path)?);
+    let (temporary, file) = TemporaryFile::create(path)?;
+    let mut f = BufWriter::new(file);
     let value = write(&mut f)?;
-    f.flush()?;
+    f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+    std::fs::rename(&temporary.0, path)?;
+
     Ok(value)
+}
+
+/// Deletes its file when dropped, unless the file has been renamed.
+struct TemporaryFile(PathBuf);
+
+impl TemporaryFile {
+    /// Create a file next to `path` that no other export uses.
+    fn create(path: &Path) -> std::io::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(
+                ".{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match File::create_new(&name) {
+                Ok(file) => return Ok((Self(name.into()), file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn write_aux_files(model: &ModelCore, stub: &Path, perm: &Permutation) -> Result<(), IoError> {

@@ -1,10 +1,11 @@
 //! Tests for the `.nl` writer's option surface: comments toggle, precision,
-//! NaN/Inf strings, binary format, .row/.col sidecar, and F/S/V/d/r hooks.
+//! NaN/Inf strings, binary format, .row/.col sidecar, and F/S/d/r hooks.
 
 use oximo_core::prelude::*;
+use oximo_expr::VarId;
 use oximo_io::{
-    Complementarity, DefinedVar, ImportedFunction, IoError, NlFormat, SuffixData, SuffixFlavour,
-    SuffixKind, WriteOptions, to_nl_string_with, write_nl_files, write_nl_with,
+    ArgumentCount, ImportedFunction, IoError, NlFormat, SuffixData, SuffixTarget, SuffixValues,
+    WriteOptions, read_nl, to_nl_string_with, write_nl_files, write_nl_with,
 };
 use tempfile::TempDir;
 
@@ -195,68 +196,207 @@ fn f_segment_hook() {
     let mut opts = WriteOptions::ascii_lean();
     opts.functions.push(ImportedFunction {
         name: "myfunc".into(),
-        allow_string_args: 1,
-        n_args: -1,
+        allow_string_args: true,
+        n_args: ArgumentCount::AtLeast(0),
     });
+    for n_args in [ArgumentCount::AtLeast(2), ArgumentCount::Exact(2)] {
+        let name = "other".into();
+        opts.functions.push(ImportedFunction { name, allow_string_args: false, n_args });
+    }
+
     let s = to_nl_string_with(&m, &opts).expect("write");
-    assert!(s.contains("F0 1 -1 myfunc"), "F segment present: {s}");
-    // Header line 6, slot 2 (functions) should reflect n_funcs = 1; slot 1
+    assert!(s.contains("\nF0 1 -1 myfunc\nF1 0 -3 other\nF2 0 2 other\n"), "{s}");
+
+    // Header line 6, slot 2 (functions) should reflect n_funcs = 3; slot 1
     // (linear network variables) stays 0.
-    assert!(s.contains("\n 0 1 0 1\n"), "header n_funcs == 1: {s}");
+    assert!(s.contains("\n 0 3 0 1\n"), "header n_funcs == 3: {s}");
 }
 
 #[test]
-fn s_segment_hook() {
+fn failed_exports_keep_the_existing_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let stub = dir.path().join("model");
     let m = simple_lp();
-    let mut opts = WriteOptions::ascii_lean();
-    opts.suffixes.push(SuffixData {
-        name: "priority".into(),
-        kind: SuffixKind::Variable,
-        flavour: SuffixFlavour::Int,
-        values: vec![(0, 5.0), (1, 3.0)],
-    });
-    let s = to_nl_string_with(&m, &opts).expect("write");
-    assert!(s.contains("S0 2 priority"), "S header: {s}");
-    assert!(s.contains("\n0 5\n"));
-    assert!(s.contains("\n1 3\n"));
+    write_nl_files(&m, &stub, &WriteOptions::ascii()).expect("files");
+
+    let nl = stub.with_extension("nl");
+    let before = std::fs::read(&nl).expect("nl");
+
+    let values = SuffixValues::Int(SuffixTarget::Problem(1));
+    let suffixes = vec![suffix("two words", values)];
+    let options = WriteOptions { suffixes, ..Default::default() };
+    assert!(write_nl_files(&m, &stub, &options).is_err());
+
+    let unsupported = Model::untyped("unsupported");
+    variable!(unsupported, x);
+    objective!(unsupported, Min, x.cbrt());
+    assert!(write_nl_files(&unsupported, &stub, &WriteOptions::ascii()).is_err());
+
+    assert!(std::fs::read(&nl).expect("nl") == before);
+    assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+
+    write_nl_files(&m, &stub, &WriteOptions::binary()).expect("files");
+    assert!(std::fs::read(&nl).expect("nl").starts_with(b"b3"));
+    assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+}
+
+fn suffix(name: &str, values: SuffixValues) -> SuffixData {
+    SuffixData { name: name.into(), values }
+}
+
+fn binary(m: &Model, options: WriteOptions) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let options = WriteOptions { format: NlFormat::Binary, comments: false, ..options };
+    write_nl_with(m, &mut bytes, &options).unwrap();
+    bytes
+}
+
+/// The nonlinear variable and row come first in the file, so positions and IDs
+/// differ.
+fn reordered() -> Model {
+    let m = Model::untyped("reordered");
+    variable!(m, x >= 0.0);
+    variable!(m, y >= 0.0);
+    constraint!(m, linear, x + y >= 1.0);
+    constraint!(m, curved, y.exp() <= 9.0);
+    objective!(m, Min, x + y);
+    m
 }
 
 #[test]
-fn v_segment_hook() {
-    let m = simple_lp();
-    let mut opts = WriteOptions::ascii_lean();
-    opts.defined_vars.push(DefinedVar {
-        nl_index: 2,
-        linear: vec![(0, 1.0)],
-        appearance: 0,
-        nonlinear_polish: "n0".into(),
-    });
-    let s = to_nl_string_with(&m, &opts).expect("write");
-    assert!(s.contains("V2 1 0\n0 1\nn0"), "V segment: {s}");
-}
-
-#[test]
-fn d_segment_hook() {
-    let m = simple_lp();
-    let mut opts = WriteOptions::ascii_lean();
-    opts.dual_init = vec![(0, 0.5)];
-    let s = to_nl_string_with(&m, &opts).expect("write");
-    assert!(s.contains("d1\n0 0.5\n"), "d segment: {s}");
-}
-
-#[test]
-fn complementarity_in_r() {
-    let m = {
-        let m = Model::untyped("comp");
-        variable!(m, x >= 0.0);
-        objective!(m, Min, x);
-        constraint!(m, c0, x >= 0.0);
-        m
+fn suffixes_and_duals_use_model_ids() {
+    let m = reordered();
+    let [x, y] = ["x", "y"].map(|name| m.variable_id(name).unwrap());
+    let [linear, curved] = ["linear", "curved"].map(|name| m.constraint_id(name).unwrap());
+    let options = WriteOptions {
+        suffixes: vec![
+            suffix("priority", SuffixValues::Int(SuffixTarget::Variables(vec![(x, 5), (y, 3)]))),
+            suffix("scale", SuffixValues::Real(SuffixTarget::Constraints(vec![(linear, 0.5)]))),
+            suffix("scale", SuffixValues::Int(SuffixTarget::Objective(7))),
+            suffix("limit", SuffixValues::Real(SuffixTarget::Problem(2.5))),
+            suffix("unused", SuffixValues::Int(SuffixTarget::Variables(Vec::new()))),
+        ],
+        dual_init: vec![(linear, 1.5), (curved, -2.0)],
+        ..WriteOptions::ascii_lean()
     };
-    let mut opts = WriteOptions::ascii_lean();
-    opts.complementarity = vec![(0, Complementarity { k: 1, i: 1 })];
-    let s = to_nl_string_with(&m, &opts).expect("write");
-    assert!(s.contains("\nr\n5 1 1\n"), "complementarity line in r: {s}");
+
+    let s = to_nl_string_with(&m, &options).unwrap();
+    let suffixes =
+        "S0 2 priority\n0 3\n1 5\nS5 1 scale\n1 0.5\nS2 1 scale\n0 7\nS7 1 limit\n0 2.5\n";
+    assert!(s.contains(suffixes), "{s}");
+    assert!(s.contains("d2\n0 -2\n1 1.5\n"), "{s}");
+    assert!(!s.contains("unused"));
+
+    let bytes = binary(&m, options);
+    let int = [&b"priority"[..], &[0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, b'S']].concat();
+    let real = [&b"scale"[..], &[1, 0, 0, 0], &0.5_f64.to_le_bytes(), b"S"].concat();
+    for expected in [int, real] {
+        assert!(bytes.windows(expected.len()).any(|window| window == expected));
+    }
+
+    for file in [s.as_bytes(), &bytes] {
+        assert_eq!(read_nl(file).unwrap().resolved_variables().len(), 2);
+    }
+}
+
+#[test]
+fn options_that_do_not_fit_the_model_are_rejected() {
+    let m = reordered();
+    let x = m.variable_id("x").unwrap();
+    let row = m.constraint_id("linear").unwrap();
+    let with = |change: &dyn Fn(&mut WriteOptions)| {
+        let mut options = WriteOptions::default();
+        change(&mut options);
+        match to_nl_string_with(&m, &options).unwrap_err() {
+            IoError::InvalidNlOption { option, message } => (option, message),
+            error => panic!("{error}"),
+        }
+    };
+    let variables = |values| SuffixValues::Int(SuffixTarget::Variables(values));
+    for (name, values, expected) in [
+        ("a", variables(vec![(VarId(9), 1)]), "`a`: VarId(9) is not in the model"),
+        ("a", variables(vec![(x, 1), (x, 2)]), "`a`: VarId(0) is listed twice"),
+        ("a b", variables(vec![(x, 1)]), "`a b`: the name is empty or contains whitespace"),
+    ] {
+        let (option, message) = with(&|o| o.suffixes = vec![suffix(name, values.clone())]);
+        assert_eq!((option, message.as_str()), ("suffixes", expected));
+    }
+
+    let twice = [
+        suffix("a", variables(vec![(x, 1)])),
+        suffix("a", SuffixValues::Real(SuffixTarget::Variables(vec![(x, 1.5)]))),
+    ];
+    let (option, message) = with(&|o| o.suffixes = twice.to_vec());
+    let expected = "`a`: the name is used twice for the same target";
+    assert_eq!((option, message.as_str()), ("suffixes", expected));
+
+    let (option, message) = with(&|o| {
+        let name = "f\n0".into();
+        let n_args = ArgumentCount::Exact(1);
+        o.functions = vec![ImportedFunction { name, allow_string_args: false, n_args }];
+    });
+    let expected = "`f\n0`: the name is empty or contains whitespace";
+    assert_eq!((option, message.as_str()), ("functions", expected));
+
+    let (option, message) = with(&|o| o.dual_init = vec![(row, 1.0), (row, 2.0)]);
+    assert_eq!((option, message.as_str()), ("dual_init", "ConstraintId(0) is listed twice"));
+
+    let (option, message) = with(&|o| o.complementarity = vec![(row, x), (row, x)]);
+    assert_eq!(
+        (option, message.as_str()),
+        ("complementarity", "constraint `linear` is listed twice")
+    );
+
+    let curved = m.constraint_id("curved").unwrap();
+    let (_, message) = with(&|o| o.complementarity = vec![(curved, x)]);
+    let expected = "constraint `curved` cannot complement variable `x`, which has a lower bound \
+                    only, so the constraint must be `body >= rhs`";
+    assert_eq!(message, expected);
+
+    let m = Model::untyped("feasibility");
+    variable!(m, _x);
+    objective!(m, Feasibility);
+    let values = SuffixValues::Int(SuffixTarget::Objective(1));
+    let options = WriteOptions { suffixes: vec![suffix("goal", values)], ..Default::default() };
+    assert!(to_nl_string_with(&m, &options).is_err());
+}
+
+#[test]
+fn complementarity_is_declared_in_the_header() {
+    let m = Model::untyped("comp");
+    variable!(m, at_zero >= 0.0);
+    variable!(m, shifted >= 1.0);
+    variable!(m, below <= 4.0);
+    variable!(m, 0.0 <= both <= 2.0);
+    variable!(m, free);
+    let sum = at_zero + shifted + below + both + free;
+    let unbounded = Interval { lower: f64::NEG_INFINITY, upper: f64::INFINITY };
+    let rows = [
+        m.add_constraint("low", (&sum + 1.0).ge(3.0)).row_id(),
+        m.add_constraint("curved", (below.exp() + shifted).ge(5.0)).row_id(),
+        m.add_constraint("high", (&sum).le(7.0)).row_id(),
+        m.add_constraint("open", Constraint::new((&sum + 6.0).into_function(), unbounded)).row_id(),
+        m.add_constraint("equal", (&sum).eq(8.0)).row_id(),
+    ];
+    objective!(m, Min, at_zero);
+    let ids = ["at_zero", "shifted", "below", "both", "free"].map(|n| m.variable_id(n).unwrap());
+    let options = WriteOptions {
+        complementarity: rows.into_iter().zip(ids).collect(),
+        ..WriteOptions::ascii_lean()
+    };
+    let s = to_nl_string_with(&m, &options).unwrap();
+    assert_eq!(s.lines().nth(2), Some(" 1 0 3 1 1 2"), "{s}");
+    assert!(s.contains("\nr\n5 1 3\n5 1 2\n5 2 1\n5 3 4\n4 8\n"), "{s}");
+
+    for file in [s.as_bytes(), &binary(&m, options)] {
+        let error = read_nl(file).unwrap_err();
+        assert!(
+            matches!(&error, IoError::UnsupportedNl { section, feature }
+                if section == "r" && feature == "complementarity"),
+            "{error}"
+        );
+    }
+    assert!(s.contains("C0\no0\nn-5\no44\nv0\nC1\nn-2\nC2\nn-7\nC3\nn6\nC4\nn0\n"), "{s}");
 }
 
 #[test]

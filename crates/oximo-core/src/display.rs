@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use oximo_expr::{Expr, ExprId, render_expr};
+use oximo_expr::{Expr, ExprArena, ExprId, RenderLimit, VarId};
 
 use crate::constraint::{ConstraintId, Sense};
 use crate::domain::Domain;
@@ -29,6 +29,28 @@ fn fmt_num(v: f64) -> String {
     if v == 0.0 { "0".to_string() } else { format!("{v}") }
 }
 
+/// Write one expression, cut at [`DISPLAY_LIMIT`](crate::DISPLAY_LIMIT) unless `f` is alternate.
+pub(crate) fn write_expr(
+    f: &mut fmt::Formatter<'_>,
+    arena: &ExprArena,
+    id: ExprId,
+    resolve: &impl Fn(VarId) -> String,
+) -> fmt::Result {
+    let limit = render_limit(f);
+    oximo_expr::write_expr(f, arena, id, resolve, limit)
+}
+
+fn render_limit(f: &fmt::Formatter<'_>) -> RenderLimit {
+    if f.alternate() { RenderLimit::Unlimited } else { RenderLimit::default() }
+}
+
+/// Write one indented line.
+pub(crate) fn write_line(f: &mut fmt::Formatter<'_>, item: &impl fmt::Display) -> fmt::Result {
+    f.write_str("  ")?;
+    item.fmt(f)?;
+    f.write_str("\n")
+}
+
 /// Displays one expression as infix algebra, e.g. `3 x + 4 y - z`.
 /// Built by [`Model::display_expr`](crate::ModelCore::display_expr)/[`Model::display_expr_id`](crate::ModelCore::display_expr_id).
 #[derive(Debug)]
@@ -41,7 +63,7 @@ impl fmt::Display for ExprDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let arena = self.model.arena.borrow();
         let vars = self.model.variables.borrow();
-        f.write_str(&render_expr(&arena, self.id, &|v| var_name(&vars, v)))
+        write_expr(f, &arena, self.id, &|v| var_name(&vars, v))
     }
 }
 
@@ -60,21 +82,15 @@ impl fmt::Display for ConstraintDisplay<'_> {
         let constraints = self.model.constraints.borrow();
         let c = &constraints[self.id.index()];
         let resolve = |v| var_name(&vars, v);
-        let expr = render_expr(&arena, c.lhs, &resolve);
         write!(f, "{}: ", c.name)?;
+        if c.is_range() {
+            write!(f, "{} {} ", fmt_num(c.lower), Sense::Le)?;
+        }
+        write_expr(f, &arena, c.lhs, &resolve)?;
         match c.as_single() {
-            Some((sense, rhs)) => write!(f, "{expr} {sense} {}", fmt_num(rhs))?,
-            None if c.is_range() => {
-                write!(
-                    f,
-                    "{} {} {expr} {} {}",
-                    fmt_num(c.lower),
-                    Sense::Le,
-                    Sense::Le,
-                    fmt_num(c.upper)
-                )?;
-            }
-            None => write!(f, "{expr} free")?,
+            Some((sense, rhs)) => write!(f, " {sense} {}", fmt_num(rhs))?,
+            None if c.is_range() => write!(f, " {} {}", Sense::Le, fmt_num(c.upper))?,
+            None => f.write_str(" free")?,
         }
         if !c.active {
             f.write_str(" (inactive)")?;
@@ -101,7 +117,9 @@ impl fmt::Display for ObjectiveDisplay<'_> {
         let Some((sense, expr)) = obj else {
             return f.write_str("(no objective)");
         };
-        write!(f, "{sense} {}", ExprDisplay { model: self.model, id: expr })
+        write!(f, "{sense} ")?;
+
+        ExprDisplay { model: self.model, id: expr }.fmt(f)
     }
 }
 
@@ -132,14 +150,15 @@ impl fmt::Display for IndicatorDisplay<'_> {
         let indicators = self.model.indicator_constraints.borrow();
         let c = &indicators[self.id.index()];
         let resolve = |v| var_name(&vars, v);
-        let expr = render_expr(&arena, c.lhs, &resolve);
         write!(f, "{}: {} = {} -> ", c.name, resolve(c.trigger), u8::from(c.active_value))?;
+        if c.is_range() {
+            write!(f, "{} <= ", fmt_num(c.lower))?;
+        }
+        write_expr(f, &arena, c.lhs, &resolve)?;
         match c.as_single() {
-            Some((sense, rhs)) => write!(f, "{expr} {sense} {}", fmt_num(rhs))?,
-            None if c.is_range() => {
-                write!(f, "{} <= {expr} <= {}", fmt_num(c.lower), fmt_num(c.upper))?;
-            }
-            None => write!(f, "{expr} free")?,
+            Some((sense, rhs)) => write!(f, " {sense} {}", fmt_num(rhs))?,
+            None if c.is_range() => write!(f, " <= {}", fmt_num(c.upper))?,
+            None => f.write_str(" free")?,
         }
         if !c.active {
             f.write_str(" (inactive)")?;
@@ -186,24 +205,31 @@ impl fmt::Display for SocDisplay<'_> {
 /// `||w|| <= t` or `||w||^2 <= 2 (u) (v), u >= 0, v >= 0`.
 pub(crate) fn write_soc_body(
     f: &mut fmt::Formatter<'_>,
-    arena: &oximo_expr::ExprArena,
+    arena: &ExprArena,
     terms: &[ExprId],
     head: crate::SocHead<ExprId>,
-    resolve: &impl Fn(oximo_expr::VarId) -> String,
+    resolve: &impl Fn(VarId) -> String,
 ) -> fmt::Result {
     f.write_str("||")?;
     for (i, t) in terms.iter().enumerate() {
         if i > 0 {
             f.write_str(", ")?;
         }
-        f.write_str(&render_expr(arena, *t, resolve))?;
+        write_expr(f, arena, *t, resolve)?;
     }
     match head {
         crate::SocHead::Standard(t) => {
-            write!(f, "|| {} {}", Sense::Le, render_expr(arena, t, resolve))
+            write!(f, "|| {} ", Sense::Le)?;
+            write_expr(f, arena, t, resolve)
         }
         crate::SocHead::Rotated(u, v) => {
-            let (u, v) = (render_expr(arena, u, resolve), render_expr(arena, v, resolve));
+            let limit = render_limit(f);
+            let mut text = [String::new(), String::new()];
+            for (text, id) in text.iter_mut().zip([u, v]) {
+                oximo_expr::write_expr(text, arena, id, resolve, limit)?;
+            }
+
+            let [u, v] = text;
             write!(f, "||^2 {} 2 ({u}) ({v}), {u} {} 0, {v} {} 0", Sense::Le, Sense::Ge, Sense::Ge)
         }
     }
@@ -310,10 +336,11 @@ impl fmt::Display for ModelCore {
         }
 
         if self.is_feasibility() || self.objective.borrow().is_some() {
-            writeln!(f, "{}", self.display_objective())?;
+            self.display_objective().fmt(f)?;
+            writeln!(f)?;
         }
         #[cfg(feature = "gdp")]
-        write!(f, "{}", self.display_gdp())?;
+        self.display_gdp().fmt(f)?;
         let n_constraints = self.constraints.borrow().len();
         let n_socs = self.soc_constraints.borrow().len();
         let n_sos = self.sos_constraints.borrow().len();
@@ -326,11 +353,11 @@ impl fmt::Display for ModelCore {
             writeln!(f, "s.t.")?;
 
             for i in 0..n_constraints {
-                writeln!(f, "  {}", self.display_row(ConstraintId(i)))?;
+                write_line(f, &self.display_row(ConstraintId(i)))?;
             }
 
             for i in 0..n_socs {
-                writeln!(f, "  {}", self.display_soc(SocConstraintId(i)))?;
+                write_line(f, &self.display_soc(SocConstraintId(i)))?;
             }
             for constraint in self.psd_constraints.borrow().iter() {
                 let arena = self.arena.borrow();
@@ -346,15 +373,15 @@ impl fmt::Display for ModelCore {
                     if index > 0 {
                         f.write_str(", ")?;
                     }
-                    f.write_str(&render_expr(&arena, entry, &|v| var_name(&vars, v)))?;
+                    write_expr(f, &arena, entry, &|v| var_name(&vars, v))?;
                 }
                 writeln!(f, "] in PSD{}", if constraint.active { "" } else { " (inactive)" })?;
             }
             for i in 0..n_sos {
-                writeln!(f, "  {}", self.display_sos(SosConstraintId(i)))?;
+                write_line(f, &self.display_sos(SosConstraintId(i)))?;
             }
             for i in 0..n_indicators {
-                writeln!(f, "  {}", self.display_indicator(IndicatorConstraintId(i)))?;
+                write_line(f, &self.display_indicator(IndicatorConstraintId(i)))?;
             }
         }
         {
@@ -410,13 +437,13 @@ impl fmt::Display for SemanticConstraintDisplay<'_> {
             .ok_or(fmt::Error)?;
         match record.id {
             crate::SemanticConstraintId::SecondOrderCone(id) => {
-                return write!(f, "{}", self.model.display_soc(id));
+                return self.model.display_soc(id).fmt(f);
             }
             crate::SemanticConstraintId::SpecialOrderedSet(id) => {
-                return write!(f, "{}", self.model.display_sos(id));
+                return self.model.display_sos(id).fmt(f);
             }
             crate::SemanticConstraintId::Indicator(id) => {
-                return write!(f, "{}", self.model.display_indicator(id));
+                return self.model.display_indicator(id).fmt(f);
             }
             _ => {}
         }
@@ -426,7 +453,7 @@ impl fmt::Display for SemanticConstraintDisplay<'_> {
             crate::FunctionRepresentationRef::Scalar(root) => Some(root),
             _ => None,
         } {
-            write!(f, "{}", self.model.display_expr_id(root))?;
+            self.model.display_expr_id(root).fmt(f)?;
         } else {
             write!(f, "{:?}", record.pair.function)?;
         }

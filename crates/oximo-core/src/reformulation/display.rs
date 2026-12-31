@@ -3,6 +3,7 @@
 use std::fmt;
 
 use super::{IndicatorReformulationArtifacts, SosReformulationArtifacts};
+use crate::display::write_line;
 use crate::{ConstraintId, ModelCore};
 
 /// Displays a reformulation's generated variables and rows using model names.
@@ -122,13 +123,17 @@ impl fmt::Display for ReformulationDisplay<'_> {
         match self.report {
             Report::Sos(report) => {
                 writeln!(f, "{report}")?;
-                writeln!(f, "source: {}", model.display_sos(report.source))?;
+                f.write_str("source: ")?;
+                model.display_sos(report.source).fmt(f)?;
+                writeln!(f)?;
                 write_variables(f, model, report.generated_variables(model))?;
                 write_rows(f, model, report.constraints.iter().map(|id| id.raw_id()))
             }
             Report::Indicator(report) => {
                 writeln!(f, "{report}")?;
-                writeln!(f, "source: {}", model.display_indicator(report.source))?;
+                f.write_str("source: ")?;
+                model.display_indicator(report.source).fmt(f)?;
+                writeln!(f)?;
                 write_rows(f, model, report.constraints.iter().map(|id| id.raw_id()))
             }
             #[cfg(feature = "gdp")]
@@ -148,7 +153,7 @@ impl fmt::Display for ReformulationDisplay<'_> {
                         let id = crate::SocConstraintId(
                             u32::try_from(index).expect("SOC constraint ID fits u32"),
                         );
-                        writeln!(f, "  {}", model.display_soc(id))?;
+                        write_line(f, &model.display_soc(id))?;
                     }
                 }
                 if !report.hull_quadratic_fallbacks.is_empty() {
@@ -190,7 +195,7 @@ fn write_rows(
     }
     writeln!(f, "s.t.")?;
     for id in rows {
-        writeln!(f, "  {}", model.display_row(id))?;
+        write_line(f, &model.display_row(id))?;
     }
     Ok(())
 }

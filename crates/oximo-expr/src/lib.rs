@@ -29,7 +29,7 @@ mod sync;
 mod visit;
 
 pub use affine_builder::AffineBuilder;
-pub use affine_split::{AffineResidual, split_affine};
+pub use affine_split::{AffineResidual, WeightedExpr, split_affine};
 pub use analysis::ExpressionOperator;
 #[doc(hidden)]
 pub use analysis::{ExpressionAnalysis, ExpressionSummary};
@@ -55,14 +55,14 @@ pub use hessian::{
     HessianConversionError, HessianConversionErrorKind, LowerTriangularHessian,
     QuadraticImportError,
 };
-pub use linear::{LinearTerms, SignedExpr, describe_nonlinear_term, extract_linear, split_linear};
+pub use linear::{LinearTerms, describe_nonlinear_term, extract_linear, split_linear};
 pub use model_error::{Bound, ModelError};
 #[doc(hidden)]
 pub use ops::ExtremaBuilder;
 pub use ops::dot;
 pub use quadratic::{QuadraticTerms, extract_quadratic, extract_quadratic_shared};
 pub use quadratic_builder::{QuadraticBuildError, QuadraticBuilder};
-pub use render::{render_expr, render_linear_terms};
+pub use render::{DISPLAY_LIMIT, RenderLimit, render_expr, render_linear_terms, write_expr};
 pub use simplify::simplify;
 pub use sum_support::{WeightedTerm, weighted_term};
 pub use visit::{Visitor, walk, walk_shared};

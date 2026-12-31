@@ -14,8 +14,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use oximo_core::{Domain, Expr, Model, ObjectiveSense};
+use oximo_core::{Domain, Expr, Model, ObjectiveSense, VariableHandle};
+use oximo_expr::AffineBuilder;
+use rustc_hash::FxHashMap;
 
+use super::attachments::REAL_SUFFIX;
 use crate::error::IoError;
 
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +37,7 @@ struct Header {
     nl_int_b: usize,
     nl_int_c: usize,
     nl_int_o: usize,
+    n_defined: usize,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +51,15 @@ struct Parsed {
     objective: Option<(ObjectiveSense, Node)>,
     jac: Vec<Vec<(usize, f64)>>,
     grad: Vec<(usize, f64)>,
+    definitions: Vec<Definition>,
+}
+
+/// One `V` segment, where variable `index` stands for `linear + body`.
+#[derive(Debug)]
+struct Definition {
+    index: usize,
+    linear: Vec<(usize, f64)>,
+    body: Node,
 }
 
 #[derive(Debug, Clone)]
@@ -149,18 +162,33 @@ fn parse_header(lines: &[String]) -> Result<(Header, Option<String>), IoError> {
     if lines.len() < 10 {
         return Err(invalid("header", "expected ten lines"));
     }
+
     let (first, comment) = split_comment(&lines[0]);
     let mut f = first.split_whitespace();
     let magic = f.next().unwrap_or_default();
     if magic != "g3" && magic != "b3" {
         return Err(invalid("header", format!("unsupported header {magic}")));
     }
+
     let name =
         comment.and_then(|c| c.strip_prefix("problem ").map(str::trim).map(ToOwned::to_owned));
     let a = nums(&lines[1], 5)?;
     let b = nums(&lines[2], 2)?;
     let d = nums(&lines[4], 3)?;
     let i = nums(&lines[6], 5)?;
+    if magic == "b3" && nums(&lines[5], 2)?.get(2).is_some_and(|&kind| kind > 1) {
+        return Err(IoError::UnsupportedNl {
+            section: "header".into(),
+            feature: "binary numbers that are not little-endian".into(),
+        });
+    }
+
+    let n_defined = nums(&lines[9], 5)?
+        .iter()
+        .take(5)
+        .try_fold(a[0], |total, &n| total.checked_add(n))
+        .ok_or_else(|| invalid("header", "invalid counts"))?
+        - a[0];
     let h = Header {
         n_var: a[0],
         n_con: a[1],
@@ -176,6 +204,7 @@ fn parse_header(lines: &[String]) -> Result<(Header, Option<String>), IoError> {
         nl_int_b: i[2],
         nl_int_c: i[3],
         nl_int_o: i[4],
+        n_defined,
     };
     if h.n_obj > 1 || h.n_var == usize::MAX {
         return Err(invalid("header", "invalid counts"));
@@ -245,11 +274,9 @@ fn parse_ascii_segment(
             section: tag.to_string(),
             feature: "logical/network constraints".into(),
         }),
-        // TODO: retain suffixes/duals and model defined variables once the
-        // core model has a representation for these semantic sections.
-        'V' => {
-            Err(IoError::UnsupportedNl { section: "V".into(), feature: "defined variables".into() })
-        }
+        // TODO: retain suffixes/duals once the core model has a representation
+        // for these semantic sections.
+        'V' => parse_ascii_v(line, lines, pos, parsed),
         _ => Err(invalid("body", format!("unknown segment {tag}"))),
     }
 }
@@ -271,6 +298,30 @@ fn parse_ascii_c(
         parsed.c_expr.resize(header.n_con, None);
     }
     parsed.c_expr[idx] = Some(node);
+    Ok(())
+}
+
+fn parse_ascii_v(
+    line: &str,
+    lines: &[String],
+    pos: &mut usize,
+    parsed: &mut Parsed,
+) -> Result<(), IoError> {
+    let fields = nums(&line[1..], 3).map_err(|_| invalid("V", "invalid segment header"))?;
+    let (index, n) = (fields[0], fields[1]);
+    *pos += 1;
+    let mut linear = Vec::with_capacity(bounded_capacity(n, lines.len().saturating_sub(*pos)));
+    for _ in 0..n {
+        let values = record(lines, pos, "V")?;
+        if values.len() != 2 {
+            return Err(invalid("V", "expected index and coefficient"));
+        }
+        linear.push((as_index(values[0])?, values[1]));
+    }
+
+    let body = parse_expr(lines, pos, 0)?;
+    parsed.definitions.push(Definition { index, linear, body });
+
     Ok(())
 }
 
@@ -308,8 +359,13 @@ fn parse_ascii_r(
         }
         let row_type =
             u8::try_from(as_index(vals[0])?).map_err(|_| invalid("r", "row type out of range"))?;
+        if row_type == 5 {
+            return Err(complementarity());
+        }
+
         parsed.rows.push((row_type, vals[1..].to_vec()));
     }
+
     Ok(())
 }
 
@@ -433,6 +489,11 @@ impl<'a> Bin<'a> {
         self.pos = end;
         Ok(f64::from_le_bytes(x.try_into().unwrap()))
     }
+
+    /// Type of a bound, a digit character. Other bytes give an invalid type.
+    fn bound_type(&mut self) -> Result<u8, IoError> {
+        Ok(self.byte()?.wrapping_sub(b'0'))
+    }
 }
 
 fn parse_binary_body(bytes: &[u8], p: &mut Parsed) -> Result<(), IoError> {
@@ -458,6 +519,7 @@ fn parse_binary_segment(
 ) -> Result<(), IoError> {
     match tag {
         'C' => parse_binary_c(b, p, h),
+        'V' => parse_binary_v(b, p),
         'O' => parse_binary_o(b, p),
         'r' => parse_binary_r(b, p, h),
         'b' => parse_binary_b(b, p, h),
@@ -467,11 +529,10 @@ fn parse_binary_segment(
         'S' => skip_binary_suffix(b),
         'J' => parse_binary_j(b, p, h),
         'G' => parse_binary_g(b, p),
-        'F' | 'V' | 'L' | 'N' => Err(IoError::UnsupportedNl {
+        'F' | 'L' | 'N' => Err(IoError::UnsupportedNl {
             section: tag.to_string(),
             feature: match tag {
                 'F' => "imported functions",
-                'V' => "defined variables",
                 'L' | 'N' => "logical/network constraints",
                 _ => unreachable!(),
             }
@@ -494,6 +555,21 @@ fn parse_binary_c(b: &mut Bin<'_>, p: &mut Parsed, h: Header) -> Result<(), IoEr
     Ok(())
 }
 
+fn parse_binary_v(b: &mut Bin<'_>, p: &mut Parsed) -> Result<(), IoError> {
+    let index = nonneg(b.i32()?, "V index")?;
+    let n = nonneg(b.i32()?, "V count")?;
+    let _owner = nonneg(b.i32()?, "V owner")?;
+    let mut linear = Vec::with_capacity(bounded_capacity(n, b.bytes.len().saturating_sub(b.pos)));
+    for _ in 0..n {
+        linear.push((nonneg(b.i32()?, "V variable index")?, b.f64()?));
+    }
+
+    let body = parse_binary_expr(b, 0)?;
+    p.definitions.push(Definition { index, linear, body });
+
+    Ok(())
+}
+
 fn parse_binary_o(b: &mut Bin<'_>, p: &mut Parsed) -> Result<(), IoError> {
     let _idx = nonneg(b.i32()?, "O index")?;
     let sense = match b.i32()? {
@@ -507,27 +583,23 @@ fn parse_binary_o(b: &mut Bin<'_>, p: &mut Parsed) -> Result<(), IoError> {
 
 fn parse_binary_r(b: &mut Bin<'_>, p: &mut Parsed, h: Header) -> Result<(), IoError> {
     for _ in 0..h.n_con {
-        let ty = b.i32()?;
+        let ty = b.bound_type()?;
         let vals = match ty {
             0 => vec![b.f64()?, b.f64()?],
             1 | 2 | 4 => vec![b.f64()?],
             3 => vec![],
-            5 => {
-                return Err(IoError::UnsupportedNl {
-                    section: "r".into(),
-                    feature: "complementarity".into(),
-                });
-            }
+            5 => return Err(complementarity()),
             _ => return Err(invalid("r", "invalid row type")),
         };
-        p.rows.push((u8::try_from(ty).unwrap(), vals));
+        p.rows.push((ty, vals));
     }
+
     Ok(())
 }
 
 fn parse_binary_b(b: &mut Bin<'_>, p: &mut Parsed, h: Header) -> Result<(), IoError> {
     for _ in 0..h.n_var {
-        let ty = b.i32()?;
+        let ty = b.bound_type()?;
         let bounds = match ty {
             0 => (b.f64()?, b.f64()?),
             1 => (f64::NEG_INFINITY, b.f64()?),
@@ -541,6 +613,7 @@ fn parse_binary_b(b: &mut Bin<'_>, p: &mut Parsed, h: Header) -> Result<(), IoEr
         };
         p.bounds.push(bounds);
     }
+
     Ok(())
 }
 
@@ -570,7 +643,7 @@ fn skip_binary_duals(b: &mut Bin<'_>) -> Result<(), IoError> {
 }
 
 fn skip_binary_suffix(b: &mut Bin<'_>) -> Result<(), IoError> {
-    let _kind = b.i32()?;
+    let kind = b.i32()?;
     let n = nonneg(b.i32()?, "S count")?;
     let name_len = nonneg(b.i32()?, "S name length")?;
     let end =
@@ -581,7 +654,11 @@ fn skip_binary_suffix(b: &mut Bin<'_>) -> Result<(), IoError> {
     b.pos = end;
     for _ in 0..n {
         let _ = b.i32()?;
-        let _ = b.f64()?;
+        if kind & REAL_SUFFIX == 0 {
+            let _ = b.i32()?;
+        } else {
+            let _ = b.f64()?;
+        }
     }
     Ok(())
 }
@@ -770,22 +847,15 @@ fn build_model(
         if let Some(Some(v)) = starts.get(j) {
             b = b.initial(*v);
         }
-        vars.push(b.build().as_dynamic());
+        vars.push(b.build());
     }
+    let vars = define_variables(&m, vars, p.definitions, h.n_defined)?;
     let mut exprs = Vec::with_capacity(h.n_con);
     let c_nodes = p.c_expr.into_iter().chain(std::iter::repeat_with(|| None));
     for (j, base) in c_nodes.take(h.n_con).enumerate() {
         let base = base.unwrap_or(Node::Const(0.0));
-        let mut e = lower(&m, &vars, base, 0)?;
-        if let Some(entries) = p.jac.get(j) {
-            for &(v, c) in entries {
-                if v >= vars.len() {
-                    return Err(invalid("J", "variable index out of range"));
-                }
-                e.add_term(c, &vars[v]);
-            }
-        }
-        exprs.push(e);
+        let entries = p.jac.get(j).map_or(&[][..], Vec::as_slice);
+        exprs.push(lower_with_linear(&m, &vars, base, entries, "J")?);
     }
     for (j, expr) in exprs.into_iter().enumerate() {
         let (kind, vals) = &p.rows[j];
@@ -807,13 +877,7 @@ fn build_model(
         m.__feasibility();
     } else {
         let (sense, node) = p.objective.ok_or_else(|| invalid("O", "missing objective record"))?;
-        let mut e = lower(&m, &vars, node, 0)?;
-        for &(v, c) in &p.grad {
-            if v >= vars.len() {
-                return Err(invalid("G", "variable index out of range"));
-            }
-            e.add_term(c, &vars[v]);
-        }
+        let e = lower_with_linear(&m, &vars, node, &p.grad, "G")?;
         match sense {
             ObjectiveSense::Minimize => m.__minimize(e),
             ObjectiveSense::Maximize => m.__maximize(e),
@@ -822,17 +886,122 @@ fn build_model(
     Ok(m)
 }
 
+/// What the `v<i>` tokens of an expression refer to.
+struct Variables<'a> {
+    decision: Vec<VariableHandle<'a>>,
+    defined: FxHashMap<usize, Expr<'a>>,
+    n_defined: usize,
+}
+
+impl<'a> Variables<'a> {
+    fn get(&self, index: usize, section: &'static str) -> Result<Expr<'a>, IoError> {
+        if let Some(variable) = self.decision.get(index) {
+            return Ok(variable.as_dynamic());
+        }
+        if let Some(expression) = self.defined.get(&index) {
+            return Ok(expression.clone());
+        }
+        Err(invalid(
+            section,
+            if self.declares(index) {
+                "defined variable used before its definition"
+            } else {
+                "variable index out of range"
+            },
+        ))
+    }
+
+    fn declares(&self, index: usize) -> bool {
+        index.checked_sub(self.decision.len()).is_some_and(|i| i < self.n_defined)
+    }
+}
+
+fn define_variables<'a>(
+    m: &'a ModelCore,
+    decision: Vec<VariableHandle<'a>>,
+    definitions: Vec<Definition>,
+    n_defined: usize,
+) -> Result<Variables<'a>, IoError> {
+    let mut vars = Variables { decision, defined: FxHashMap::default(), n_defined };
+    for Definition { index, linear, body } in definitions {
+        if !vars.declares(index) {
+            return Err(invalid("V", "defined variable index out of range"));
+        }
+
+        if vars.defined.contains_key(&index) {
+            return Err(invalid("V", "duplicate defined variable"));
+        }
+
+        if linear.iter().any(|(_, c)| c.is_nan()) {
+            return Err(invalid("V", "NaN coefficient"));
+        }
+
+        let value = lower_with_linear(m, &vars, body, &linear, "V")?;
+        vars.defined.insert(index, value);
+    }
+
+    if vars.defined.len() != n_defined {
+        let found = vars.defined.len();
+        return Err(invalid("V", format!("expected {n_defined} defined variables, found {found}")));
+    }
+
+    Ok(vars)
+}
+
+/// Lower `body` plus the linear terms of a `J`, `G` or `V` segment.
+fn lower_with_linear<'a>(
+    m: &'a ModelCore,
+    vars: &Variables<'a>,
+    body: Node,
+    terms: &[(usize, f64)],
+    section: &'static str,
+) -> Result<Expr<'a>, IoError> {
+    let mut decision = Vec::with_capacity(terms.len());
+    let mut defined = Vec::new();
+    for &(index, coefficient) in terms {
+        if let Some(variable) = vars.decision.get(index) {
+            if coefficient != 0.0 {
+                decision.push((coefficient, *variable));
+            }
+        } else if section == "V" {
+            defined.push((coefficient, vars.get(index, section)?));
+        } else {
+            return Err(invalid(section, "variable index out of range"));
+        }
+    }
+
+    let mut value = if let Some((_, first)) = decision.first() {
+        let mut linear = AffineBuilder::with_capacity(first.arena(), decision.len());
+        for &(coefficient, variable) in &decision {
+            linear.add_term(coefficient, variable);
+        }
+
+        if let Node::Const(constant) = body {
+            linear.add_constant(constant);
+            linear.finish().as_dynamic()
+        } else {
+            lower(m, vars, body, 0)? + linear.finish()
+        }
+    } else {
+        lower(m, vars, body, 0)?
+    };
+
+    for (coefficient, variable) in defined {
+        value.add_term(coefficient, variable);
+    }
+
+    Ok(value)
+}
+
 fn lower<'a>(
     m: &'a ModelCore,
-    vars: &[Expr<'a>],
+    vars: &Variables<'a>,
     n: Node,
     depth: usize,
 ) -> Result<Expr<'a>, IoError> {
     match n {
         Node::Const(x) => Ok(m.__constant(x).as_dynamic()),
-        Node::Var(i) => {
-            vars.get(i).cloned().ok_or_else(|| invalid("expression", "variable index out of range"))
-        }
+        Node::Var(i) => vars.get(i, "expression"),
         Node::Unary(c, a) => {
             let child_depth = next_expression_depth(depth)?;
             let x = lower(m, vars, *a, child_depth)?;
@@ -917,7 +1086,7 @@ fn domains(h: &Header) -> Vec<Domain> {
     let mut d = Vec::with_capacity(h.n_var);
     let both = h.nl_both;
     let c = h.nl_c.saturating_sub(both);
-    let o = h.nl_o.saturating_sub(both);
+    let o = h.nl_o.saturating_sub(h.nl_c);
     for (n, int) in [(both, h.nl_int_b), (c, h.nl_int_c), (o, h.nl_int_o)] {
         d.extend(std::iter::repeat_n(Domain::Real, n.saturating_sub(int)));
         d.extend(std::iter::repeat_n(Domain::Integer, int.min(n)));
@@ -945,7 +1114,7 @@ fn decode_bound(v: &[f64]) -> Result<(f64, f64), IoError> {
     let kind = as_index(v[0])?;
     Ok(match (kind, v.get(1).copied(), v.get(2).copied()) {
         (0, Some(a), Some(b)) => (a, b),
-        (1, _, Some(b)) => (f64::NEG_INFINITY, b),
+        (1, Some(b), _) => (f64::NEG_INFINITY, b),
         (2, Some(a), _) => (a, f64::INFINITY),
         (3, _, _) => (f64::NEG_INFINITY, f64::INFINITY),
         (4, Some(a), _) => (a, a),
@@ -1000,6 +1169,10 @@ fn ensure_unique(xs: &[String], what: &str) -> Result<(), IoError> {
 }
 fn invalid(section: &str, message: impl Into<String>) -> IoError {
     IoError::InvalidNl { section: section.into(), message: message.into() }
+}
+
+fn complementarity() -> IoError {
+    IoError::UnsupportedNl { section: "r".into(), feature: "complementarity".into() }
 }
 
 fn bounded_capacity(requested: usize, remaining: usize) -> usize {
@@ -1171,10 +1344,87 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_function_and_defined_variable_sections() {
-        for (tag, feature) in [('F', "imported functions"), ('V', "defined variables")] {
-            let text = format!("{}{}\n", header(0, 0, 0), tag);
-            assert_unsupported(read_nl(text.as_bytes()), &tag.to_string(), feature);
+    fn rejects_unsupported_function_section() {
+        let text = format!("{}F\n", header(0, 0, 0));
+        assert_unsupported(read_nl(text.as_bytes()), "F", "imported functions");
+    }
+
+    #[test]
+    fn reads_defined_variables_with_linear_terms() {
+        let header = header(2, 0, 1).replace(
+            " 0 0 0 0 0\n 0 0\n 0 0\n 0 0 0 0 0\n",
+            " 0 0 0 0 0\n 0 0\n 0 0\n 0 0 0 0 2\n",
+        );
+        let text = format!(
+            "{header}V2 1 1\n1 3\no2\nv0\nv0\nV3 0 1\no0\nv2\nn1\nO0 0\no2\nv3\nv2\nb\n3\n3\n"
+        );
+        let m = read_nl(text.as_bytes()).unwrap();
+        let objective = m.try_objective().unwrap().expr;
+        let value = oximo_expr::evaluate(&m.arena(), objective, &&[2.0, 5.0][..]).unwrap();
+        let t = 2.0 * 2.0 + 3.0 * 5.0;
+        assert_eq!(value, (t + 1.0) * t);
+    }
+
+    #[test]
+    fn linear_part_can_use_an_earlier_defined_variable() {
+        let mut lines: Vec<String> = header(1, 0, 1).lines().map(str::to_owned).collect();
+        lines[9] = " 0 0 0 0 2".into();
+        let text = format!(
+            "{}\nV1 0 1\no41\nv0\nV2 2 1\n0 2\n1 -3\nn4\nO0 0\nv2\nb\n3\n",
+            lines.join("\n")
+        );
+        let m = read_nl(text.as_bytes()).unwrap();
+        let objective = m.try_objective().unwrap().expr;
+        let value = oximo_expr::evaluate(&m.arena(), objective, &&[0.7][..]).unwrap();
+        assert!((value - (2.0 * 0.7 - 3.0 * 0.7_f64.sin() + 4.0)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn rejects_an_incomplete_common_expression_count() {
+        let mut lines: Vec<String> = header(1, 0, 1).lines().map(str::to_owned).collect();
+        lines[9] = " 0 0 0 0".into();
+        let text = format!("{}\nO0 0\nv0\nb\n3\n", lines.join("\n"));
+        assert!(matches!(read_nl(text.as_bytes()), Err(IoError::InvalidNl { .. })));
+    }
+
+    #[test]
+    fn rejects_invalid_defined_variables() {
+        let read = |count: usize, body: &str| {
+            let mut lines: Vec<String> = header(1, 0, 1).lines().map(str::to_owned).collect();
+            lines[9] = format!(" 0 0 0 0 {count}");
+            read_nl(format!("{}\n{body}O0 0\nv1\nb\n3\n", lines.join("\n")).as_bytes())
+        };
+        let one = "V1 0 1\no41\nv0\n";
+        assert!(read(1, one).is_ok());
+
+        for (count, body, section, message) in [
+            (0, one, "V", "defined variable index out of range"),
+            (1, "V0 0 1\nv0\n", "V", "defined variable index out of range"),
+            (1, "V2 0 1\nv0\n", "V", "defined variable index out of range"),
+            (
+                usize::MAX - 1,
+                "V1 0 1\nv2\n",
+                "expression",
+                "defined variable used before its definition",
+            ),
+            (usize::MAX, one, "header", "invalid counts"),
+            (1, "V1 0 1\nv1\n", "expression", "defined variable used before its definition"),
+            (1, "V1 0 1\nv2\n", "expression", "variable index out of range"),
+            (2, "V1 0 1\nv0\nV1 0 1\nv0\n", "V", "duplicate defined variable"),
+            (2, "V1 0 1\nv0\nV2 1 1\n3 1\nn0\n", "V", "variable index out of range"),
+            (
+                2,
+                "V1 1 1\n2 1\nn0\nV2 0 1\nv0\n",
+                "V",
+                "defined variable used before its definition",
+            ),
+            (2, one, "V", "expected 2 defined variables, found 1"),
+            (1, "V1 1 1\n0 NaN\nn0\n", "V", "NaN coefficient"),
+            (1, "V1 1 1\n0\nn0\n", "V", "expected index and coefficient"),
+            (1, "V1 x 1\nn0\n", "V", "invalid segment header"),
+            (1, "", "V", "expected 1 defined variables, found 0"),
+        ] {
+            assert_invalid(read(count, body), section, message);
         }
     }
 

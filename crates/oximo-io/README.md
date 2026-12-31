@@ -136,7 +136,8 @@ The standard format for sharing nonlinear and mixed-integer models. Unlike MPS/L
 | Precision / comments | `precision` and `comments` knobs tune the ASCII output                          |
 | Variable ordering    | Standard ASL order: nonlinear-first (by appearance), then linear                |
 | Name sidecars        | `write_nl_files` also writes `.row` / `.col` name files                         |
-| Optional segments    | `F`/`S`/`V`/`d`/`r` segments supplied via `WriteOptions`                        |
+| Shared expressions   | Written once as a `V` segment, unless short                                     |
+| Optional segments    | `F`/`S`/`d`/`r` segments supplied via `WriteOptions`                            |
 
 ```rust,ignore
 use oximo::prelude::*;
@@ -166,17 +167,15 @@ write_nl_with(&m, &mut f, &WriteOptions::binary())?;
 NL files can also be imported with `read_nl` (a stream) or `read_nl_file` (a
 path). The latter automatically uses sibling `.row` and `.col` sidecars when
 present, otherwise deterministic `c0`/`x0` names are generated. Both ASCII and
-the binary encoding emitted by this crate are accepted. Imported functions,
-defined variables, logical constraints, and complementarity are reported as
-unsupported.
+the binary encoding emitted by this crate are accepted. Each defined variable
+(`V` segment) becomes one expression shared by all its uses. Imported
+functions, logical constraints, and complementarity are reported as unsupported.
 
 The reader preserves interval rows and initial values. Hollerith strings are
-malformed NL input and return `IoError::InvalidNl`. Parameter nodes are not
-reader input, so the writer-side `Param` behavior remains documented as
-`IoError::UnsupportedNode`. Defined-variable sections return
-`IoError::UnsupportedNl`. Imported functions and logical/network sections are
-also rejected with that variant because they are not representable by the core
-model.
+malformed NL input and return `IoError::InvalidNl`. Parameters are written as
+their current values. Imported functions and logical/network sections are
+rejected with `IoError::UnsupportedNl` because they are not representable by the
+core model.
 
 ## Errors
 
@@ -186,7 +185,6 @@ All functions return `Result<_, IoError>`:
 | ----------------------------- | -------------------------------------------------------------------------- |
 | `IoError::NoObjective`        | Model declared neither an objective nor `Feasibility`                      |
 | `IoError::Nonlinear`          | Unsupported nonlinear node in an MPS/LP model (LP accepts degree <= 2)     |
-| `IoError::UnsupportedNode(n)` | Node not representable in the target format, e.g. `Param` in NL            |
 | `IoError::InvalidNumber`      | Non-finite (NaN/Inf) constant while `nonfinite_strings` is off             |
 | `IoError::BinaryToString`     | `to_nl_string` used with binary output; use `write_nl_with` to a byte sink |
 | `IoError::Io(e)`              | Underlying `std::io::Error` from the writer                                |

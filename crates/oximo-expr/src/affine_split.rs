@@ -8,30 +8,85 @@ use smallvec::smallvec;
 use crate::compensated_sum::CompensatedSum;
 use crate::constant::ConstantValues;
 use crate::linear::as_linear_with;
-use crate::{ExprArena, ExprId, ExprNode, LinearTerms, SignedExpr, UnaryOp, VarId, extract_linear};
+use crate::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear};
 
-/// A signed summand remaining after [`split_affine`] extracts affine terms.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+/// An existing arena node taken `weight` times, where the weight is finite and
+/// nonzero.
+///
+/// Splits use the weight for the signed number of occurrences.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct WeightedExpr {
+    id: ExprId,
+    weight: f64,
+}
+
+impl WeightedExpr {
+    /// `id` taken `weight` times, or `None` if the weight is zero or not finite.
+    pub fn new(id: ExprId, weight: f64) -> Option<Self> {
+        (weight.is_finite() && weight != 0.0).then_some(Self { id, weight })
+    }
+
+    /// `id` itself, with weight `1`.
+    pub fn once(id: ExprId) -> Self {
+        Self { id, weight: 1.0 }
+    }
+
+    /// Another node with the same weight.
+    #[must_use]
+    pub fn with_id(self, id: ExprId) -> Self {
+        Self { id, ..self }
+    }
+
+    pub fn id(self) -> ExprId {
+        self.id
+    }
+
+    pub fn weight(self) -> f64 {
+        self.weight
+    }
+
+    /// The absolute value of the weight.
+    pub fn magnitude(self) -> f64 {
+        self.weight.abs()
+    }
+
+    pub fn is_negative(self) -> bool {
+        self.weight < 0.0
+    }
+
+    /// Whether the weight is exactly `1` or `-1`.
+    #[expect(clippy::float_cmp, reason = "only an exact unit weight can be omitted")]
+    pub fn is_unit(self) -> bool {
+        self.magnitude() == 1.0
+    }
+}
+
+/// A weighted summand remaining after [`split_affine`] extracts affine terms.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum AffineResidual {
     /// The complete source expression.
-    Full(SignedExpr),
+    Full(WeightedExpr),
     /// Only the source [`ExprNode::Quadratic`]'s monomials.
-    QuadraticPart(SignedExpr),
+    QuadraticPart(WeightedExpr),
 }
 
 impl AffineResidual {
-    /// The original signed source node.
+    /// The original weighted source node.
     ///
     /// For [`Self::QuadraticPart`], evaluating this node also includes
     /// the affine terms already extracted by the split.
-    pub fn source(self) -> SignedExpr {
+    pub fn source(self) -> WeightedExpr {
         match self {
             Self::Full(source) | Self::QuadraticPart(source) => source,
         }
     }
 }
 
-/// Split an expression into affine terms and signed nonlinear summands.
+/// Split an expression into affine terms and weighted nonlinear summands.
+///
+/// Each distinct nonlinear summand is returned once, weighted by its signed
+/// number of occurrences, and dropped if they cancel. If a count overflows,
+/// `root` itself is the only summand.
 ///
 /// Eligible residual roots are published so later consuming arithmetic cannot
 /// change them in place.
@@ -47,7 +102,7 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
             Vec::new()
         } else {
             arena.seal(root);
-            vec![AffineResidual::QuadraticPart(SignedExpr { id: root, neg: false })]
+            vec![AffineResidual::QuadraticPart(WeightedExpr::once(root))]
         };
         return (LinearTerms::borrowed(terms.linear(), terms.constant()), residual);
     }
@@ -57,7 +112,7 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
             || {
                 (
                     LinearTerms::borrowed(&[], 0.0),
-                    vec![AffineResidual::Full(SignedExpr { id: root, neg: false })],
+                    vec![AffineResidual::Full(WeightedExpr::once(root))],
                 )
             },
             |terms| (terms, Vec::new()),
@@ -69,34 +124,69 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
     {
         return (linear, Vec::new());
     }
-    let constants = ConstantValues::default();
-    if let Some(split) = stream_additive(arena, root, &constants) {
-        return split;
+    split_additive(arena, root).unwrap_or_else(|| {
+        arena.seal(root);
+        (LinearTerms::borrowed(&[], 0.0), vec![AffineResidual::Full(WeightedExpr::once(root))])
+    })
+}
+
+/// What a split returns for each nonlinear summand.
+pub(crate) trait Summand: Copy {
+    /// Whether an [`ExprNode::Quadratic`] leaves only its monomials, with the
+    /// affine terms extracted.
+    const SPLITS_QUADRATICS: bool;
+
+    /// `monomials` marks a summand reduced by [`Self::SPLITS_QUADRATICS`].
+    fn new(term: WeightedExpr, monomials: bool) -> Self;
+    fn term(&mut self) -> &mut WeightedExpr;
+}
+
+impl Summand for WeightedExpr {
+    const SPLITS_QUADRATICS: bool = false;
+
+    fn new(term: WeightedExpr, _monomials: bool) -> Self {
+        term
     }
 
-    let regions = AdditiveRegions::new(arena, root, &constants);
-    let linear = regions.accumulate(arena, root);
-    let mut residual = Vec::new();
-    let mut pending: smallvec::SmallVec<[(ExprId, bool); 8]> = smallvec![(root, false)];
-    while let Some((id, neg)) = pending.pop() {
-        if regions.affine[&id] {
-            continue;
-        }
+    fn term(&mut self) -> &mut WeightedExpr {
+        self
+    }
+}
 
-        match arena.get(id) {
-            ExprNode::Add(children) => {
-                pending.extend(children.iter().map(|&child| (child, neg)));
-            }
-            ExprNode::Unary(UnaryOp::Neg, child) => pending.push((*child, !neg)),
-            ExprNode::Quadratic(_) => {
-                arena.seal(id);
-                residual.push(AffineResidual::QuadraticPart(SignedExpr { id, neg }));
-            }
-            _ => residual.push(AffineResidual::Full(SignedExpr { id, neg })),
-        }
+impl Summand for AffineResidual {
+    const SPLITS_QUADRATICS: bool = true;
+
+    fn new(term: WeightedExpr, monomials: bool) -> Self {
+        if monomials { Self::QuadraticPart(term) } else { Self::Full(term) }
     }
 
-    (linear, residual)
+    fn term(&mut self) -> &mut WeightedExpr {
+        match self {
+            Self::Full(term) | Self::QuadraticPart(term) => term,
+        }
+    }
+}
+
+/// Split nested sums and negations below `root`, publishing and returning each
+/// distinct nonlinear summand. Returns `None` if a count overflows.
+pub(crate) fn split_additive<T: Summand>(
+    arena: &ExprArena,
+    root: ExprId,
+) -> Option<(LinearTerms<'static>, Vec<T>)> {
+    let capacity = match arena.get(root) {
+        ExprNode::Add(children) => children.len(),
+        _ => 0,
+    };
+    let mut split = Split::new(arena, capacity);
+    if stream_additive(&mut split, root) {
+        merge_occurrences(&mut split.residual);
+    } else {
+        split = accumulate_shared(arena, root)?;
+    }
+
+    split.residual.reverse();
+
+    Some((LinearTerms::owned(split.coefficients.finish(), split.constant.value()), split.residual))
 }
 
 fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'static>> {
@@ -113,21 +203,122 @@ fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'s
     Some(LinearTerms::owned(coefficients.finish(), 0.0))
 }
 
-/// Stream trees directly.
-fn stream_additive(
-    arena: &ExprArena,
-    root: ExprId,
-    constants: &ConstantValues,
-) -> Option<(LinearTerms<'static>, Vec<AffineResidual>)> {
-    let capacity = match arena.get(root) {
-        ExprNode::Add(children) => children.len(),
-        _ => 0,
-    };
+/// Add up the weights of repeated nodes, keeping the last position of each, and
+/// drop those that cancel.
+fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) {
+    let mut ids = residual.iter_mut().map(|summand| summand.term().id.index());
+    let Some(mut previous) = ids.next() else { return };
+    let (mut rising, mut falling) = (true, true);
+    for id in ids {
+        rising &= previous < id;
+        falling &= previous > id;
+        previous = id;
+    }
 
-    let mut coefficients = Coefficients::with_capacity(capacity);
-    let mut constant = CompensatedSum::default();
-    let mut residual = Vec::new();
-    let mut extracted = FxHashMap::default();
+    if rising || falling {
+        return;
+    }
+
+    let mut position = FxHashMap::default();
+    let mut kept = residual.len();
+    for index in (0..residual.len()).rev() {
+        let WeightedExpr { id, weight } = *residual[index].term();
+        let last = *position.entry(id).or_insert(kept - 1);
+        if last == kept - 1 {
+            kept -= 1;
+            residual[kept] = residual[index];
+        } else {
+            residual[last].term().weight += weight;
+        }
+    }
+
+    residual.drain(..kept);
+    residual.retain_mut(|summand| {
+        let weight = summand.term().weight;
+        weight.is_finite() && weight != 0.0
+    });
+}
+
+/// Terms collected from the leaves of an additive region.
+struct Split<'a, T> {
+    arena: &'a ExprArena,
+    /// Number of operands of the root.
+    width: usize,
+    coefficients: Coefficients,
+    constant: CompensatedSum,
+    residual: Vec<T>,
+    /// Extractions of operator nodes, `None` if they are not affine.
+    extracted: FxHashMap<ExprId, Option<LinearTerms<'a>>>,
+    constants: ConstantValues,
+}
+
+impl<'a, T: Summand> Split<'a, T> {
+    fn new(arena: &'a ExprArena, capacity: usize) -> Self {
+        Self {
+            arena,
+            width: capacity,
+            coefficients: Coefficients::with_capacity(capacity),
+            constant: CompensatedSum::default(),
+            residual: Vec::new(),
+            extracted: FxHashMap::default(),
+            constants: ConstantValues::default(),
+        }
+    }
+
+    /// Add `weight` times `id`, which is neither a sum nor a negation.
+    #[inline]
+    fn leaf(&mut self, id: ExprId, weight: f64) {
+        let (coeffs, constant): (&[(VarId, f64)], f64) = match self.arena.get(id) {
+            ExprNode::Var(variable) => return self.coefficients.add(*variable, weight),
+            ExprNode::Const(value) => (&[], *value),
+            ExprNode::Param(p) => (&[], self.arena.param_value(*p)),
+            ExprNode::Linear { coeffs, constant } => (coeffs, *constant),
+            ExprNode::Quadratic(terms) => {
+                if !terms.quadratic().is_empty() {
+                    self.summand(id, weight, T::SPLITS_QUADRATICS);
+                    if !T::SPLITS_QUADRATICS {
+                        return;
+                    }
+                }
+                (terms.linear(), terms.constant())
+            }
+            _ => return self.operator(id, weight),
+        };
+        self.coefficients.extend(coeffs, weight);
+        self.constant.add(weight * constant);
+    }
+
+    /// Add an operator node, extracting it once.
+    fn operator(&mut self, id: ExprId, weight: f64) {
+        let arena = self.arena;
+        let constants = &self.constants;
+        match self.extracted.entry(id).or_insert_with(|| as_linear_with(arena, id, true, constants))
+        {
+            Some(terms) => {
+                self.coefficients.extend(&terms.coeffs, weight);
+                self.constant.add(weight * terms.constant);
+            }
+            None => self.summand(id, weight, false),
+        }
+    }
+
+    #[inline]
+    fn summand(&mut self, id: ExprId, weight: f64, monomials: bool) {
+        // Here, the occurrences of a shared summand can cancel.
+        if weight != 0.0 {
+            if self.residual.is_empty() {
+                self.residual.reserve(self.width.min(256));
+            }
+            self.arena.seal(id);
+            self.residual.push(T::new(WeightedExpr { id, weight }, monomials));
+        }
+    }
+}
+
+/// Stream trees directly. Returns `false` if a nested sum is shared, which
+/// leaves `split` incomplete.
+fn stream_additive<T: Summand>(split: &mut Split<'_, T>, root: ExprId) -> bool {
+    let arena = split.arena;
     let mut seen: Option<FxHashSet<ExprId>> = None;
     let roots = [root];
     let mut pending: smallvec::SmallVec<[(&[ExprId], bool); 8]> = smallvec![(&roots[..], false)];
@@ -143,8 +334,7 @@ fn stream_additive(
             pending.pop();
         }
 
-        let sign = if neg { -1.0 } else { 1.0 };
-        let terms = match arena.get(id) {
+        match arena.get(id) {
             ExprNode::Add(children) => {
                 if seen.is_none() {
                     let mut composite = children.iter().copied().filter(|&child| {
@@ -155,7 +345,7 @@ fn stream_additive(
                     });
                     if let (Some(first), Some(second)) = (composite.next(), composite.next()) {
                         if first == second {
-                            return None;
+                            return false;
                         }
                         seen = Some(FxHashSet::default());
                     }
@@ -164,54 +354,82 @@ fn stream_additive(
                 if let Some(seen) = &mut seen
                     && !seen.insert(id)
                 {
-                    return None;
+                    return false;
                 }
 
                 pending.push((children, neg));
-                continue;
             }
             ExprNode::Unary(UnaryOp::Neg, child) => {
                 if let Some(seen) = &mut seen
                     && !seen.insert(id)
                 {
-                    return None;
+                    return false;
                 }
                 pending.push((std::slice::from_ref(child), !neg));
-                continue;
             }
+            // Since most leaves are variables, skip the general case for them.
             ExprNode::Var(variable) => {
-                coefficients.add(*variable, sign);
-                continue;
+                split.coefficients.add(*variable, if neg { -1.0 } else { 1.0 });
             }
-            ExprNode::Const(value) => LinearTerms::borrowed(&[], *value),
-            ExprNode::Param(parameter) => LinearTerms::borrowed(&[], arena.param_value(*parameter)),
-            ExprNode::Linear { coeffs, constant } => LinearTerms::borrowed(coeffs, *constant),
-            ExprNode::Quadratic(terms) => {
-                if !terms.quadratic().is_empty() {
-                    arena.seal(id);
-                    residual.push(AffineResidual::QuadraticPart(SignedExpr { id, neg }));
-                }
-                LinearTerms::borrowed(terms.linear(), terms.constant())
-            }
-            _ => {
-                let Some(terms) = extracted
-                    .entry(id)
-                    .or_insert_with(|| as_linear_with(arena, id, true, constants))
-                else {
-                    residual.push(AffineResidual::Full(SignedExpr { id, neg }));
-                    continue;
-                };
-                coefficients.extend(&terms.coeffs, sign);
-                constant.add(sign * terms.constant);
-                continue;
-            }
-        };
-
-        coefficients.extend(&terms.coeffs, sign);
-        constant.add(sign * terms.constant);
+            _ => split.leaf(id, if neg { -1.0 } else { 1.0 }),
+        }
     }
 
-    Some((LinearTerms::owned(coefficients.finish(), constant.value()), residual))
+    true
+}
+
+/// Propagate signed occurrence counts through a region with shared sums.
+/// Returns `None` if a count overflows.
+fn accumulate_shared<T: Summand>(arena: &ExprArena, root: ExprId) -> Option<Split<'_, T>> {
+    let mut split = Split::new(arena, 0);
+    let mut weights: FxHashMap<ExprId, CompensatedSum> = FxHashMap::default();
+    let order = additive_order(arena, root);
+    weights.insert(root, CompensatedSum::new(1.0));
+    for id in order.into_iter().rev() {
+        let weight = weights[&id].value();
+        if !weight.is_finite() {
+            return None;
+        }
+        match arena.get(id) {
+            ExprNode::Add(children) => {
+                for &child in children {
+                    weights.entry(child).or_default().add(weight);
+                }
+            }
+            ExprNode::Unary(UnaryOp::Neg, child) => {
+                weights.entry(*child).or_default().add(-weight);
+            }
+            _ => split.leaf(id, weight),
+        }
+    }
+
+    Some(split)
+}
+
+/// The nodes of an additive region, children before parents.
+fn additive_order(arena: &ExprArena, root: ExprId) -> Vec<ExprId> {
+    let mut order = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut pending = vec![(root, false)];
+    while let Some((id, finish)) = pending.pop() {
+        if finish {
+            order.push(id);
+            continue;
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        pending.push((id, true));
+        match arena.get(id) {
+            ExprNode::Add(children) => {
+                pending.extend(children.iter().rev().map(|&child| (child, false)));
+            }
+            ExprNode::Unary(UnaryOp::Neg, child) => pending.push((*child, false)),
+            _ => {}
+        }
+    }
+
+    order
 }
 
 struct Coefficients {
@@ -416,115 +634,6 @@ impl Coefficients {
     }
 }
 
-/// Additive DAG nodes in child-before-parent order.
-struct AdditiveRegions<'a> {
-    order: Vec<ExprId>,
-    affine: FxHashMap<ExprId, bool>,
-    extracted: FxHashMap<ExprId, Option<LinearTerms<'a>>>,
-}
-
-impl<'a> AdditiveRegions<'a> {
-    fn new(arena: &'a ExprArena, root: ExprId, constants: &ConstantValues) -> Self {
-        let mut regions = Self {
-            order: Vec::new(),
-            affine: FxHashMap::default(),
-            extracted: FxHashMap::default(),
-        };
-        let mut pending = vec![(root, false)];
-        while let Some((id, finish)) = pending.pop() {
-            if regions.affine.contains_key(&id) {
-                continue;
-            }
-
-            let affine = match arena.get(id) {
-                ExprNode::Add(children) if finish => {
-                    children.iter().all(|child| regions.affine[child])
-                }
-                ExprNode::Unary(UnaryOp::Neg, child) if finish => regions.affine[child],
-                ExprNode::Add(children) => {
-                    pending.push((id, true));
-                    pending.extend(children.iter().map(|&child| (child, false)));
-                    continue;
-                }
-                ExprNode::Unary(UnaryOp::Neg, child) => {
-                    pending.extend([(id, true), (*child, false)]);
-                    continue;
-                }
-                ExprNode::Const(_)
-                | ExprNode::Param(_)
-                | ExprNode::Var(_)
-                | ExprNode::Linear { .. } => true,
-                ExprNode::Quadratic(terms) => terms.quadratic().is_empty(),
-                _ => {
-                    let terms = as_linear_with(arena, id, true, constants);
-                    let affine = terms.is_some();
-                    regions.extracted.insert(id, terms);
-                    affine
-                }
-            };
-            regions.affine.insert(id, affine);
-            regions.order.push(id);
-        }
-
-        regions
-    }
-
-    fn accumulate(&self, arena: &ExprArena, root: ExprId) -> LinearTerms<'static> {
-        // Propagate signed occurrence counts through the DAG.
-        let mut weights: FxHashMap<ExprId, CompensatedSum> = FxHashMap::default();
-        weights.insert(root, CompensatedSum::new(1.0));
-
-        let mut coefficients = Coefficients::with_capacity(0);
-        let mut constant = CompensatedSum::default();
-        for &id in self.order.iter().rev() {
-            let weight = weights[&id].value();
-            let terms = match arena.get(id) {
-                ExprNode::Add(children) => {
-                    for &child in children {
-                        weights.entry(child).or_default().add(weight);
-                    }
-                    continue;
-                }
-                ExprNode::Unary(UnaryOp::Neg, child) => {
-                    weights.entry(*child).or_default().add(-weight);
-                    continue;
-                }
-                ExprNode::Var(variable) => {
-                    coefficients.add(*variable, weight);
-                    continue;
-                }
-                ExprNode::Const(value) => LinearTerms::borrowed(&[], *value),
-                ExprNode::Param(parameter) => {
-                    LinearTerms::borrowed(&[], arena.param_value(*parameter))
-                }
-                ExprNode::Linear { coeffs, constant } => LinearTerms::borrowed(coeffs, *constant),
-                ExprNode::Quadratic(terms) => {
-                    LinearTerms::borrowed(terms.linear(), terms.constant())
-                }
-                _ => {
-                    let Some(terms) = &self.extracted[&id] else { continue };
-                    accumulate_terms(&mut coefficients, &mut constant, terms, weight);
-                    continue;
-                }
-            };
-
-            accumulate_terms(&mut coefficients, &mut constant, &terms, weight);
-        }
-
-        LinearTerms::owned(coefficients.finish(), constant.value())
-    }
-}
-
-fn accumulate_terms(
-    coefficients: &mut Coefficients,
-    constant: &mut CompensatedSum,
-    terms: &LinearTerms<'_>,
-    weight: f64,
-) {
-    coefficients.extend(&terms.coeffs, weight);
-    constant.add(weight * terms.constant);
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -715,6 +824,127 @@ mod tests {
     }
 
     #[test]
+    fn shared_nonlinear_sums_return_each_summand_once_with_its_weight() {
+        let mut arena = ExprArena::new();
+        let [x, y] = [VarId(0), VarId(1)];
+        let affine = arena.linear(vec![(y, 3.0)], 1.0);
+        let var = arena.var(x);
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, var));
+        let quadratic = arena.push(ExprNode::Quadratic(Arc::new(
+            QuadraticTerms::from_coefficients(vec![(x, x, 1.0)], vec![(x, 2.0)], 0.5).unwrap(),
+        )));
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, quadratic));
+        let mut root = arena.push(ExprNode::Add([affine, sine, negated].into_iter().collect()));
+        for _ in 0..40 {
+            root = arena.push(ExprNode::Add([root, root].into_iter().collect()));
+        }
+        let count = 2.0_f64.powi(40);
+        let (linear, residual) = split_affine(&arena, root);
+        assert_eq!(linear.coeffs.as_ref(), &[(x, -2.0 * count), (y, 3.0 * count)]);
+        assert_eq!(linear.constant, 0.5 * count);
+        assert_eq!(residual.len(), 2);
+        assert!(residual.contains(&AffineResidual::Full(WeightedExpr::new(sine, count).unwrap())));
+        assert!(residual.contains(&AffineResidual::QuadraticPart(
+            WeightedExpr::new(quadratic, -count).unwrap()
+        )));
+
+        let opposite = arena.push(ExprNode::Unary(UnaryOp::Neg, root));
+        let cancelled = arena.push(ExprNode::Add([root, opposite].into_iter().collect()));
+        assert_eq!(split_affine(&arena, cancelled).1, []);
+    }
+
+    /// `(t + y) + (t + z)` and `(t + y) - (t + z)`, where the sums themselves
+    /// are not shared.
+    #[test]
+    fn summands_of_several_sums_are_merged_and_can_cancel() {
+        let mut arena = ExprArena::new();
+        let [x, y, z] = [0, 1, 2].map(|v| arena.var(VarId(v)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        let quadratic = arena.push(ExprNode::Quadratic(Arc::new(
+            QuadraticTerms::from_coefficients(
+                vec![(VarId(0), VarId(0), 1.0)],
+                vec![(VarId(0), 2.0)],
+                0.5,
+            )
+            .unwrap(),
+        )));
+        for (term, linear_x) in [(sine, 0.0), (quadratic, 2.0)] {
+            let first = arena.push(ExprNode::Add([term, y].into_iter().collect()));
+            let second = arena.push(ExprNode::Add([term, z].into_iter().collect()));
+            let sum = arena.push(ExprNode::Add([first, second].into_iter().collect()));
+            let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, second));
+            let difference = arena.push(ExprNode::Add([first, negated].into_iter().collect()));
+
+            let twice = WeightedExpr::new(term, 2.0).unwrap();
+            let (linear, residual) = split_affine(&arena, sum);
+            assert_eq!(residual.iter().map(|r| r.source()).collect::<Vec<_>>(), [twice]);
+            assert_eq!(linear.constant, linear_x / 2.0);
+            assert_eq!(crate::split_linear(&arena, sum).1, [twice]);
+
+            let expected = [(VarId(1), 1.0), (VarId(2), -1.0)];
+            let (linear, residual) = split_affine(&arena, difference);
+            assert_eq!((linear.coeffs.as_ref(), linear.constant), (&expected[..], 0.0));
+            assert_eq!(residual, []);
+
+            let (linear, residual) = crate::split_linear(&arena, difference);
+            assert_eq!((linear.coeffs.as_ref(), linear.constant), (&expected[..], 0.0));
+            assert_eq!(residual, []);
+        }
+    }
+
+    #[test]
+    fn occurrences_merge_at_their_first_position_and_can_cancel() {
+        let merge = |terms: &[(u32, f64)]| {
+            let reversed = terms.iter().rev();
+            let mut summands: Vec<_> =
+                reversed.map(|&(id, weight)| WeightedExpr { id: ExprId(id), weight }).collect();
+            merge_occurrences(&mut summands);
+            summands.reverse();
+            summands.into_iter().map(|term| (term.id.0, term.weight)).collect::<Vec<_>>()
+        };
+        for unique in [&[][..], &[(3, 1.0)], &[(1, 1.0), (4, -1.0)], &[(4, 1.0), (1, 1.0)]] {
+            assert_eq!(merge(unique), unique);
+        }
+
+        assert_eq!(merge(&[(2, 1.0), (2, 1.0)]), [(2, 2.0)]);
+        assert_eq!(
+            merge(&[(5, 1.0), (2, 1.0), (7, -1.0), (2, -1.0), (5, 1.0), (1, 1.0)]),
+            [(5, 2.0), (7, -1.0), (1, 1.0)]
+        );
+    }
+
+    #[test]
+    fn overflowing_occurrence_counts_keep_the_root_whole() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        let mut root = arena.push(ExprNode::Add([x, sine].into_iter().collect()));
+        for _ in 0..1024 {
+            root = arena.push(ExprNode::Add([root, root].into_iter().collect()));
+        }
+        let (linear, residual) = split_affine(&arena, root);
+        assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+        assert_eq!(residual, [AffineResidual::Full(WeightedExpr::once(root))]);
+
+        let (linear, residual) = crate::split_linear(&arena, root);
+        assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+        assert_eq!(residual, [WeightedExpr::once(root)]);
+    }
+
+    #[test]
+    fn weights_are_finite_and_nonzero() {
+        let id = ExprId(3);
+        for weight in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(WeightedExpr::new(id, weight), None);
+        }
+        assert_eq!(WeightedExpr::new(id, 1.0), Some(WeightedExpr::once(id)));
+
+        let term = WeightedExpr::new(id, -2.5).unwrap().with_id(ExprId(4));
+        assert_eq!((term.id(), term.weight(), term.magnitude()), (ExprId(4), -2.5, 2.5));
+        assert!(term.is_negative() && !term.is_unit());
+    }
+
+    #[test]
     fn direct_polynomials_borrow_coefficients_and_nonfinite_constants_keep_ieee_values() {
         let mut arena = ExprArena::new();
         let variable = VarId(0);
@@ -772,10 +1002,10 @@ mod tests {
                         let source = term.source();
                         let value = match term {
                             AffineResidual::Full(_) => {
-                                evaluate(&arena, source.id, &&values[..]).unwrap()
+                                evaluate(&arena, source.id(), &&values[..]).unwrap()
                             }
                             AffineResidual::QuadraticPart(_) => {
-                                let ExprNode::Quadratic(terms) = arena.get(source.id) else {
+                                let ExprNode::Quadratic(terms) = arena.get(source.id()) else {
                                     panic!("quadratic residual")
                                 };
                                 terms
@@ -787,7 +1017,7 @@ mod tests {
                                     .sum()
                             }
                         };
-                        if source.neg { -value } else { value }
+                        source.weight() * value
                     })
                     .sum::<f64>();
                 let expected = evaluate(&arena, root, &&values[..]).unwrap();

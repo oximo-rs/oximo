@@ -1,8 +1,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use oximo_expr::{
-    Affine, AffineBuilder, Expr, ExprArena, ExprArenaCell, ExprClass, ExprNode, VarId, classify,
-    evaluate, extract_linear, extract_quadratic, render_expr, split_linear,
+    Affine, AffineBuilder, Expr, ExprArena, ExprArenaCell, ExprClass, ExprNode, RenderLimit, VarId,
+    classify, evaluate, extract_linear, extract_quadratic, render_expr, split_linear,
 };
 
 fn variables(arena: &ExprArenaCell, n: u32) -> Vec<Expr<'_, Affine>> {
@@ -897,7 +897,7 @@ fn mixed_shared_affine_region_is_extracted_without_expanding_occurrences() {
     let (linear, residual) = split_linear(&snapshot, expression.id());
     assert_eq!(linear.coeffs.len(), 64);
     assert!(linear.coeffs.iter().all(|(_, c)| c.to_bits() == 2f64.powi(41).to_bits()));
-    assert_eq!(residual, vec![oximo_expr::SignedExpr { id: sine.id(), neg: false }]);
+    assert_eq!(residual, vec![oximo_expr::WeightedExpr::once(sine.id())]);
 }
 
 #[test]
@@ -906,7 +906,12 @@ fn mixed_deep_additive_chain_and_nested_rendering_are_stack_safe() {
     let vars = variables(&arena, 20_000);
     let sum = vars.iter().cloned().reduce(|a, b| a + b).unwrap();
     let nonlinear = sum.sin();
-    let rendered = render_expr(&arena.borrow(), nonlinear.id(), &|v| format!("x{}", v.0));
+    let rendered = render_expr(
+        &arena.borrow(),
+        nonlinear.id(),
+        &|v| format!("x{}", v.0),
+        RenderLimit::Unlimited,
+    );
     let names = (0..20_000).map(|i| format!("x{i}")).collect::<Vec<_>>().join(" + ");
     assert_eq!(rendered, format!("sin({names})"));
     let mixed = vars.iter().cloned().fold(vars[0].sin(), |a, b| a + b);

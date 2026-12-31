@@ -19,7 +19,7 @@
 use super::big_m::{
     BigMRowAnalysis, ConicBigM, analyze_big_m_row, checked_big_m_row, conic_big_m, row_m,
 };
-use super::plan::{Linear, PlanBuilder, Products, check_private_nodes};
+use super::plan::{Linear, PlanBuilder, Products, check_private_nodes, push_weighted};
 use super::{
     GdpError, GdpHullDomainContext, GdpHullScope, GdpMethod, GdpReformulationOptions,
     GdpSizeLimits, Hull, HullConeForm, HullInclusivePolicy, HullQuadratic, Overrides,
@@ -40,7 +40,7 @@ use oximo_core::{
 };
 use oximo_expr::{
     AffineResidual, CurvatureError, EvalContext, LinearTerms, ParamId, QuadraticFactor,
-    QuadraticTerms, RotatedHeads, RotatedQuadratic, SignedExpr, evaluate, extract_linear,
+    QuadraticTerms, RotatedHeads, RotatedQuadratic, WeightedExpr, evaluate, extract_linear,
     split_affine, split_linear,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -96,7 +96,7 @@ impl PlanningArena {
     fn split_source(
         &mut self,
         root: ExprId,
-    ) -> Result<(LinearTerms<'static>, Vec<SignedExpr>), GdpError> {
+    ) -> Result<(LinearTerms<'static>, Vec<WeightedExpr>), GdpError> {
         let (affine, residual) = split_affine(self, root);
         let affine = affine.into_owned();
         if !affine.constant.is_finite() || affine.coeffs.iter().any(|&(_, c)| !c.is_finite()) {
@@ -110,7 +110,7 @@ impl PlanningArena {
                 parts.push(term);
                 continue;
             }
-            let ExprNode::Quadratic(q) = self.get(term.id) else {
+            let ExprNode::Quadratic(q) = self.get(term.id()) else {
                 unreachable!("quadratic residual must reference a Quadratic node")
             };
             if !q.linear().is_empty() || q.constant() != 0.0 {
@@ -120,12 +120,16 @@ impl PlanningArena {
                     0.0,
                 )
                 .expect("validated polynomial subset");
-                term.id = self.push(ExprNode::Quadratic(Arc::new(stripped)))?;
+                term = term.with_id(self.push(ExprNode::Quadratic(Arc::new(stripped)))?);
             }
             parts.push(term);
         }
 
         Ok((affine, parts))
+    }
+
+    fn weighted(&mut self, term: WeightedExpr) -> Result<ExprId, GdpError> {
+        push_weighted(term, |node| self.push(node))
     }
 
     fn constant(&mut self, value: f64) -> Result<ExprId, GdpError> {
@@ -294,7 +298,7 @@ impl RowBody {
         Self::Affine(Arc::new(AffineBody { linear, support: support.into() }))
     }
 
-    fn split<'a>(&'a self, arena: &'a ExprArena) -> (LinearTerms<'a>, Vec<SignedExpr>) {
+    fn split<'a>(&'a self, arena: &'a ExprArena) -> (LinearTerms<'a>, Vec<WeightedExpr>) {
         match self {
             Self::Affine(body) => {
                 (LinearTerms::borrowed(&body.linear.terms, body.linear.constant), Vec::new())
@@ -422,7 +426,7 @@ enum SideForm {
 /// A row's affine part in copies, with corrections, and its perspective terms.
 struct PerspectiveRow {
     transformed: Linear,
-    parts: Vec<SignedExpr>,
+    parts: Vec<WeightedExpr>,
 }
 
 struct ReferenceContext<'a>(&'a FxHashMap<VarId, f64>);
@@ -1113,15 +1117,15 @@ impl Compiler<'_> {
         &mut self,
         branch: BooleanId,
         retained: &FxHashSet<VarId>,
-        residual: Vec<SignedExpr>,
+        residual: Vec<WeightedExpr>,
         affine: &mut Linear,
         offsets: &mut Vec<f64>,
         cache: &mut FxHashMap<ExprId, ExprId>,
-    ) -> Result<Vec<SignedExpr>, GdpError> {
+    ) -> Result<Vec<WeightedExpr>, GdpError> {
         let mut map = FxHashMap::default();
 
         for term in &residual {
-            for &v in self.expression_support(term.id).iter() {
+            for &v in self.expression_support(term.id()).iter() {
                 if self.selector_is_active(v, branch)
                     && !retained.contains(&v)
                     && !map.contains_key(&v)
@@ -1133,17 +1137,17 @@ impl Compiler<'_> {
 
         let mut nonlinear = Vec::new();
         for mut term in residual {
-            term.id = rewrite(&mut self.arena, term.id, &map, cache)?;
-            if let Some(terms) = extract_linear(&self.arena, term.id) {
+            term = term.with_id(rewrite(&mut self.arena, term.id(), &map, cache)?);
+            if let Some(terms) = extract_linear(&self.arena, term.id()) {
                 // Selector substitution can turn a nonlinear term into an
                 // affine one.
-                let sign = if term.neg { -1.0 } else { 1.0 };
+                let weight = term.weight();
 
                 if terms.constant != 0.0 {
-                    offsets.push(sign * terms.constant);
+                    offsets.push(weight * terms.constant);
                 }
 
-                affine.terms.extend(terms.coeffs.iter().map(|&(v, c)| (v, sign * c)));
+                affine.terms.extend(terms.coeffs.iter().map(|&(v, c)| (v, weight * c)));
             } else {
                 nonlinear.push(term);
             }
@@ -1295,7 +1299,7 @@ impl Compiler<'_> {
             )?,
             RowBody::Expression(root) => self.plan.row(
                 self.model,
-                Some(&[SignedExpr { id: root, neg: false }]),
+                Some(&[WeightedExpr::once(root)]),
                 Linear::default(),
                 row.lower,
                 row.upper,
@@ -1797,7 +1801,7 @@ impl Compiler<'_> {
         &mut self,
         row: &Row,
         terms: &LinearTerms<'_>,
-        residual: &[SignedExpr],
+        residual: &[WeightedExpr],
         settings: Hull,
         substitution: &mut Substitution,
     ) -> Result<PerspectiveRow, GdpError> {
@@ -1805,13 +1809,9 @@ impl Compiler<'_> {
         let mut parts = Vec::with_capacity(residual.len());
 
         for term in residual {
-            let part = self.perspective(term.id, &row.name, settings, substitution)?;
-            transformed = transformed.add(if term.neg {
-                part.correction.scaled(-1.0)
-            } else {
-                part.correction
-            });
-            parts.push(SignedExpr { id: part.body, neg: term.neg });
+            let part = self.perspective(term.id(), &row.name, settings, substitution)?;
+            transformed = transformed.add(part.correction.scaled(term.weight()));
+            parts.push(term.with_id(part.body));
         }
 
         Ok(PerspectiveRow { transformed, parts })
@@ -1821,7 +1821,7 @@ impl Compiler<'_> {
     fn lazy_perspective_side(
         &mut self,
         row: &Row,
-        (terms, residual): (&LinearTerms<'_>, &[SignedExpr]),
+        (terms, residual): (&LinearTerms<'_>, &[WeightedExpr]),
         perspective: &mut Option<PerspectiveRow>,
         (settings, substitution): (Hull, &mut Substitution),
         side: (f64, f64, f64),
@@ -1882,16 +1882,16 @@ impl Compiler<'_> {
     fn homogeneous_residual(
         &self,
         terms: &LinearTerms<'_>,
-        residual: &[SignedExpr],
+        residual: &[WeightedExpr],
         substitution: &Substitution,
         nonlinear: bool,
     ) -> Result<Result<QuadraticTerms, GdpHullQuadraticFallbackReason>, GdpError> {
         let mut parts = Vec::with_capacity(residual.len());
         for term in residual {
-            let Some(q) = oximo_expr::extract_quadratic(&self.arena, term.id) else {
+            let Some(q) = oximo_expr::extract_quadratic(&self.arena, term.id()) else {
                 return Ok(Err(GdpHullQuadraticFallbackReason::NotQuadratic));
             };
-            parts.push((q, if term.neg { -1.0 } else { 1.0 }));
+            parts.push((q, term.weight()));
         }
 
         let copied = |v: VarId| substitution.copies.contains_key(&v);
@@ -1905,10 +1905,10 @@ impl Compiler<'_> {
         let mut quadratic = Vec::new();
         let mut linear = Vec::new();
         let mut constant = 0.0;
-        for (q, sign) in &parts {
-            quadratic.extend(q.quadratic().iter().map(|&(a, b, c)| (a, b, sign * c)));
-            linear.extend(q.linear().iter().map(|&(v, c)| (v, sign * c)));
-            constant += sign * q.constant();
+        for (q, weight) in &parts {
+            quadratic.extend(q.quadratic().iter().map(|&(a, b, c)| (a, b, weight * c)));
+            linear.extend(q.linear().iter().map(|&(v, c)| (v, weight * c)));
+            constant += weight * q.constant();
         }
 
         match QuadraticTerms::from_coefficients(quadratic, linear, constant) {
@@ -1958,7 +1958,7 @@ impl Compiler<'_> {
     fn homogeneous_hull_row(
         &mut self,
         row: Row,
-        (source_terms, source_parts): (&LinearTerms<'_>, &[SignedExpr]),
+        (source_terms, source_parts): (&LinearTerms<'_>, &[WeightedExpr]),
         residual: &QuadraticTerms,
         substitution: &mut Substitution,
         settings: Hull,
@@ -2682,12 +2682,8 @@ impl Compiler<'_> {
             } else {
                 let affine_node = linear(&mut self.arena, affine)?;
                 let mut parts = vec![affine_node];
-                for term in &residual {
-                    parts.push(if term.neg {
-                        self.arena.push(ExprNode::Unary(oximo_core::UnaryOp::Neg, term.id))?
-                    } else {
-                        term.id
-                    });
+                for &term in &residual {
+                    parts.push(self.arena.weighted(term)?);
                 }
                 RowBody::Expression(self.arena.push(ExprNode::Add(parts.into_iter().collect()))?)
             };
@@ -2985,7 +2981,7 @@ fn checked_affine(
 fn checked_hull_body(
     arena: &mut PlanningArena,
     generated: Linear,
-    residual: &[SignedExpr],
+    residual: &[WeightedExpr],
     source: &LinearTerms<'_>,
     substitution: &Substitution,
     bound: f64,
@@ -3003,26 +2999,17 @@ fn checked_hull_body(
 fn residual_body(
     arena: &mut PlanningArena,
     affine: Linear,
-    residual: &[SignedExpr],
+    residual: &[WeightedExpr],
 ) -> Result<ExprId, GdpError> {
     if affine.terms.is_empty() && affine.constant == 0.0 && residual.len() == 1 {
-        let term = residual[0];
-        return if term.neg {
-            arena.push(ExprNode::Unary(oximo_core::UnaryOp::Neg, term.id))
-        } else {
-            Ok(term.id)
-        };
+        return arena.weighted(residual[0]);
     }
 
     let affine = linear(arena, affine)?;
     let mut parts = vec![affine];
 
-    for term in residual {
-        parts.push(if term.neg {
-            arena.push(ExprNode::Unary(oximo_core::UnaryOp::Neg, term.id))?
-        } else {
-            term.id
-        });
+    for &term in residual {
+        parts.push(arena.weighted(term)?);
     }
 
     arena.push(ExprNode::Add(parts.into_iter().collect()))
@@ -3806,7 +3793,7 @@ mod tests {
         assert_eq!(residual.len(), 3);
 
         for term in residual {
-            let ExprNode::Quadratic(terms) = arena.get(term.id) else {
+            let ExprNode::Quadratic(terms) = arena.get(term.id()) else {
                 panic!("materialized quadratic")
             };
             assert_eq!(terms.constant(), 0.0);
@@ -3816,6 +3803,41 @@ mod tests {
 
         let mut limited = PlanningArena::new(&source, Some(source.len())).unwrap();
         assert!(matches!(limited.split_source(root), Err(GdpError::PlanningLimit { .. })));
+    }
+
+    #[test]
+    fn source_splitting_scales_summands_of_shared_sums() {
+        let mut source = ExprArena::new();
+        let variable = VarId(0);
+        let x = source.var(variable);
+        let sine = source.push(ExprNode::Unary(oximo_expr::UnaryOp::Sin, x));
+        let quadratic = source.push(ExprNode::Quadratic(Arc::new(
+            QuadraticTerms::from_coefficients(
+                vec![(variable, variable, 1.0)],
+                vec![(variable, 3.0)],
+                0.5,
+            )
+            .unwrap(),
+        )));
+        let sum = source.push(ExprNode::Add([sine, quadratic].into_iter().collect()));
+        let twice = source.push(ExprNode::Add([sum, sum].into_iter().collect()));
+        let root = source.push(ExprNode::Unary(oximo_expr::UnaryOp::Neg, twice));
+        let mut arena = PlanningArena::new(&source, None).unwrap();
+        let (affine, residual) = arena.split_source(root).unwrap();
+        assert_eq!(affine.coeffs.as_ref(), &[(variable, -6.0)]);
+        assert_eq!(residual.len(), 2);
+
+        for value in [-1.5, 0.0, 2.0] {
+            let point = [value];
+            let split = affine.constant
+                + affine.coeffs[0].1 * value
+                + residual
+                    .iter()
+                    .map(|term| term.weight() * evaluate(&arena, term.id(), &&point[..]).unwrap())
+                    .sum::<f64>();
+            let expected = evaluate(&source, root, &&point[..]).unwrap();
+            assert!((split - expected).abs() < 1e-12, "{split} != {expected}");
+        }
     }
 
     #[test]

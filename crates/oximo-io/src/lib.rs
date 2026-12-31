@@ -26,7 +26,7 @@ pub use mps::{
     write_mps_with,
 };
 pub use nl::{
-    Complementarity, DefinedVar, ImportedFunction, NlFormat, SuffixData, SuffixFlavour, SuffixKind,
+    ArgumentCount, ImportedFunction, NlFormat, SuffixData, SuffixTarget, SuffixValues,
     WriteOptions, read_nl, read_nl_file, to_nl_string, to_nl_string_with, write_nl, write_nl_files,
     write_nl_with,
 };

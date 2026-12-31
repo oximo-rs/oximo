@@ -20,8 +20,6 @@ pub enum IoError {
          to write them as quadratic rows"
     )]
     GeneratedConic,
-    #[error("unsupported expression node in NL writer: {0}")]
-    UnsupportedNode(&'static str),
     #[error("AMPL .nl does not document an encoding for nonlinear operator {operator}")]
     UnsupportedNonlinearOperator { operator: &'static str },
     #[error("variable domain {0} is not representable in NL")]
@@ -36,6 +34,8 @@ pub enum IoError {
     Io(#[from] std::io::Error),
     #[error("invalid NL file in {section}: {message}")]
     InvalidNl { section: String, message: String },
+    #[error("invalid NL write option `{option}`: {message}")]
+    InvalidNlOption { option: &'static str, message: String },
     #[error("unsupported NL feature in {section}: {feature}")]
     UnsupportedNl { section: String, feature: String },
     #[error("invalid LP file at {line}:{column}: {message}")]

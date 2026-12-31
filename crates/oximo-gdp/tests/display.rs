@@ -246,3 +246,31 @@ fn deep_logical_sources_print_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn alternate_form_prints_conditional_and_generated_rows_in_full() {
+    let model = Model::untyped("long");
+    variable!(model, 0.0 <= x[i in 0..2_000] <= 1.0);
+    let wide = || (0..2_000).map(|i| 1.0 * x[i]).reduce(|a, b| a + b).unwrap();
+    let on = disjunct!(model, on, |d| {
+        constraint!(d, row, wide() <= 3.0);
+    });
+    let off = disjunct!(model, off, |_d| {});
+    disjunction!(model, choice, [on, off]);
+    objective!(model, Max, x[0]);
+
+    let last = " + x[1999]";
+    for text in [model.display_gdp().to_string(), model.to_string()] {
+        assert_eq!((text.matches("...").count(), text.contains(last)), (1, false));
+    }
+    for text in [format!("{:#}", model.display_gdp()), format!("{model:#}")] {
+        assert_eq!((text.contains("..."), text.matches(last).count()), (false, 1));
+    }
+
+    let report = model.reformulate_gdp(BigM::default()).unwrap();
+    let cut = report.display(&model).to_string();
+    assert!(cut.contains("...") && !cut.contains(last), "{cut}");
+
+    let full = format!("{:#}", report.display(&model));
+    assert!(!full.contains("...") && full.contains(last), "{full}");
+}

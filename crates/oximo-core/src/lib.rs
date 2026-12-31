@@ -102,11 +102,11 @@ pub use var::{Bound, IntoBound, ResolvedVariable, VarBuilder, Variable, var_name
 // Re-export the expression handle so downstream code does not need a separate
 // `oximo-expr` import.
 pub use oximo_expr::{
-    AffineBuilder, CapturedExpr, Children, EvalError, Expr, ExprArena, ExprArenaCell,
-    ExprArenaSnapshot, ExprArenaWriteGuard, ExprId, ExprInput, ExprNode, ModelId,
+    AffineBuilder, CapturedExpr, Children, DISPLAY_LIMIT, EvalError, Expr, ExprArena,
+    ExprArenaCell, ExprArenaSnapshot, ExprArenaWriteGuard, ExprId, ExprInput, ExprNode, ModelId,
     ModelMismatchError, ParamId, ParameterHandle, ParameterSnapshot, QuadraticBuildError,
-    QuadraticBuilder, UnaryOp, VarId, VariableHandle, WeightedTerm, describe_nonlinear_term, dot,
-    render_expr, render_linear_terms, weighted_term,
+    QuadraticBuilder, RenderLimit, UnaryOp, VarId, VariableHandle, WeightedTerm,
+    describe_nonlinear_term, dot, render_expr, render_linear_terms, weighted_term, write_expr,
 };
 
 pub use oximo_macros::{
