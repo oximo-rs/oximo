@@ -95,9 +95,16 @@ pub(crate) trait Folder {
     fn inline(&self, _state: &mut Self::State, _child: ExprId) -> bool {
         false
     }
+    /// The value of an operand that need not be folded.
+    fn known(&self, _id: ExprId) -> Option<Self::Value> {
+        None
+    }
 }
 
 fn is_compound(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
+    #[cfg(test)]
+    count_operand();
+
     matches!(
         arena.get(id),
         ExprNode::Add(_)
@@ -112,7 +119,14 @@ fn is_compound(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
     )
 }
 
-fn shared_nodes(arena: &(impl ArenaAccess + ?Sized), root: ExprId) -> FxHashSet<ExprId> {
+/// Compound nodes that folding `root` meets more than once, and the values of
+/// its [`Folder::known`] operands, which are not searched.
+fn shared_nodes<F: Folder>(
+    arena: &(impl ArenaAccess + ?Sized),
+    root: ExprId,
+    folder: &F,
+) -> (FxHashSet<ExprId>, FxHashMap<ExprId, F::Value>) {
+    let mut known = FxHashMap::default();
     let mut seen = FxHashSet::default();
     let mut shared = FxHashSet::default();
     let mut stack = SmallVec::<[ExprId; 16]>::new();
@@ -122,6 +136,13 @@ fn shared_nodes(arena: &(impl ArenaAccess + ?Sized), root: ExprId) -> FxHashSet<
         stack.push(root);
     }
     while let Some(id) = stack.pop() {
+        if id != root
+            && let Some(value) = folder.known(id)
+        {
+            known.insert(id, value);
+            continue;
+        }
+
         match arena.get(id) {
             ExprNode::Add(children)
             | ExprNode::Mul(children)
@@ -169,7 +190,7 @@ fn shared_nodes(arena: &(impl ArenaAccess + ?Sized), root: ExprId) -> FxHashSet<
             | ExprNode::Quadratic(_) => {}
         }
     }
-    shared
+    (shared, known)
 }
 
 pub(crate) fn fold<F: Folder>(
@@ -194,13 +215,15 @@ pub(crate) fn fold<F: Folder>(
         match step {
             ControlFlow::Continue(child) => {
                 if shared.is_none() && is_compound(arena, child) {
-                    shared = Some(shared_nodes(arena, root));
+                    let (nodes, known) = shared_nodes(arena, root, &folder);
+                    shared = Some(nodes);
+                    cache = known;
                 }
 
                 let is_shared = shared.as_ref().is_some_and(|shared| shared.contains(&child));
-                if !is_shared && folder.inline(state, child) {
-                } else if let Some(value) = cache.get(&child) {
+                if let Some(value) = cache.get(&child) {
                     folder.accept(state, value.clone());
+                } else if !is_shared && folder.inline(state, child) {
                 } else {
                     match folder.start(child) {
                         ControlFlow::Break(value) => folder.accept(state, value?),
@@ -222,6 +245,11 @@ pub(crate) fn fold<F: Folder>(
         }
         step = folder.next(&mut stack.last_mut()?.1);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn count_operand() {
+    tests::OPERANDS.set(tests::OPERANDS.get() + 1);
 }
 
 #[cfg(test)]
@@ -277,9 +305,77 @@ pub(crate) fn test_arena() -> (crate::ExprArena, Vec<ExprId>) {
 #[cfg(test)]
 mod tests {
     use crate::{
-        ExprArena, ExprClass, ExprNode, UnaryOp, VarId, classify, extract_linear, extract_quadratic,
+        ExprArena, ExprClass, ExprNode, UnaryOp, VarId, classify, extract_linear,
+        extract_quadratic, split_affine, split_linear,
     };
     use smallvec::smallvec;
+
+    thread_local! {
+        /// Operands that folds have read or searched on this thread.
+        pub(super) static OPERANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn splits_do_not_search_shared_constants_for_every_term() {
+        const N: u32 = 200;
+
+        let mut arena = ExprArena::new();
+        let ps: Vec<_> = (0..N)
+            .map(|i| {
+                let parameter = arena.new_param(1.0 + f64::from(i));
+                arena.param(parameter)
+            })
+            .collect();
+        let total = arena.push(ExprNode::Add(ps.clone().into()));
+
+        let mut shapes = [const { Vec::new() }; 5];
+        for (i, &p) in (0..N).zip(&ps) {
+            let x = arena.var(VarId(i));
+            let mut node = |node| arena.push(node);
+            let scaled = node(ExprNode::Mul(smallvec![p, x]));
+            let sine = node(ExprNode::Unary(UnaryOp::Sin, x));
+            let shifted = node(ExprNode::Add(smallvec![x, total]));
+            let terms = [
+                ExprNode::Mul(smallvec![x, total]),
+                ExprNode::Mul(smallvec![total, x]),
+                ExprNode::Div(scaled, total),
+                ExprNode::Div(sine, total),
+                ExprNode::Mul(smallvec![shifted, p]),
+            ];
+            for (shape, term) in shapes.iter_mut().zip(terms) {
+                shape.push(node(term));
+            }
+        }
+
+        let x = arena.var(VarId(0));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        for (shape, mut terms) in shapes.into_iter().enumerate() {
+            let sum = arena.push(ExprNode::Add(terms.clone().into()));
+            terms.push(sine);
+            let mixed = arena.push(ExprNode::Add(terms.into()));
+            let doubled = arena.push(ExprNode::Add(smallvec![mixed, mixed]));
+            let expected =
+                extract_linear(&arena, sum).map_or_else(Vec::new, |t| t.coeffs.into_owned());
+
+            for (root, scale) in [(mixed, 1.0), (doubled, 2.0)] {
+                let splits: [&dyn Fn() -> _; 2] =
+                    [&|| split_linear(&arena, root).0, &|| split_affine(&arena, root).0];
+                for split in splits {
+                    OPERANDS.set(0);
+                    let mut coefficients = split().coeffs.into_owned();
+                    let operands = OPERANDS.get();
+                    assert!(operands <= 40 * N as usize, "shape {shape}: {operands} operands");
+
+                    coefficients.sort_unstable_by_key(|(variable, _)| variable.0);
+                    assert_eq!(coefficients.len(), expected.len(), "shape {shape}");
+                    for ((_, actual), (_, expected)) in coefficients.iter().zip(&expected) {
+                        let expected = scale * expected;
+                        assert!((actual - expected).abs() <= 1e-12 * expected, "shape {shape}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn deep_and_shared_graphs_are_stack_safe() {

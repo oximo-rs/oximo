@@ -13,7 +13,7 @@ use oximo_core::{
     ObjectiveSense, ResolvedVariable, Sense, SocConstraint, SocConstraintId, SocForm, VarId,
 };
 use oximo_expr::{
-    BinaryOp, CENTROPY_Z, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, constant_value,
+    BinaryOp, CENTROPY_Z, ConstantValues, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp,
 };
 use oximo_solver::{
     DualStatus, Iis, PrimalStatus, SolutionPoint, SolverError, SolverResult, TerminationStatus,
@@ -642,7 +642,7 @@ fn write_constraint_body(
         write_linear(bar, &t, false)?;
         writeln!(bar, " {op} {};", fmt(adjusted_rhs)).unwrap();
     } else {
-        write_bar_expr(bar, arena, lhs, is_integer)?;
+        write_bar_expr(bar, arena, lhs, &ConstantValues::default(), is_integer)?;
         writeln!(bar, " {op} {};", fmt(rhs)).unwrap();
     }
     Ok(())
@@ -668,7 +668,7 @@ fn write_objective(
             if let Some(t) = prepared.linear(o.expr) {
                 write_linear(bar, &t, true)?;
             } else {
-                write_bar_expr(bar, arena, o.expr, is_integer)?;
+                write_bar_expr(bar, arena, o.expr, &ConstantValues::default(), is_integer)?;
             }
             writeln!(bar, ";").unwrap();
         }
@@ -746,6 +746,7 @@ fn write_bar_expr(
     bar: &mut String,
     arena: &ExprArena,
     id: ExprId,
+    constants: &ConstantValues,
     is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(), SolverError> {
     enum Task {
@@ -773,7 +774,7 @@ fn write_bar_expr(
             Task::Node(id) => id,
         };
         loop {
-            if let Some(value) = constant_value(arena, id) {
+            if let Some(value) = constants.value(arena, id) {
                 check_finite(value)?;
                 write_bar_constant(bar, value);
 
@@ -818,7 +819,7 @@ fn write_bar_expr(
                     }
                 }
                 ExprNode::Pow(base, exponent) => {
-                    check_power(arena, *base, *exponent, is_integer)?;
+                    check_power(constants, arena, *base, *exponent, is_integer)?;
                     bar.push('(');
                     pending.extend([
                         Task::Text(")"),
@@ -828,7 +829,7 @@ fn write_bar_expr(
                     ]);
                 }
                 ExprNode::Div(num, den) => {
-                    if constant_argument(arena, *den) == Some(0.0) {
+                    if constant_argument(constants, arena, *den) == Some(0.0) {
                         return Err(division_by_zero());
                     }
                     bar.push('(');
@@ -884,7 +885,7 @@ fn write_bar_expr(
                 ExprNode::Binary(op, left, right) => {
                     let literal = match op {
                         BinaryOp::Rem => {
-                            let divisor = constant_argument(arena, *right);
+                            let divisor = constant_argument(constants, arena, *right);
                             if !divisor.is_some_and(|c| c != 0.0 && c.is_finite()) {
                                 return Err(SolverError::Backend(
                                     "BARON requires the divisor of mod(x, c) to be a nonzero \
@@ -895,7 +896,7 @@ fn write_bar_expr(
                             divisor
                         }
                         BinaryOp::SignPow => {
-                            let exponent = constant_argument(arena, *right);
+                            let exponent = constant_argument(constants, arena, *right);
                             if !exponent.is_some_and(|p| p > 0.0 && p.is_finite()) {
                                 return Err(SolverError::Backend(
                                     "BARON requires the exponent of signpower(x, p) to be a \
@@ -963,12 +964,12 @@ const CENTROPY_SUFFIX: &str = ", 1e-20)";
 const _: () = assert!(CENTROPY_Z == 1e-20);
 
 /// The value of a constant or parameter argument, as BARON reads it.
-fn constant_argument(arena: &ExprArena, id: ExprId) -> Option<f64> {
+fn constant_argument(constants: &ConstantValues, arena: &ExprArena, id: ExprId) -> Option<f64> {
     match arena.get(id) {
         ExprNode::Linear { coeffs, constant } if coeffs.iter().all(|(_, c)| *c == 0.0) => {
             Some(*constant)
         }
-        _ => constant_value(arena, id),
+        _ => constants.value(arena, id),
     }
 }
 
@@ -982,13 +983,14 @@ fn division_by_zero() -> SolverError {
 /// variable exponent needs an integer exponent (BARON 2026.12.9). We accept
 /// it only when the exponent is a single integer or binary variable.
 fn check_power(
+    constants: &ConstantValues,
     arena: &ExprArena,
     base: ExprId,
     exponent: ExprId,
     is_integer: &dyn Fn(VarId) -> bool,
 ) -> Result<(), SolverError> {
-    let negative = constant_argument(arena, base).is_some_and(|base| base < 0.0);
-    if !negative || constant_argument(arena, exponent).is_some() {
+    let negative = constant_argument(constants, arena, base).is_some_and(|base| base < 0.0);
+    if !negative || constant_argument(constants, arena, exponent).is_some() {
         return Ok(());
     }
 
@@ -1830,6 +1832,26 @@ mod tests {
     }
     fn render(model: &Model) -> String {
         build_bar(model, &BaronOptions::default()).expect("build_bar").0
+    }
+
+    #[test]
+    fn expressions_reuse_the_values_of_their_constants() {
+        let model = Model::untyped("shared constants");
+        variable!(model, 1.0 <= x <= 9.0);
+        param!(model, p = 1.0);
+        let shared = p + p.sin() + p.cos() + p.exp() + p.sqrt() + p.tanh();
+        let body = (x.sin() / shared.clone() + x.cos() % shared).id();
+
+        let constants = ConstantValues::default();
+        let write = |constants: &ConstantValues| {
+            let mut bar = String::new();
+            write_bar_expr(&mut bar, &model.arena(), body, constants, &|_| false).unwrap();
+            bar
+        };
+        let first = write(&constants);
+        p.set_param_value(2.0).unwrap();
+        assert_eq!(write(&constants), first);
+        assert_ne!(write(&ConstantValues::default()), first);
     }
 
     #[test]

@@ -581,6 +581,7 @@ struct LinearFolder<'a, 'b, A: ?Sized> {
     flatten_sums: &'b std::cell::Cell<Option<bool>>,
     sum_magnitude: &'b std::cell::Cell<f64>,
     constants: &'b ConstantValues,
+    part: bool,
 }
 
 // Keep the wide-sum loop independent of the larger deferred fold state.
@@ -1003,6 +1004,8 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                         break;
                     };
                     *rest = tail;
+                    #[cfg(test)]
+                    crate::fold::count_operand();
                     // Accumulate terminals directly: a wide sum needs no per-variable vectors.
                     match self.arena.get(child) {
                         ExprNode::Var(v) => {
@@ -1110,6 +1113,13 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
         }
         false
     }
+
+    fn known(&self, id: ExprId) -> Option<Self::Value> {
+        self.part
+            .then(|| self.constants.regular(self.arena, id, self.resolve_params))
+            .flatten()
+            .map(|value| LinearTerms::borrowed(&[], value))
+    }
 }
 
 /// Keep operator construction bounded even when an operand is a large sum.
@@ -1174,15 +1184,25 @@ pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     id: ExprId,
     resolve_params: bool,
 ) -> Option<LinearTerms<'a>> {
-    as_linear_with(arena, id, resolve_params, &ConstantValues::default())
+    linear_terms(arena, id, resolve_params, &ConstantValues::default(), false)
 }
 
 /// [`as_linear`] for several parts of one expression, which share `constants`.
 pub(crate) fn as_linear_with<'a, A: ArenaAccess + ?Sized>(
     arena: &'a A,
+    id: ExprId,
+    resolve_params: bool,
+    constants: &ConstantValues,
+) -> Option<LinearTerms<'a>> {
+    linear_terms(arena, id, resolve_params, constants, true)
+}
+
+fn linear_terms<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
     mut id: ExprId,
     resolve_params: bool,
     constants: &ConstantValues,
+    part: bool,
 ) -> Option<LinearTerms<'a>> {
     let mut negations = 0;
     while let ExprNode::Unary(UnaryOp::Neg, child) = arena.get(id) {
@@ -1196,7 +1216,7 @@ pub(crate) fn as_linear_with<'a, A: ArenaAccess + ?Sized>(
     {
         return Some(terms);
     }
-    let mut value = folded_linear(arena, id, resolve_params, constants)?;
+    let mut value = folded_linear(arena, id, resolve_params, constants, part)?;
     if negations != 0 {
         let coeffs = value.coeffs.to_mut();
         for (_, c) in coeffs.iter_mut() {
@@ -1217,6 +1237,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
     id: ExprId,
     resolve_params: bool,
     constants: &ConstantValues,
+    part: bool,
 ) -> Option<LinearTerms<'a>> {
     let flatten_sums = std::cell::Cell::new(None);
     let sum_magnitude = std::cell::Cell::new(0.0);
@@ -1230,6 +1251,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
             flatten_sums: &flatten_sums,
             sum_magnitude: &sum_magnitude,
             constants,
+            part,
         },
     );
     if flatten_sums.get() == Some(true)
@@ -1250,6 +1272,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
                 flatten_sums: &std::cell::Cell::new(Some(false)),
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
                 constants,
+                part,
             },
         );
     }
@@ -1809,7 +1832,7 @@ fn collapse_sum(
     root: ExprId,
     sum: ExprId,
 ) -> Option<ExprId> {
-    if folded_linear(arena, sum, true, &ConstantValues::default())?
+    if folded_linear(arena, sum, true, &ConstantValues::default(), false)?
         .coeffs
         .iter()
         .any(|&(_, c)| c != 0.0)
@@ -2387,7 +2410,7 @@ fn additive_affinity(
 /// Panics if `id` or a reachable child is not a valid ID in `arena`.
 pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, Vec<SignedExpr>) {
     let constants = ConstantValues::default();
-    if let Some(lt) = as_linear_with(arena, id, true, &constants) {
+    if let Some(lt) = linear_terms(arena, id, true, &constants, false) {
         return (lt, Vec::new());
     }
     // Non-additive nonlinear roots are already a single residual.
@@ -2530,7 +2553,8 @@ mod tests {
         for root in shapes {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             let nested = nested_flat_linear(&arena, root, children, true).expect("nested walk");
-            let folded = folded_linear(&arena, root, true, &ConstantValues::default()).unwrap();
+            let folded =
+                folded_linear(&arena, root, true, &ConstantValues::default(), false).unwrap();
             assert_eq!(terms_bits(&nested), terms_bits(&folded));
             assert_eq!(terms_bits(&as_linear(&arena, root, true).unwrap()), terms_bits(&folded));
             assert!(nested_flat_linear(&arena, root, children, false).is_none());
@@ -2543,7 +2567,7 @@ mod tests {
         let check = |arena: &ExprArena, root: ExprId| {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             assert!(nested_flat_linear(arena, root, children, true).is_none());
-            let folded = folded_linear(arena, root, true, &ConstantValues::default())
+            let folded = folded_linear(arena, root, true, &ConstantValues::default(), false)
                 .map(|t| terms_bits(&t));
             assert_eq!(as_linear(arena, root, true).map(|t| terms_bits(&t)), folded);
         };

@@ -395,8 +395,11 @@ fn square_linear(p: &Poly) -> Poly {
 /// functions of them fold to their live value (a degree-0 constant).
 #[cfg(test)]
 fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
-    let constant =
-        || crate::constant_value(arena, id).filter(|value| value.is_finite()).map(Poly::constant);
+    let constant = || {
+        crate::constant::constant_value(arena, id)
+            .filter(|value| value.is_finite())
+            .map(Poly::constant)
+    };
     match arena.node(id) {
         ExprNode::Const(c) => Some(Poly::constant(*c)),
         ExprNode::Var(v) => Some(Poly::var(*v)),
@@ -453,7 +456,7 @@ fn recursive_poly(arena: &ExprArena, id: ExprId) -> Option<Poly> {
         }
         ExprNode::Param(p) => Some(Poly::constant(arena.param_value(*p))),
         ExprNode::Div(num, den) => {
-            let divisor = crate::constant_value(arena, *den)
+            let divisor = crate::constant::constant_value(arena, *den)
                 .filter(|divisor| divisor.is_finite() && *divisor != 0.0)?;
             recursive_poly(arena, *num).map(|poly| poly.divide(divisor))
         }

@@ -8,15 +8,12 @@ use smallvec::SmallVec;
 
 use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode};
 
-/// Evaluate `id` at the current parameter values, returning `None` if it
-/// contains a decision variable. `x^0` counts as the constant `1`, while a
-/// power with an infinite or NaN exponent is treated as variable.
-#[doc(hidden)]
-pub fn constant_value(arena: &ExprArena, id: ExprId) -> Option<f64> {
+#[cfg(test)]
+pub(crate) fn constant_value(arena: &ExprArena, id: ExprId) -> Option<f64> {
     constant_value_access(arena, id, true)
 }
 
-/// [`constant_value`], where parameters have no value unless `resolve_params` is `true`.
+#[cfg(test)]
 pub(crate) fn constant_value_access(
     arena: &(impl ArenaAccess + ?Sized),
     id: ExprId,
@@ -25,21 +22,64 @@ pub(crate) fn constant_value_access(
     ConstantValues::default().get(arena, id, resolve_params)
 }
 
-/// Values of the constant subexpressions met during one extraction.
-/// Drop it before parameters change, and use it with a single `resolve_params`.
-#[derive(Default)]
-pub(crate) struct ConstantValues(RefCell<FxHashMap<ExprId, f64>>);
+/// Values of the constant subexpressions met while reading one expression.
+/// Drop it before parameters change, and use it with a single arena.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct ConstantValues(RefCell<FxHashMap<ExprId, Constant>>);
+
+#[derive(Clone, Copy, Debug)]
+struct Constant {
+    value: f64,
+    /// Whether linear extraction gives this value too.
+    regular: bool,
+}
+
+impl Constant {
+    fn leaf(value: f64) -> Self {
+        Self { value, regular: value.is_finite() }
+    }
+}
 
 impl ConstantValues {
-    /// [`constant_value_access`], reusing the values found so far.
+    /// Evaluate `id` at the current parameter values, returning `None` if it
+    /// contains a decision variable. `x^0` counts as the constant `1`, while a
+    /// power with an infinite or NaN exponent is treated as variable.
+    pub fn value(&self, arena: &ExprArena, id: ExprId) -> Option<f64> {
+        self.get(arena, id, true)
+    }
+
+    /// [`Self::value`], where parameters have no value unless `resolve_params`
+    /// is `true`. Always pass the same `resolve_params`.
     pub(crate) fn get(
         &self,
         arena: &(impl ArenaAccess + ?Sized),
         id: ExprId,
         resolve_params: bool,
     ) -> Option<f64> {
-        if let Some(&value) = self.0.borrow().get(&id) {
-            return Some(value);
+        self.find(arena, id, resolve_params).map(|constant| constant.value)
+    }
+
+    /// [`Self::get`], unless folding the operands may give another result.
+    pub(crate) fn regular(
+        &self,
+        arena: &(impl ArenaAccess + ?Sized),
+        id: ExprId,
+        resolve_params: bool,
+    ) -> Option<f64> {
+        self.find(arena, id, resolve_params)
+            .filter(|constant| constant.regular)
+            .map(|constant| constant.value)
+    }
+
+    fn find(
+        &self,
+        arena: &(impl ArenaAccess + ?Sized),
+        id: ExprId,
+        resolve_params: bool,
+    ) -> Option<Constant> {
+        if let Some(&constant) = self.0.borrow().get(&id) {
+            return Some(constant);
         }
 
         is_constant(arena, id).then(|| self.evaluate(&Evaluator { arena, resolve_params }, id))?
@@ -49,7 +89,7 @@ impl ConstantValues {
         &self,
         evaluator: &Evaluator<'_, impl ArenaAccess + ?Sized>,
         root: ExprId,
-    ) -> Option<f64> {
+    ) -> Option<Constant> {
         /// Reading this many operands again is faster than a lookup.
         const SMALL: usize = 4;
 
@@ -250,14 +290,20 @@ struct ValueState<'a> {
     index: usize,
     value: f64,
     second: f64,
+    factors: [f64; 2],
+    regular: bool,
 }
 
 impl ValueState<'_> {
     /// Combine the next operand with the ones so far.
-    fn accept(&mut self, value: f64) {
+    fn accept(&mut self, Constant { value, regular }: Constant) {
+        self.regular &= regular;
         match self.node {
             ExprNode::Add(_) => self.value += value,
-            ExprNode::Mul(_) => self.value *= value,
+            ExprNode::Mul(_) => {
+                self.value *= value;
+                self.factors[1] *= value;
+            }
             ExprNode::Min(_) => self.value = self.value.min(value),
             ExprNode::Max(_) => self.value = self.value.max(value),
             _ if self.index == 0 => self.value = value,
@@ -266,30 +312,50 @@ impl ValueState<'_> {
 
         self.index += 1;
     }
+
+    /// [`Self::accept`] for a number or parameter.
+    fn accept_leaf(&mut self, value: f64) {
+        if matches!(self.node, ExprNode::Mul(_)) {
+            self.value *= value;
+            self.factors[0] *= value;
+            self.index += 1;
+        } else {
+            self.accept(Constant::leaf(value));
+        }
+    }
+
+    /// Whether multiplying the numbers and parameters first changes nothing
+    /// but rounding.
+    fn reorders(&self) -> bool {
+        let [leaves, others] = self.factors;
+        leaves.is_finite() && (leaves * others - self.value).abs() <= 1e-12 * self.value.abs()
+    }
 }
 
 impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
-    fn start(&self, id: ExprId) -> ControlFlow<Option<f64>, ValueState<'a>> {
+    fn start(&self, id: ExprId) -> ControlFlow<Option<Constant>, ValueState<'a>> {
         #[cfg(test)]
         tests::STARTED.set(tests::STARTED.get() + 1);
 
         let node = self.arena.get(id);
         let value = match node {
-            ExprNode::Const(value) => return Break(Some(*value)),
+            ExprNode::Const(value) => return Break(Some(Constant::leaf(*value))),
             ExprNode::Param(p) => {
-                return Break(self.resolve_params.then(|| self.arena.param_value(*p)));
+                return Break(
+                    self.resolve_params.then(|| Constant::leaf(self.arena.param_value(*p))),
+                );
             }
             ExprNode::Var(_) => return Break(None),
             ExprNode::Linear { coeffs, constant } => {
-                return Break(coeffs.is_empty().then_some(*constant));
+                return Break(coeffs.is_empty().then(|| Constant::leaf(*constant)));
             }
             ExprNode::Quadratic(q) => {
                 let constant = q.linear().is_empty() && q.quadratic().is_empty();
-                return Break(constant.then(|| q.constant()));
+                return Break(constant.then(|| Constant::leaf(q.constant())));
             }
             ExprNode::Pow(_, exponent) if matches!(self.arena.get(*exponent), ExprNode::Const(e) if is_zero_exponent(*e)) =>
             {
-                return Break(Some(1.0));
+                return Break(Some(Constant::leaf(1.0)));
             }
             ExprNode::Mul(_) => 1.0,
             ExprNode::Min(_) => f64::INFINITY,
@@ -297,15 +363,22 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
             _ => 0.0,
         };
 
-        Continue(ValueState { node, index: 0, value, second: 0.0 })
+        Continue(ValueState {
+            node,
+            index: 0,
+            value,
+            second: 0.0,
+            factors: [1.0; 2],
+            regular: true,
+        })
     }
 
-    fn next(&self, state: &mut ValueState<'a>) -> ControlFlow<f64, ExprId> {
+    fn next(&self, state: &mut ValueState<'a>) -> ControlFlow<Constant, ExprId> {
         while let Some(child) = child(state.node, state.index) {
             match self.arena.get(child) {
-                ExprNode::Const(value) => state.accept(*value),
+                ExprNode::Const(value) => state.accept_leaf(*value),
                 ExprNode::Param(p) if self.resolve_params => {
-                    state.accept(self.arena.param_value(*p));
+                    state.accept_leaf(self.arena.param_value(*p));
                 }
                 _ => {
                     return Continue(child);
@@ -314,14 +387,17 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
         }
 
         let (a, b) = (state.value, state.second);
-        Break(match state.node {
+        let value = match state.node {
             ExprNode::Unary(op, _) => op.apply(a),
             ExprNode::Pow(..) => a.powf(b),
             ExprNode::Div(..) => a / b,
             ExprNode::Atan2(..) => a.atan2(b),
             ExprNode::Binary(op, ..) => op.apply(a, b),
             _ => a,
-        })
+        };
+
+        let reorders = !matches!(state.node, ExprNode::Mul(_)) || state.reorders();
+        Break(Constant { value, regular: state.regular && value.is_finite() && reorders })
     }
 }
 
@@ -580,6 +656,43 @@ mod tests {
             for (root, scale) in [(mixed, 1.0), (doubled, 2.0)] {
                 check("split_linear", scale, &|| split_linear(&arena, root).0.coeffs.into_owned());
                 check("split_affine", scale, &|| split_affine(&arena, root).0.coeffs.into_owned());
+            }
+        }
+    }
+
+    #[test]
+    fn splits_reject_the_constants_that_extraction_rejects() {
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, y));
+        let parameter = arena.new_param(710.0);
+        let p = arena.param(parameter);
+        let [two, zero, large] = [2.0, 0.0, 1e200].map(|value| arena.constant(value));
+
+        let mut node = |node| arena.push(node);
+        let exp = node(ExprNode::Unary(UnaryOp::Exp, p));
+        let square = node(ExprNode::Pow(p, two));
+        let factor = node(ExprNode::Pow(large, p));
+        let nothing = node(ExprNode::Mul(smallvec![zero, square]));
+        let constants = [
+            node(ExprNode::Div(two, exp)),
+            node(ExprNode::Mul(smallvec![nothing, large, factor])),
+            node(ExprNode::Div(nothing, factor)),
+        ];
+        let reordered = node(ExprNode::Mul(smallvec![nothing, large, large]));
+
+        for (value, finite) in [(710.0, false), (1.0, true), (710.0, false)] {
+            arena.set_param_value(parameter, value).unwrap();
+            for (constant, finite) in
+                constants.into_iter().map(|constant| (constant, finite)).chain([(reordered, false)])
+            {
+                let term = arena.push(ExprNode::Mul(smallvec![constant, x]));
+                assert_eq!(extract_linear(&arena, term).is_some(), finite);
+
+                let sum = arena.push(ExprNode::Add(smallvec![term, sine]));
+                let residuals = if finite { 1 } else { 2 };
+                assert_eq!(split_linear(&arena, sum).1.len(), residuals);
+                assert_eq!(split_affine(&arena, sum).1.len(), residuals);
             }
         }
     }

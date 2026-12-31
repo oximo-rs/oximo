@@ -43,7 +43,7 @@ pub use captured::CapturedExpr;
 pub use classify::ClassificationStats;
 pub use classify::{ExprClass, classify};
 #[doc(hidden)]
-pub use constant::constant_value;
+pub use constant::ConstantValues;
 pub use convexity::{CurvatureError, QuadraticFactor, RotatedHeads, RotatedQuadratic};
 pub use degree::{
     Affine, BinaryDegree, Constant, Degree, Dynamic, ExpressionDegree, LeafDegree, Nonlinear,
