@@ -1,4 +1,5 @@
 use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode, UnaryOp};
+use crate::constant::is_constant;
 use crate::fold::Folder;
 
 /// Snapshot-local symbolic classification work.
@@ -159,6 +160,11 @@ impl Degree {
     }
 }
 
+/// Degree of an operator that is not a polynomial in its operands.
+pub(crate) fn function_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
+    if is_constant(arena, id) { Degree::Zero } else { Degree::Higher }
+}
+
 #[cfg(test)]
 fn recursive_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
     match arena.get(id) {
@@ -202,9 +208,9 @@ fn recursive_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
             d
         }
         ExprNode::Pow(base, exp) => {
-            let ExprNode::Const(e) = arena.get(*exp) else { return Degree::Higher };
+            let ExprNode::Const(e) = arena.get(*exp) else { return function_degree(arena, id) };
             if !e.is_finite() || (*e - e.round()).abs() >= f64::EPSILON || *e < 0.0 {
-                return Degree::Higher;
+                return function_degree(arena, id);
             }
             // Bucket the exponent into the only values `Degree::pow` treats
             // distinctly.
@@ -216,16 +222,18 @@ fn recursive_degree(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Degree {
             };
             recursive_degree(arena, *base).pow(n)
         }
-        // Transcendentals are always > quadratic. Division is too: `div_into`
-        // folds the only degree-preserving case (constant denominator) before a
-        // `Div` node is created, so any other `Div` has a non-constant
-        // denominator.
-        ExprNode::Div(_, _)
-        | ExprNode::Atan2(_, _)
+        ExprNode::Div(num, den) => {
+            if is_constant(arena, *den) {
+                recursive_degree(arena, *num)
+            } else {
+                Degree::Higher
+            }
+        }
+        ExprNode::Atan2(_, _)
         | ExprNode::Binary(_, _, _)
         | ExprNode::Min(_)
         | ExprNode::Max(_)
-        | ExprNode::Unary(_, _) => Degree::Higher,
+        | ExprNode::Unary(_, _) => function_degree(arena, id),
     }
 }
 
@@ -251,13 +259,8 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for DegreeFolder<'a, A> {
         #[cfg(test)]
         self.0.record_classification_visit();
 
-        if matches!(
-            self.0.get(id),
-            ExprNode::Add(_)
-                | ExprNode::Mul(_)
-                | ExprNode::Pow(_, _)
-                | ExprNode::Unary(UnaryOp::Neg, _)
-        ) && let Some(value) = self.0.cached_degree(id)
+        if cacheable(self.0, id)
+            && let Some(value) = self.0.cached_degree(id)
         {
             return Break(Some(value));
         }
@@ -281,10 +284,10 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for DegreeFolder<'a, A> {
             ExprNode::Unary(UnaryOp::Neg, c) => (std::slice::from_ref(c), DegreeOp::Add),
             ExprNode::Pow(base, exp) => {
                 let ExprNode::Const(e) = self.0.get(*exp) else {
-                    return Break(Some(Degree::Higher));
+                    return Break(Some(function_degree(self.0, id)));
                 };
                 if !e.is_finite() || (*e - e.round()).abs() >= f64::EPSILON || *e < 0.0 {
-                    return Break(Some(Degree::Higher));
+                    return Break(Some(function_degree(self.0, id)));
                 }
                 let n = match e.round() {
                     v if v < 0.5 => 0,
@@ -294,7 +297,15 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for DegreeFolder<'a, A> {
                 };
                 (std::slice::from_ref(base), DegreeOp::Pow(n))
             }
-            _ => return Break(Some(Degree::Higher)),
+            ExprNode::Div(numerator, denominator) if is_constant(self.0, *denominator) => {
+                (std::slice::from_ref(numerator), DegreeOp::Add)
+            }
+            ExprNode::Div(..) => return Break(Some(Degree::Higher)),
+            ExprNode::Unary(..)
+            | ExprNode::Atan2(..)
+            | ExprNode::Binary(..)
+            | ExprNode::Min(_)
+            | ExprNode::Max(_) => return Break(Some(function_degree(self.0, id))),
         };
         Continue(DegreeState { rest, value: Degree::Zero, op })
     }
@@ -328,13 +339,7 @@ fn degree(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> Degree {
     }
     let value =
         crate::fold::fold(arena, id, DegreeFolder(arena)).expect("degree classification is total");
-    if matches!(
-        arena.get(root),
-        ExprNode::Add(_)
-            | ExprNode::Mul(_)
-            | ExprNode::Pow(_, _)
-            | ExprNode::Unary(UnaryOp::Neg, _)
-    ) {
+    if cacheable(arena, root) {
         arena.cache_degree(root, value);
     }
     value
@@ -347,6 +352,9 @@ pub(crate) fn is_constant_access(arena: &(impl ArenaAccess + ?Sized), id: ExprId
 /// Classify an expression as Linear, Quadratic (polynomial degree <= 2 with at
 /// least one degree-2 term), or Nonlinear (transcendentals, non-integer powers,
 /// or polynomial degree > 2).
+///
+/// Functions of parameters count as constants, so `x / p` and `exp(p) * x` are
+/// linear, whatever the value of `p`.
 pub fn classify(arena: &ExprArena, id: ExprId) -> ExprClass {
     classify_access(arena, id)
 }
@@ -384,6 +392,7 @@ fn cacheable(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> bool {
         ExprNode::Add(_)
             | ExprNode::Mul(_)
             | ExprNode::Pow(_, _)
+            | ExprNode::Div(_, _)
             | ExprNode::Unary(UnaryOp::Neg, _)
     )
 }
@@ -465,9 +474,11 @@ pub(crate) fn degree_hint(
         }
         ExprNode::Unary(UnaryOp::Neg, child) => degree_hint(arena, *child, budget, depth + 1)?,
         ExprNode::Pow(base, exponent) => {
-            let ExprNode::Const(e) = arena.get(*exponent) else { return Some(Degree::Higher) };
+            let ExprNode::Const(e) = arena.get(*exponent) else {
+                return Some(function_degree(arena, id));
+            };
             if !e.is_finite() || (*e - e.round()).abs() >= f64::EPSILON || *e < 0.0 {
-                return Some(Degree::Higher);
+                return Some(function_degree(arena, id));
             }
             let n = match e.round() {
                 v if v < 0.5 => 0,
@@ -477,7 +488,15 @@ pub(crate) fn degree_hint(
             };
             degree_hint(arena, *base, budget, depth + 1)?.pow(n)
         }
-        _ => Degree::Higher,
+        ExprNode::Div(numerator, denominator) if is_constant(arena, *denominator) => {
+            degree_hint(arena, *numerator, budget, depth + 1)?
+        }
+        ExprNode::Div(..) => Degree::Higher,
+        ExprNode::Unary(..)
+        | ExprNode::Atan2(..)
+        | ExprNode::Binary(..)
+        | ExprNode::Min(_)
+        | ExprNode::Max(_) => function_degree(arena, id),
     };
 
     Some(value)

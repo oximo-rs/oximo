@@ -18,10 +18,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use oximo_core::{
-    AlgebraicConstraint, Domain, Model, ObjectiveSense, Relate, Sense, SosConstraint, SosType,
-    var_name,
+    AlgebraicConstraint, Domain, Model, ObjectiveSense, Relate, ResolvedVariable, Sense,
+    SosConstraint, SosType, var_name,
 };
-use oximo_expr::{Expr, QuadraticTerms, VarId, describe_nonlinear_term, extract_quadratic};
+use oximo_expr::{
+    Expr, ExprArena, ExprId, QuadraticTerms, VarId, describe_nonlinear_term, extract_quadratic,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::IoError;
@@ -1484,13 +1486,7 @@ pub fn write_mps_with<W: Write>(
     // Pre-compute quadratic terms once, reused for COLUMNS, RHS, and quadratic sections.
     let con_terms: Vec<QuadraticTerms> = constraints
         .iter()
-        .map(|c| {
-            extract_quadratic(&arena, c.lhs).ok_or_else(|| IoError::Nonlinear {
-                location: format!("constraint {:?}", c.name),
-                term: describe_nonlinear_term(&arena, c.lhs, &|v| var_name(&vars, v))
-                    .unwrap_or_else(|| "<nonlinear>".into()),
-            })
-        })
+        .map(|c| row_terms(&arena, &vars, "constraint", &c.name, c.lhs))
         .collect::<Result<_, _>>()?;
 
     // Build column index: VarId to [(row_name, coef)] in row order (OBJ first, then constraints).
@@ -1580,6 +1576,12 @@ pub fn write_mps_with<W: Write>(
             None => continue,
         };
         let adjusted = rhs - t.constant();
+        if !adjusted.is_finite() {
+            return Err(IoError::InvalidNumber {
+                value: adjusted,
+                location: format!("constraint {:?} right-hand side", c.name),
+            });
+        }
         if adjusted != 0.0 {
             writeln!(out, "    RHS       {row_name:<10} {adjusted}")?;
         }
@@ -1710,6 +1712,21 @@ fn rebuild_quadratic<'a>(
     expr
 }
 
+/// Coefficients of the row `kind` `name`.
+fn row_terms(
+    arena: &ExprArena,
+    vars: &[ResolvedVariable],
+    kind: &str,
+    name: &str,
+    lhs: ExprId,
+) -> Result<QuadraticTerms, IoError> {
+    extract_quadratic(arena, lhs).ok_or_else(|| IoError::Nonlinear {
+        location: format!("{kind} {name:?}"),
+        term: describe_nonlinear_term(arena, lhs, &|v| var_name(vars, v))
+            .unwrap_or_else(|| "<nonlinear>".into()),
+    })
+}
+
 /// MPS indicators reference ordinary rows. Build a serialization-only model
 /// containing those body rows, then append the standard `INDICATORS` section.
 fn write_mps_with_indicators<W: Write>(
@@ -1730,17 +1747,20 @@ fn write_mps_with_indicators<W: Write>(
     let mut used: FxHashSet<String> =
         model.constraints().algebraic().iter().map(|c| c.name.to_string()).collect();
     for c in model.constraints().algebraic() {
-        let terms = extract_quadratic(&arena, c.lhs).ok_or_else(|| IoError::Nonlinear {
-            location: format!("constraint {:?}", c.name),
-            term: "nonlinear expression".into(),
-        })?;
+        let terms = row_terms(&arena, &source_vars, "constraint", &c.name, c.lhs)?;
         let expr = rebuild_quadratic(&temporary, &variables, &terms);
         temporary.__add_constraint_interval(c.name.clone(), expr, c.lower, c.upper);
         raw_row_names.push(c.name.to_string());
     }
     let mut records: Vec<(usize, VarId, bool)> = Vec::new();
     for indicator in model.indicator_constraints().iter().filter(|c| c.active) {
-        let terms = extract_quadratic(&arena, indicator.lhs).expect("validated affine indicator");
+        let terms = row_terms(
+            &arena,
+            &source_vars,
+            "indicator constraint",
+            &indicator.name,
+            indicator.lhs,
+        )?;
         if !terms.quadratic().is_empty() {
             return Err(IoError::UnsupportedMps {
                 section: "INDICATORS".into(),

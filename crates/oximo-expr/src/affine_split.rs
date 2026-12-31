@@ -6,6 +6,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
 
 use crate::compensated_sum::CompensatedSum;
+use crate::constant::ConstantValues;
+use crate::linear::as_linear_with;
 use crate::{ExprArena, ExprId, ExprNode, LinearTerms, SignedExpr, UnaryOp, VarId, extract_linear};
 
 /// A signed summand remaining after [`split_affine`] extracts affine terms.
@@ -67,11 +69,12 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
     {
         return (linear, Vec::new());
     }
-    if let Some(split) = stream_additive(arena, root) {
+    let constants = ConstantValues::default();
+    if let Some(split) = stream_additive(arena, root, &constants) {
         return split;
     }
 
-    let regions = AdditiveRegions::new(arena, root);
+    let regions = AdditiveRegions::new(arena, root, &constants);
     let linear = regions.accumulate(arena, root);
     let mut residual = Vec::new();
     let mut pending: smallvec::SmallVec<[(ExprId, bool); 8]> = smallvec![(root, false)];
@@ -114,6 +117,7 @@ fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'s
 fn stream_additive(
     arena: &ExprArena,
     root: ExprId,
+    constants: &ConstantValues,
 ) -> Option<(LinearTerms<'static>, Vec<AffineResidual>)> {
     let capacity = match arena.get(root) {
         ExprNode::Add(children) => children.len(),
@@ -190,7 +194,9 @@ fn stream_additive(
                 LinearTerms::borrowed(terms.linear(), terms.constant())
             }
             _ => {
-                let Some(terms) = extracted.entry(id).or_insert_with(|| extract_linear(arena, id))
+                let Some(terms) = extracted
+                    .entry(id)
+                    .or_insert_with(|| as_linear_with(arena, id, true, constants))
                 else {
                     residual.push(AffineResidual::Full(SignedExpr { id, neg }));
                     continue;
@@ -418,7 +424,7 @@ struct AdditiveRegions<'a> {
 }
 
 impl<'a> AdditiveRegions<'a> {
-    fn new(arena: &'a ExprArena, root: ExprId) -> Self {
+    fn new(arena: &'a ExprArena, root: ExprId, constants: &ConstantValues) -> Self {
         let mut regions = Self {
             order: Vec::new(),
             affine: FxHashMap::default(),
@@ -450,7 +456,7 @@ impl<'a> AdditiveRegions<'a> {
                 | ExprNode::Linear { .. } => true,
                 ExprNode::Quadratic(terms) => terms.quadratic().is_empty(),
                 _ => {
-                    let terms = extract_linear(arena, id);
+                    let terms = as_linear_with(arena, id, true, constants);
                     let affine = terms.is_some();
                     regions.extracted.insert(id, terms);
                     affine

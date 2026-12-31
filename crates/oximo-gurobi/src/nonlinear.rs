@@ -1833,8 +1833,9 @@ mod tests {
                     let root = arena.push(ExprNode::Add(children.to_vec().into()));
                     let mut ctx = LoweringCtx::new(1);
                     let value = lower(&arena, root, &mut ctx).unwrap();
-                    assert!(matches!(value, LoweredExpr::Var(_)));
-                    assert!(ctx.materialized.contains_key(&argument));
+                    let variable = argument == x;
+                    assert_eq!(matches!(value, LoweredExpr::Var(_)), variable);
+                    assert_eq!(ctx.materialized.contains_key(&argument), variable);
                     let lowered = Lowered { recipe: ctx.into_recipe(), value: Root::Expr(value) };
                     flush(&mut model, &mut [(lowered, None)], &mut counter, Split::SERIAL).unwrap();
                 }

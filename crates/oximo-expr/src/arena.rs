@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 use thiserror::Error;
 
 use crate::classify::{Degree, ExprClassCache};
+use crate::constant::ConstantCache;
 use crate::sync::{Mutex, Recover};
 
 static NEXT_MODEL_ID: AtomicU32 = AtomicU32::new(1);
@@ -612,6 +613,12 @@ impl Recover for crate::ExpressionAnalysis {
     }
 }
 
+impl Recover for ConstantCache {
+    fn recover(&mut self) {
+        self.clear();
+    }
+}
+
 impl Recover for ExprArena {
     fn recover(&mut self) {
         if let Some(ownership) = self.ownership.get_mut() {
@@ -621,6 +628,7 @@ impl Recover for ExprArena {
 
         *self.classifications.get_mut() = None;
         self.analysis.take();
+        self.constants.get_mut().clear();
     }
 }
 
@@ -636,6 +644,7 @@ pub struct ExprArena {
     lock_sources: Arc<FxHashMap<ParamId, String>>,
     classifications: Mutex<Option<Box<ExprClassCache>>>,
     analysis: OnceLock<Box<Mutex<crate::ExpressionAnalysis>>>,
+    constants: Mutex<ConstantCache>,
     #[cfg(test)]
     classification_counters: crate::classify::ClassificationCounters,
 }
@@ -672,6 +681,7 @@ impl Clone for ExprArena {
             lock_sources: Arc::clone(&self.lock_sources),
             classifications: Mutex::default(),
             analysis: OnceLock::new(),
+            constants: Mutex::default(),
             #[cfg(test)]
             classification_counters: self.cloned_classification_counters(),
         }
@@ -800,6 +810,7 @@ impl ExprArena {
             lock_sources: Arc::clone(&self.lock_sources),
             classifications: Mutex::default(),
             analysis: OnceLock::new(),
+            constants: Mutex::default(),
             #[cfg(test)]
             classification_counters: self.cloned_classification_counters(),
         }
@@ -968,6 +979,7 @@ impl ExprArena {
         // rebinding parameters preserve structural degree and need no reset.
         *self.classifications.get_mut() = None;
         self.analysis.take();
+        self.constants.get_mut().clear();
         if let Some(ownership) = self.ownership.get_mut() {
             ownership.get_mut().compacted = None;
         }
@@ -1306,6 +1318,10 @@ pub(crate) trait ArenaAccess {
     fn preparation_degree(&self, _id: ExprId) -> Option<Degree> {
         None
     }
+    /// Run `search` with [`crate::constant::is_constant`].
+    fn with_constants(&self, search: &mut dyn FnMut(&mut ConstantCache) -> bool) -> bool {
+        search(&mut ConstantCache::default())
+    }
 
     fn constant(&mut self, value: f64) -> ExprId {
         self.push_immutable(ExprNode::Const(value))
@@ -1456,6 +1472,7 @@ impl ArenaAccess for ExprArena {
         children.push(term);
         *self.classifications.get_mut() = None;
         self.analysis.take();
+        self.constants.get_mut().forget(sum);
 
         Some(sum)
     }
@@ -1491,6 +1508,9 @@ impl ArenaAccess for ExprArena {
         self.analysis.get()?;
         let mut budget = 64;
         crate::classify::degree_hint(self, id, &mut budget, 0)
+    }
+    fn with_constants(&self, search: &mut dyn FnMut(&mut ConstantCache) -> bool) -> bool {
+        search(&mut self.constants.lock())
     }
 
     #[cfg(test)]
@@ -1627,6 +1647,7 @@ struct ForkedExprArena {
     base: FrozenExprArena,
     nodes: Vec<ExprNode>,
     classifications: RefCell<Option<Arc<ExprClassCache>>>,
+    constants: RefCell<ConstantCache>,
 }
 
 impl ForkedExprArena {
@@ -1657,7 +1678,13 @@ impl ForkedExprArena {
         // From here on `self.base.classifications` is always empty.
         let classifications = RefCell::new(base.classifications.take());
 
-        Self { ownership: OnceCell::new(), base, nodes: Vec::new(), classifications }
+        Self {
+            ownership: OnceCell::new(),
+            base,
+            nodes: Vec::new(),
+            classifications,
+            constants: RefCell::default(),
+        }
     }
 
     fn push_internal(&mut self, node: ExprNode, owned: bool) -> ExprId {
@@ -1828,6 +1855,7 @@ impl ArenaAccess for ForkedExprArena {
         let ExprNode::Add(children) = &mut self.nodes[index] else { return None };
         children.push(term);
         *self.classifications.get_mut() = None;
+        self.constants.get_mut().forget(sum);
 
         Some(sum)
     }
@@ -1938,6 +1966,9 @@ impl ArenaAccess for ForkedExprArena {
     fn cache_degree(&self, id: ExprId, class: Degree) {
         let mut cache = self.classifications.borrow_mut();
         Arc::make_mut(cache.get_or_insert_with(Arc::default)).insert(id, class);
+    }
+    fn with_constants(&self, search: &mut dyn FnMut(&mut ConstantCache) -> bool) -> bool {
+        search(&mut self.constants.borrow_mut())
     }
 
     fn get(&self, id: ExprId) -> &ExprNode {

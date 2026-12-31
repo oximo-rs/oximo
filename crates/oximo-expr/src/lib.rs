@@ -9,6 +9,7 @@ mod captured;
 mod classify;
 mod coeff_accum;
 mod compensated_sum;
+mod constant;
 mod convexity;
 pub mod degree;
 mod eval;
@@ -41,10 +42,12 @@ pub use captured::CapturedExpr;
 #[cfg(test)]
 pub use classify::ClassificationStats;
 pub use classify::{ExprClass, classify};
+#[doc(hidden)]
+pub use constant::ConstantValues;
 pub use convexity::{CurvatureError, QuadraticFactor, RotatedHeads, RotatedQuadratic};
 pub use degree::{
-    Affine, Constant, Degree, Dynamic, ExpressionDegree, LeafDegree, Nonlinear, ParameterDegree,
-    Quadratic, VariableDegree,
+    Affine, BinaryDegree, Constant, Degree, Dynamic, ExpressionDegree, LeafDegree, Nonlinear,
+    ParameterDegree, PowDegree, Quadratic, UnaryDegree, VariableDegree,
 };
 pub use eval::{EvalContext, EvalError, WithParameters, evaluate};
 pub use handle::{ClassifiedExpr, Expr, ExprInput, ParameterHandle, VariableHandle};

@@ -1,6 +1,6 @@
 use oximo_expr::{
-    Children, Expr, ExprArena, ExprArenaCell, ExprClass, ExprNode, UnaryOp, VarId, classify,
-    evaluate, render_expr, simplify,
+    Affine, Children, Constant, Dynamic, Expr, ExprArena, ExprArenaCell, ExprClass, ExprNode,
+    Nonlinear, Quadratic, UnaryOp, VarId, classify, evaluate, render_expr, simplify,
 };
 
 fn value<D: oximo_expr::Degree>(expr: Expr<'_, D>) -> f64 {
@@ -13,7 +13,7 @@ fn every_unary_method_uses_the_public_operation_enum() {
     let arena = ExprArenaCell::new(ExprArena::new());
     let x = Expr::constant(&arena, 1.25);
     let expressions = [
-        (x.neg().as_nonlinear(), UnaryOp::Neg),
+        (x.neg(), UnaryOp::Neg),
         (x.abs(), UnaryOp::Abs),
         (x.sqrt(), UnaryOp::Sqrt),
         (x.cbrt(), UnaryOp::Cbrt),
@@ -40,10 +40,50 @@ fn every_unary_method_uses_the_public_operation_enum() {
     let snapshot = arena.borrow();
     for (expr, expected) in expressions {
         assert!(matches!(snapshot.get(expr.id()), ExprNode::Unary(op, _) if *op == expected));
-        let expected_class =
-            if expected == UnaryOp::Neg { ExprClass::Linear } else { ExprClass::Nonlinear };
-        assert_eq!(classify(&snapshot, expr.id()), expected_class);
+        assert_eq!(classify(&snapshot, expr.id()), ExprClass::Linear);
     }
+}
+
+#[test]
+fn operations_on_constants_keep_the_static_degree() {
+    let arena = ExprArenaCell::new(ExprArena::new());
+    let x = Expr::from_var(&arena, VarId(0));
+    let parameter = arena.borrow_mut().new_param(4.0);
+    let p = Expr::from_param(&arena, parameter);
+
+    let constants: [Expr<'_, Constant>; 12] = [
+        p / p,
+        1.0 / p,
+        p.sqrt(),
+        p.sqrt().exp(),
+        p.signpow(1.5),
+        p.powi(2),
+        p.powi(-3),
+        p.atan2(p + 1.0),
+        p.min(p + 1.0).max(2.0 * p),
+        p % 3.0,
+        3 % p,
+        p.modulo(p),
+    ];
+    for constant in &constants {
+        let affine: Expr<'_, Affine> = x / constant;
+        let quadratic: Expr<'_, Quadratic> = x * x / constant + affine.clone();
+        let nonlinear: Expr<'_, Nonlinear> = x.sin() / constant;
+        let mut assigned = x + 1.0;
+        assigned /= constant;
+        for (expr, class) in [
+            (constant.clone().into_dynamic(), ExprClass::Linear),
+            (affine.into_dynamic(), ExprClass::Linear),
+            (assigned.into_dynamic(), ExprClass::Linear),
+            (quadratic.into_dynamic(), ExprClass::Quadratic),
+            (nonlinear.into_dynamic(), ExprClass::Nonlinear),
+        ] {
+            assert_eq!(classify(&arena.borrow(), expr.id()), class);
+        }
+    }
+
+    let _: [Expr<'_, Nonlinear>; 6] = [p / x, 1.0 / x, x.exp(), p.atan2(x), x.min(p), p % x];
+    let _: [Expr<'_, Dynamic>; 4] = [x.powi(2), x.pow(p), p.pow(p), p.powf(0.5)];
 }
 
 #[test]

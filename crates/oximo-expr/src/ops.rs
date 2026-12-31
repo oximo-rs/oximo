@@ -1,4 +1,5 @@
-use crate::degree::{AddDegree, Degree, DivDegree, ExpressionDegree, MulDegree, Nonlinear};
+use crate::degree::{AddDegree, Degree, DivDegree, ExpressionDegree, MulDegree};
+use crate::degree::{BinaryDegree, UnaryDegree};
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem, Sub, SubAssign};
 
 use crate::arena::{Children, ExprArenaCell, ExprId, ExprNode};
@@ -604,8 +605,8 @@ macro_rules! impl_scalar_ops {
         }
 
         impl<'a, D: Degree> Div<Expr<'a, D>> for $scalar {
-            type Output = Expr<'a, Nonlinear>;
-            fn div(self, rhs: Expr<'a, D>) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, UnaryDegree<D>>;
+            fn div(self, rhs: Expr<'a, D>) -> Self::Output {
                 build_unary(Operand::owned(rhs), |arena, input| {
                     let lhs_id = arena.constant($to_f64(self));
                     div_into(arena, lhs_id, input.id)
@@ -693,7 +694,7 @@ macro_rules! borrowed_scalar {
             }
         }
         impl<'a, D: Degree> Div<&Expr<'a, D>> for $scalar {
-            type Output = Expr<'a, Nonlinear>;
+            type Output = Expr<'a, UnaryDegree<D>>;
             fn div(self, x: &Expr<'a, D>) -> Self::Output {
                 build_unary(Operand::borrowed(x), |arena, input| {
                     let constant = arena.constant(self.into());
@@ -881,7 +882,7 @@ impl<'a, E: Degree> ExtremaBuilder<'a, E> {
     ///
     /// Panics if pushed terms belong to different expression arenas.
     #[doc(hidden)]
-    pub fn finish(self) -> Option<Expr<'a, Nonlinear>> {
+    pub fn finish(self) -> Option<Expr<'a, UnaryDegree<E>>> {
         let arena = self.arena?;
         assert!(self.same_arena, "expressions belong to different arenas");
         if self.ids.len() == 1 {
@@ -938,8 +939,8 @@ sum_leaves!(crate::ParameterDegree => crate::Constant);
 macro_rules! rem_ops {
     ($lhs:ty, $rhs:ty) => {
         impl<'a, L: Degree, R: Degree> Rem<$rhs> for $lhs {
-            type Output = Expr<'a, Nonlinear>;
-            fn rem(self, rhs: $rhs) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, BinaryDegree<L, R>>;
+            fn rem(self, rhs: $rhs) -> Self::Output {
                 self.modulo(&rhs)
             }
         }
@@ -953,26 +954,26 @@ rem_ops!(&Expr<'a, L>, &Expr<'a, R>);
 macro_rules! rem_scalar {
     ($scalar:ty) => {
         impl<'a, D: Degree> Rem<$scalar> for Expr<'a, D> {
-            type Output = Expr<'a, Nonlinear>;
-            fn rem(self, rhs: $scalar) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, UnaryDegree<D>>;
+            fn rem(self, rhs: $scalar) -> Self::Output {
                 self.binary_scalar(crate::BinaryOp::Rem, f64::from(rhs))
             }
         }
         impl<'a, D: Degree> Rem<$scalar> for &Expr<'a, D> {
-            type Output = Expr<'a, Nonlinear>;
-            fn rem(self, rhs: $scalar) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, UnaryDegree<D>>;
+            fn rem(self, rhs: $scalar) -> Self::Output {
                 self.binary_scalar(crate::BinaryOp::Rem, f64::from(rhs))
             }
         }
         impl<'a, D: Degree> Rem<Expr<'a, D>> for $scalar {
-            type Output = Expr<'a, Nonlinear>;
-            fn rem(self, rhs: Expr<'a, D>) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, UnaryDegree<D>>;
+            fn rem(self, rhs: Expr<'a, D>) -> Self::Output {
                 Expr::constant(rhs.arena(), f64::from(self)).modulo(&rhs)
             }
         }
         impl<'a, D: Degree> Rem<&Expr<'a, D>> for $scalar {
-            type Output = Expr<'a, Nonlinear>;
-            fn rem(self, rhs: &Expr<'a, D>) -> Expr<'a, Nonlinear> {
+            type Output = Expr<'a, UnaryDegree<D>>;
+            fn rem(self, rhs: &Expr<'a, D>) -> Self::Output {
                 Expr::constant(rhs.arena(), f64::from(self)).modulo(rhs)
             }
         }

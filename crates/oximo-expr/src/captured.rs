@@ -130,7 +130,7 @@ mod tests {
 
         let cell = ExprArenaCell::new(arena);
         let values: &[f64] = &[0.25, -0.5, 1.0, 2.0, 0.0];
-        let parameters = ParameterSnapshot::default();
+        let parameters = cell.borrow().parameter_snapshot();
         for root in roots {
             let expression = Expr::new(root, &cell);
             let captured = expression.capture();

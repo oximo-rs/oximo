@@ -7,6 +7,7 @@ use crate::arena::{
     ArenaAccess, Children, ConstructionResult, ExprArena, ExprId, ExprNode, UnaryOp, VarId,
 };
 use crate::coeff_accum::CoeffAccum;
+use crate::constant::ConstantValues;
 
 const MAX_EAGER_COEFFICIENTS: usize = 32;
 const MAX_EAGER_NODES: usize = 64;
@@ -501,6 +502,11 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
     id: ExprId,
     resolve_params: bool,
 ) -> Option<LinearTerms<'a>> {
+    let constant = || {
+        crate::constant::constant_value_access(arena, id, resolve_params)
+            .filter(|value| value.is_finite())
+            .map(|value| LinearTerms::borrowed(&[], value))
+    };
     match arena.get(id) {
         ExprNode::Const(c) => Some(LinearTerms::borrowed(&[], *c)),
         ExprNode::Param(p) if resolve_params => {
@@ -536,26 +542,34 @@ fn recursive_linear<'a, A: ArenaAccess + ?Sized>(
         ExprNode::Mul(children) => {
             let mut product = LinearTerms::borrowed(&[], 1.0);
             for &child in children {
-                product =
-                    multiply_linear(product, recursive_linear(arena, child, resolve_params)?)?;
+                let factor = recursive_linear(arena, child, resolve_params)?;
+                let (terms, scalar) = split_scalar(product, factor)?;
+                product = scale_extracted(terms, scalar, resolve_params, |value| value * scalar)?;
             }
             Some(product)
         }
         ExprNode::Pow(base, exp) => {
-            let ExprNode::Const(exponent) = *arena.get(*exp) else { return None };
+            let ExprNode::Const(exponent) = *arena.get(*exp) else { return constant() };
             if !exponent.is_finite()
                 || (exponent - exponent.round()).abs() >= f64::EPSILON
                 || exponent < 0.0
             {
-                return None;
+                return constant();
             }
             if exponent.round() == 0.0 {
                 return Some(LinearTerms::borrowed(&[], 1.0));
             }
             let terms = recursive_linear(arena, *base, resolve_params)?;
-            affine_power(terms, exponent.round())
+            affine_power(terms, exponent.round(), resolve_params)
         }
-        _ => None,
+        ExprNode::Div(numerator, denominator) => {
+            let divisor =
+                crate::constant::constant_value_access(arena, *denominator, resolve_params)
+                    .filter(|divisor| divisor.is_finite() && *divisor != 0.0)?;
+            let terms = recursive_linear(arena, *numerator, resolve_params)?;
+            scale_extracted(terms, divisor, resolve_params, |value| value / divisor)
+        }
+        _ => constant(),
     }
 }
 
@@ -566,6 +580,8 @@ struct LinearFolder<'a, 'b, A: ?Sized> {
     // Decide lazily so flat sums keep their allocation-free traversal setup.
     flatten_sums: &'b std::cell::Cell<Option<bool>>,
     sum_magnitude: &'b std::cell::Cell<f64>,
+    constants: &'b ConstantValues,
+    part: bool,
 }
 
 // Keep the wide-sum loop independent of the larger deferred fold state.
@@ -749,30 +765,112 @@ enum LinearState<'a> {
     Scale { child: Option<ExprId>, value: Option<LinearTerms<'a>>, scalar: f64, negate: bool },
     Product { rest: &'a [ExprId], value: Option<LinearTerms<'a>> },
     Power { child: Option<ExprId>, value: Option<LinearTerms<'a>>, exponent: f64 },
+    Quotient { child: Option<ExprId>, value: Option<LinearTerms<'a>>, divisor: f64 },
 }
 
 #[expect(clippy::float_cmp, reason = "the exponent has been validated and rounded to an integer")]
-fn affine_power(terms: LinearTerms<'_>, exponent: f64) -> Option<LinearTerms<'_>> {
+fn affine_power(
+    terms: LinearTerms<'_>,
+    exponent: f64,
+    resolve_params: bool,
+) -> Option<LinearTerms<'_>> {
     if exponent == 1.0 {
-        Some(terms)
-    } else if terms.coeffs.is_empty() {
-        Some(LinearTerms::borrowed(&[], terms.constant.powf(exponent)))
-    } else {
-        None
+        return Some(terms);
     }
+    if !terms.coeffs.is_empty() {
+        return None;
+    }
+
+    // While parameters are resolved, a finite base must have a finite power.
+    let power = terms.constant.powf(exponent);
+    (!resolve_params || power.is_finite() || !terms.constant.is_finite())
+        .then(|| LinearTerms::borrowed(&[], power))
 }
 
 /// Multiply affine terms only when one side has no decision variables.
 /// Parameter-dependent constants are resolved by the caller at extraction time.
 fn multiply_linear<'a>(left: LinearTerms<'a>, right: LinearTerms<'a>) -> Option<LinearTerms<'a>> {
-    let (terms, scalar) = if left.coeffs.is_empty() {
-        (right, left.constant)
-    } else if right.coeffs.is_empty() {
-        (left, right.constant)
-    } else {
-        return None;
-    };
+    let (terms, scalar) = split_scalar(left, right)?;
     Some(scale_linear_terms(terms, scalar))
+}
+
+/// The affine factor of a product and the value of the constant one.
+fn split_scalar<'a>(
+    left: LinearTerms<'a>,
+    right: LinearTerms<'a>,
+) -> Option<(LinearTerms<'a>, f64)> {
+    if left.coeffs.is_empty() {
+        Some((right, left.constant))
+    } else if right.coeffs.is_empty() {
+        Some((left, right.constant))
+    } else {
+        None
+    }
+}
+
+/// Multiply or divide `terms` by `scalar` with `apply`.
+/// While parameters are resolved, the result is `None` if finite values overflow.
+fn scale_extracted(
+    terms: LinearTerms<'_>,
+    scalar: f64,
+    resolve_params: bool,
+    apply: impl Fn(f64) -> f64,
+) -> Option<LinearTerms<'static>> {
+    let check = resolve_params && scalar.is_finite();
+    let apply = |value: f64| {
+        let scaled = apply(value);
+        (!check || scaled.is_finite() || !value.is_finite()).then_some(scaled)
+    };
+
+    let constant = apply(terms.constant)?;
+    let mut coeffs = terms.coeffs.into_owned();
+    for (_, c) in &mut coeffs {
+        *c = apply(*c)?;
+    }
+
+    Some(LinearTerms::owned(coeffs, constant))
+}
+
+/// Whether `node` is a leaf with decision variables.
+fn has_variables(node: &ExprNode) -> bool {
+    match node {
+        ExprNode::Var(_) => true,
+        ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
+        _ => false,
+    }
+}
+
+/// The rounded value of a constant, nonnegative integer exponent.
+pub(crate) fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64> {
+    let ExprNode::Const(exponent) = *arena.get(id) else { return None };
+    let rounded = exponent.round();
+    (exponent >= 0.0 && (exponent - rounded).abs() < f64::EPSILON).then_some(rounded)
+}
+
+impl<A: ArenaAccess + ?Sized> LinearFolder<'_, '_, A> {
+    /// The finite value of an operator node without variables.
+    fn constant<'v>(&self, id: ExprId) -> Option<LinearTerms<'v>> {
+        self.constants
+            .get(self.arena, id, self.resolve_params)
+            .filter(|value| value.is_finite())
+            .map(|value| LinearTerms::borrowed(&[], value))
+    }
+
+    /// [`scale_extracted`], recording an overflow in the magnitude bound since
+    /// another grouping of a nested sum may avoid it.
+    fn scale(
+        &self,
+        terms: LinearTerms<'_>,
+        scalar: f64,
+        apply: impl Fn(f64) -> f64,
+    ) -> Option<LinearTerms<'static>> {
+        let scaled = scale_extracted(terms, scalar, self.resolve_params, apply);
+        if scaled.is_none() {
+            self.sum_magnitude.set(f64::INFINITY);
+        }
+
+        scaled
+    }
 }
 
 impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A> {
@@ -809,20 +907,17 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
             }
             ExprNode::Mul(children) => {
                 let mut scalar = 1.0;
+                let mut finite_factors = true;
                 let mut linear = None;
                 for &child in children {
-                    match self.arena.get(child) {
-                        ExprNode::Const(c) => scalar *= c,
-                        ExprNode::Param(p) if self.resolve_params => {
-                            scalar *= self.arena.param_value(*p);
+                    let factor = match self.arena.get(child) {
+                        ExprNode::Const(c) => *c,
+                        ExprNode::Param(p) if self.resolve_params => self.arena.param_value(*p),
+                        _ if linear.is_none() => {
+                            linear = Some(child);
+                            continue;
                         }
-                        _ if linear.is_none() => linear = Some(child),
                         node => {
-                            let has_variables = |node: &ExprNode| match node {
-                                ExprNode::Var(_) => true,
-                                ExprNode::Linear { coeffs, .. } => !coeffs.is_empty(),
-                                _ => false,
-                            };
                             if has_variables(node)
                                 && has_variables(self.arena.get(linear.expect("first factor")))
                             {
@@ -833,9 +928,16 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                                 value: Some(LinearTerms::borrowed(&[], 1.0)),
                             });
                         }
-                    }
+                    };
+                    scalar *= factor;
+                    finite_factors &= factor.is_finite();
                 }
+
                 if linear.is_some() {
+                    // An overflowed scalar would pass for a nonfinite input in `scale_extracted`.
+                    if self.resolve_params && finite_factors && !scalar.is_finite() {
+                        return Break(None);
+                    }
                     return Continue(LinearState::Scale {
                         child: linear,
                         value: None,
@@ -845,24 +947,34 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 }
                 Some(LinearTerms::owned(Vec::new(), scalar))
             }
-            ExprNode::Pow(base, exp) => {
-                let ExprNode::Const(exponent) = *self.arena.get(*exp) else { return Break(None) };
-                if !exponent.is_finite()
-                    || (exponent - exponent.round()).abs() >= f64::EPSILON
-                    || exponent < 0.0
-                {
+            ExprNode::Pow(base, exp) => match whole_exponent(self.arena, *exp) {
+                None => self.constant(id),
+                Some(0.0) => Some(LinearTerms::borrowed(&[], 1.0)),
+                Some(exponent) => {
+                    return Continue(LinearState::Power {
+                        child: Some(*base),
+                        value: None,
+                        exponent,
+                    });
+                }
+            },
+            ExprNode::Div(numerator, denominator) => {
+                let divisor = self.constant(*denominator).map(|terms| terms.constant);
+                let Some(divisor) = divisor.filter(|&divisor| divisor != 0.0) else {
                     return Break(None);
-                }
-                if exponent.round() == 0.0 {
-                    return Break(Some(LinearTerms::borrowed(&[], 1.0)));
-                }
-                return Continue(LinearState::Power {
-                    child: Some(*base),
+                };
+                return Continue(LinearState::Quotient {
+                    child: Some(*numerator),
                     value: None,
-                    exponent: exponent.round(),
+                    divisor,
                 });
             }
-            _ => None,
+            ExprNode::Param(_) | ExprNode::Quadratic(_) => None,
+            ExprNode::Unary(..)
+            | ExprNode::Atan2(..)
+            | ExprNode::Binary(..)
+            | ExprNode::Min(_)
+            | ExprNode::Max(_) => self.constant(id),
         })
     }
 
@@ -873,7 +985,11 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 if let Some(child) = child.take() {
                     return Continue(child);
                 }
-                Break(value.take().and_then(|terms| affine_power(terms, *exponent)))
+                Break(
+                    value
+                        .take()
+                        .and_then(|terms| affine_power(terms, *exponent, self.resolve_params)),
+                )
             }
             LinearState::Sum { rest, pending, acc, constant } => {
                 loop {
@@ -888,6 +1004,8 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                         break;
                     };
                     *rest = tail;
+                    #[cfg(test)]
+                    crate::fold::count_operand();
                     // Accumulate terminals directly: a wide sum needs no per-variable vectors.
                     match self.arena.get(child) {
                         ExprNode::Var(v) => {
@@ -921,16 +1039,24 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                 if let Some(child) = child.take() {
                     return Continue(child);
                 }
-                Break(value.take().map(|t| {
+                Break(value.take().and_then(|t| {
                     if !*negate {
-                        return scale_linear_terms(t, *scalar);
+                        let scalar = *scalar;
+                        return self.scale(t, scalar, |c| c * scalar);
                     }
                     let mut coeffs = t.coeffs.into_owned();
                     for (_, c) in &mut coeffs {
                         *c = -*c;
                     }
-                    LinearTerms::owned(coeffs, -t.constant)
+                    Some(LinearTerms::owned(coeffs, -t.constant))
                 }))
+            }
+            LinearState::Quotient { child, value, divisor } => {
+                if let Some(child) = child.take() {
+                    return Continue(child);
+                }
+                let divisor = *divisor;
+                Break(value.take().and_then(|terms| self.scale(terms, divisor, |c| c / divisor)))
             }
             LinearState::Product { rest, value } => {
                 if value.is_some()
@@ -954,11 +1080,16 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
                     value.constant.abs() + value.coeffs.iter().map(|(_, c)| c.abs()).sum::<f64>(),
                 );
             }
-            LinearState::Scale { value: slot, .. } | LinearState::Power { value: slot, .. } => {
+            LinearState::Scale { value: slot, .. }
+            | LinearState::Power { value: slot, .. }
+            | LinearState::Quotient { value: slot, .. } => {
                 *slot = Some(value);
             }
             LinearState::Product { value: slot, .. } => {
-                *slot = slot.take().and_then(|left| multiply_linear(left, value));
+                *slot = slot.take().and_then(|left| {
+                    let (terms, scalar) = split_scalar(left, value)?;
+                    self.scale(terms, scalar, |c| c * scalar)
+                });
             }
         }
     }
@@ -981,6 +1112,13 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
             return true;
         }
         false
+    }
+
+    fn known(&self, id: ExprId) -> Option<Self::Value> {
+        self.part
+            .then(|| self.constants.extracted(self.arena, id, self.resolve_params))
+            .flatten()
+            .map(|value| LinearTerms::borrowed(&[], value))
     }
 }
 
@@ -1043,8 +1181,28 @@ pub(crate) fn bounded_affine(
 
 pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     arena: &'a A,
+    id: ExprId,
+    resolve_params: bool,
+) -> Option<LinearTerms<'a>> {
+    linear_terms(arena, id, resolve_params, &ConstantValues::default(), false)
+}
+
+/// [`as_linear`] for several parts of one expression, which share `constants`.
+pub(crate) fn as_linear_with<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
+    id: ExprId,
+    resolve_params: bool,
+    constants: &ConstantValues,
+) -> Option<LinearTerms<'a>> {
+    linear_terms(arena, id, resolve_params, constants, true)
+}
+
+fn linear_terms<'a, A: ArenaAccess + ?Sized>(
+    arena: &'a A,
     mut id: ExprId,
     resolve_params: bool,
+    constants: &ConstantValues,
+    part: bool,
 ) -> Option<LinearTerms<'a>> {
     let mut negations = 0;
     while let ExprNode::Unary(UnaryOp::Neg, child) = arena.get(id) {
@@ -1058,7 +1216,7 @@ pub(crate) fn as_linear<'a, A: ArenaAccess + ?Sized>(
     {
         return Some(terms);
     }
-    let mut value = folded_linear(arena, id, resolve_params)?;
+    let mut value = folded_linear(arena, id, resolve_params, constants, part)?;
     if negations != 0 {
         let coeffs = value.coeffs.to_mut();
         for (_, c) in coeffs.iter_mut() {
@@ -1078,6 +1236,8 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
     arena: &'a A,
     id: ExprId,
     resolve_params: bool,
+    constants: &ConstantValues,
+    part: bool,
 ) -> Option<LinearTerms<'a>> {
     let flatten_sums = std::cell::Cell::new(None);
     let sum_magnitude = std::cell::Cell::new(0.0);
@@ -1090,12 +1250,15 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
             root: id,
             flatten_sums: &flatten_sums,
             sum_magnitude: &sum_magnitude,
+            constants,
+            part,
         },
-    )?;
+    );
     if flatten_sums.get() == Some(true)
         && (!sum_magnitude.get().is_finite()
-            || !value.constant.is_finite()
-            || value.coeffs.iter().any(|(_, c)| !c.is_finite()))
+            || value.as_ref().is_some_and(|terms| {
+                !terms.constant.is_finite() || terms.coeffs.iter().any(|(_, c)| !c.is_finite())
+            }))
         && crate::fold::finite_inputs(arena, id, resolve_params)
     {
         // Preserve original grouping on either side of an overflow.
@@ -1108,10 +1271,13 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
                 root: id,
                 flatten_sums: &std::cell::Cell::new(Some(false)),
                 sum_magnitude: &std::cell::Cell::new(f64::INFINITY),
+                constants,
+                part,
             },
-        )?;
+        );
     }
-    Some(value)
+
+    value
 }
 
 /// Materialize linear terms into a fresh `Linear` node in the arena.
@@ -1666,7 +1832,11 @@ fn collapse_sum(
     root: ExprId,
     sum: ExprId,
 ) -> Option<ExprId> {
-    if folded_linear(arena, sum, true)?.coeffs.iter().any(|&(_, c)| c != 0.0) {
+    if folded_linear(arena, sum, true, &ConstantValues::default(), false)?
+        .coeffs
+        .iter()
+        .any(|&(_, c)| c != 0.0)
+    {
         return None;
     }
 
@@ -2112,7 +2282,7 @@ pub(crate) fn pow_into(
 
 /// Build `num / den`. If `den` is a nonzero constant `c`, fold to `num * (1/c)`
 /// so a constant-denominator division stays on the linear fast-path. Otherwise
-/// produce a `Div` node (always nonlinear, even when the numerator is linear).
+/// produce a `Div` node, which keeps the degree of `num` if `den` has no variables.
 pub(crate) fn div_into(
     arena: &mut (impl ArenaAccess + ?Sized),
     num: ExprId,
@@ -2163,7 +2333,10 @@ pub(crate) fn neg_into(arena: &mut (impl ArenaAccess + ?Sized), rhs: ExprId) -> 
 /// snapshot independently of the arena.
 ///
 /// Parameters are folded to their current arena values, so the returned terms
-/// reflect the latest [`ExprArena::set_param_value`] binding.
+/// reflect the latest [`ExprArena::set_param_value`] binding. Functions of
+/// parameters count as constants, so `x / p` and `exp(p) * x` are linear. While
+/// such a constant is not finite, a divisor is zero, or a product, quotient or
+/// power of finite values overflows, the result is `None`.
 ///
 /// [`ExprArena::set_param_value`]: crate::ExprArena::set_param_value
 pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerms<'a>> {
@@ -2181,7 +2354,11 @@ pub struct SignedExpr {
 
 // Classify additive regions once, rather than retrying extraction at every
 // prefix of a mixed sum.
-fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool> {
+fn additive_affinity(
+    arena: &ExprArena,
+    root: ExprId,
+    constants: &ConstantValues,
+) -> FxHashMap<ExprId, bool> {
     let mut affine = FxHashMap::default();
     let mut pending = vec![(root, false)];
     while let Some((id, finish)) = pending.pop() {
@@ -2205,7 +2382,7 @@ fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool>
             | ExprNode::Var(_)
             | ExprNode::Param(_)
             | ExprNode::Linear { .. } => true,
-            _ => as_linear(arena, id, true).is_some(),
+            _ => as_linear_with(arena, id, true, constants).is_some(),
         };
         affine.insert(id, value);
     }
@@ -2232,7 +2409,8 @@ fn additive_affinity(arena: &ExprArena, root: ExprId) -> FxHashMap<ExprId, bool>
 /// # Panics
 /// Panics if `id` or a reachable child is not a valid ID in `arena`.
 pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, Vec<SignedExpr>) {
-    if let Some(lt) = as_linear(arena, id, true) {
+    let constants = ConstantValues::default();
+    if let Some(lt) = linear_terms(arena, id, true, &constants, false) {
         return (lt, Vec::new());
     }
     // Non-additive nonlinear roots are already a single residual.
@@ -2243,21 +2421,23 @@ pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, V
     let mut lin = CoeffAccum::with_capacity(0);
     let mut constant = 0.0;
     let mut residual: Vec<SignedExpr> = Vec::new();
-    let affine = additive_affinity(arena, id);
+    let affine = additive_affinity(arena, id, &constants);
     let mut extracted = FxHashMap::default();
     let mut sign_stack: smallvec::SmallVec<[(ExprId, f64); 8]> = smallvec![(id, 1.0)];
     while let Some((cur, sign)) = sign_stack.pop() {
         if affine[&cur] {
             // Consume a maximal affine subtree as one term.
             // Extraction's fold memoizes its shared descendants.
-            let t = extracted.entry(cur).or_insert_with(|| {
-                as_linear(arena, cur, true).expect("classified additive affine region")
-            });
-            for &(v, c) in t.coeffs.iter() {
-                lin.add(v, c * sign);
+            let terms = extracted
+                .entry(cur)
+                .or_insert_with(|| as_linear_with(arena, cur, true, &constants));
+            if let Some(t) = terms {
+                for &(v, c) in t.coeffs.iter() {
+                    lin.add(v, c * sign);
+                }
+                constant += t.constant * sign;
+                continue;
             }
-            constant += t.constant * sign;
-            continue;
         }
         match arena.get(cur) {
             ExprNode::Add(children) => {
@@ -2373,7 +2553,8 @@ mod tests {
         for root in shapes {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             let nested = nested_flat_linear(&arena, root, children, true).expect("nested walk");
-            let folded = folded_linear(&arena, root, true).unwrap();
+            let folded =
+                folded_linear(&arena, root, true, &ConstantValues::default(), false).unwrap();
             assert_eq!(terms_bits(&nested), terms_bits(&folded));
             assert_eq!(terms_bits(&as_linear(&arena, root, true).unwrap()), terms_bits(&folded));
             assert!(nested_flat_linear(&arena, root, children, false).is_none());
@@ -2386,7 +2567,8 @@ mod tests {
         let check = |arena: &ExprArena, root: ExprId| {
             let ExprNode::Add(children) = arena.get(root) else { unreachable!() };
             assert!(nested_flat_linear(arena, root, children, true).is_none());
-            let folded = folded_linear(arena, root, true).map(|t| terms_bits(&t));
+            let folded = folded_linear(arena, root, true, &ConstantValues::default(), false)
+                .map(|t| terms_bits(&t));
             assert_eq!(as_linear(arena, root, true).map(|t| terms_bits(&t)), folded);
         };
 
@@ -2976,6 +3158,56 @@ mod tests {
                     "{lhs:?} + {rhs:?}"
                 );
             }
+        }
+    }
+
+    fn grouped_overflow(arena: &mut ExprArena, nested: bool, zeros: usize) -> ExprId {
+        let mut term =
+            |c| arena.push(ExprNode::Linear { coeffs: vec![(VarId(0), c)], constant: 0.0 });
+        let (small, large, negative) = (term(2.0), term(1e200), term(-1e200));
+        let (first, inner) =
+            if nested { (small, [large, negative]) } else { (large, [negative, small]) };
+
+        let mut children = vec![arena.constant(0.0); zeros];
+        children.push(first);
+        children.push(arena.push(ExprNode::Add(inner.into_iter().collect())));
+        let sum = sum_of(arena, children);
+        let scale = arena.constant(1e308);
+        arena.push(ExprNode::Mul(smallvec![scale, sum]))
+    }
+
+    #[test]
+    fn overflow_in_a_flattened_sum_retries_the_original_grouping() {
+        let mut arena = ExprArena::new();
+        let term = grouped_overflow(&mut arena, false, 0);
+        let mut children: Vec<_> = (1..70).map(|i| arena.var(VarId(i))).collect();
+        children.push(term);
+        let root = sum_of(&mut arena, children);
+
+        let terms = extract_linear(&arena, root).unwrap();
+        let mut expected: Vec<_> = (1..70).map(|i| (VarId(i), 1.0)).collect();
+        expected.push((VarId(0), 0.0));
+        assert_eq!(terms.coeffs, expected);
+
+        let (split, residual) = split_linear(&arena, root);
+        assert_eq!(terms_bits(&split), terms_bits(&terms));
+        assert_eq!(residual, Vec::<SignedExpr>::new());
+    }
+
+    #[test]
+    fn split_linear_accepts_parts_that_need_different_groupings() {
+        let mut arena = ExprArena::new();
+        let grouped = grouped_overflow(&mut arena, false, 0);
+        let flat = grouped_overflow(&mut arena, true, 70);
+        let y = arena.var(VarId(1));
+        let sum = sum_of(&mut arena, vec![grouped, flat, y]);
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, sum));
+
+        assert!(extract_linear(&arena, sum).is_none());
+        for (root, coefficient) in [(sum, 1.0), (negated, -1.0)] {
+            let (terms, residual) = split_linear(&arena, root);
+            assert_eq!(terms.coeffs.as_ref(), &[(VarId(1), coefficient)]);
+            assert_eq!(residual, Vec::<SignedExpr>::new());
         }
     }
 

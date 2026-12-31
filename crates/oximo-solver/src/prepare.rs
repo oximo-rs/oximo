@@ -1646,10 +1646,9 @@ mod tests {
         use oximo_expr::{UnaryOp, VarId};
         let mut arena = ExprArena::new();
         let var = arena.var(VarId(0));
-        let two = arena.push(ExprNode::Const(2.0));
-        let three = arena.push(ExprNode::Const(3.0));
-        let cube = arena.push(ExprNode::Pow(two, three));
-        let affine = arena.push(ExprNode::Add(vec![var, cube].into()));
+        let huge = arena.push(ExprNode::Const(1e200));
+        let overflow = arena.push(ExprNode::Mul(vec![huge, huge].into()));
+        let affine = arena.push(ExprNode::Add(vec![var, overflow].into()));
         let nonlinear = arena.push(ExprNode::Unary(UnaryOp::Sin, var));
         for root in [affine, nonlinear] {
             for prepared in polynomial_caches(&arena, root) {
@@ -1658,7 +1657,7 @@ mod tests {
                 if root == affine {
                     let terms = terms.unwrap();
                     assert_eq!(terms.coeffs.as_ref(), &[(VarId(0), 1.0)]);
-                    assert_eq!(terms.constant, 8.0);
+                    assert_eq!(terms.constant, f64::INFINITY);
                 } else {
                     assert!(terms.is_none());
                     assert!(prepared.quadratic_once(root).is_none());

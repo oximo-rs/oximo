@@ -813,3 +813,33 @@ fn weighted_sums_work_in_serial_and_parallel_arena_forks() {
         });
     }
 }
+
+#[test]
+fn sums_over_constant_divisors_keep_their_degree() {
+    let m = Model::untyped("quotients");
+    variable!(m, x[i in 0..40]);
+    param!(m, p = 4.0);
+    let affine: Expr<'_, Affine> = sum!(m, x[i] / p + p.sqrt() for i in 0..40);
+    let quadratic: Expr<'_, Quadratic> = sum!(m, x[i] * x[i] / p.exp() for i in 0..40);
+    let constant: Expr<'_, Constant> = sum!(m, p.sqrt() / p for _i in 0..40);
+    for value in [4.0, 0.0, 9.0] {
+        p.set_param_value(value).unwrap();
+        let arena = m.arena();
+        let terms = oximo_expr::extract_linear(&arena, affine.id());
+        assert_eq!(terms.is_some(), value != 0.0);
+
+        if let Some(terms) = terms {
+            assert_eq!(terms.coeffs.len(), 40);
+            assert!(terms.coeffs.iter().all(|(_, c)| (c - 1.0 / value).abs() < 1e-12));
+            assert!((terms.constant - 40.0 * value.sqrt()).abs() < 1e-12);
+
+            let constant = oximo_expr::extract_linear(&arena, constant.id()).unwrap();
+            assert!(constant.coeffs.is_empty());
+            assert!((constant.constant - 40.0 / value.sqrt()).abs() < 1e-12);
+        }
+
+        let terms = oximo_expr::extract_quadratic(&arena, quadratic.id()).unwrap();
+        assert_eq!(terms.quadratic().len(), 40);
+        assert!(terms.quadratic().iter().all(|(_, _, c)| (c - (-value).exp()).abs() < 1e-12));
+    }
+}
