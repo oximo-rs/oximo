@@ -6,7 +6,8 @@ use std::ops::ControlFlow::{self, Break, Continue};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode};
+use crate::arena::{ArenaAccess, ExprArena, ExprId, ExprNode, UnaryOp};
+use crate::linear::whole_exponent;
 
 #[cfg(test)]
 pub(crate) fn constant_value(arena: &ExprArena, id: ExprId) -> Option<f64> {
@@ -31,13 +32,18 @@ pub struct ConstantValues(RefCell<FxHashMap<ExprId, Constant>>);
 #[derive(Clone, Copy, Debug)]
 struct Constant {
     value: f64,
-    /// Whether linear extraction gives this value too.
-    regular: bool,
+    /// The value that linear extraction gives, which rounds differently.
+    /// NaN if a step is not finite.
+    extracted: f64,
 }
 
 impl Constant {
+    fn new(value: f64, extracted: f64) -> Self {
+        Self { value, extracted: if extracted.is_finite() { extracted } else { f64::NAN } }
+    }
+
     fn leaf(value: f64) -> Self {
-        Self { value, regular: value.is_finite() }
+        Self::new(value, value)
     }
 }
 
@@ -60,16 +66,17 @@ impl ConstantValues {
         self.find(arena, id, resolve_params).map(|constant| constant.value)
     }
 
-    /// [`Self::get`], unless folding the operands may give another result.
-    pub(crate) fn regular(
+    /// The value that linear extraction gives `id` by folding its operands.
+    /// `None` also if a step is not finite, where extraction may still succeed.
+    pub(crate) fn extracted(
         &self,
         arena: &(impl ArenaAccess + ?Sized),
         id: ExprId,
         resolve_params: bool,
     ) -> Option<f64> {
         self.find(arena, id, resolve_params)
-            .filter(|constant| constant.regular)
-            .map(|constant| constant.value)
+            .map(|constant| constant.extracted)
+            .filter(|value| value.is_finite())
     }
 
     fn find(
@@ -290,23 +297,27 @@ struct ValueState<'a> {
     index: usize,
     value: f64,
     second: f64,
-    factors: [f64; 2],
-    regular: bool,
+    extracted: f64,
+    leaves: f64,
+    others: (usize, f64),
 }
 
 impl ValueState<'_> {
     /// Combine the next operand with the ones so far.
-    fn accept(&mut self, Constant { value, regular }: Constant) {
-        self.regular &= regular;
+    fn accept(&mut self, Constant { value, extracted }: Constant) {
         match self.node {
-            ExprNode::Add(_) => self.value += value,
+            ExprNode::Add(_) => {
+                self.value += value;
+                self.extracted += extracted;
+            }
             ExprNode::Mul(_) => {
                 self.value *= value;
-                self.factors[1] *= value;
+                self.extracted *= extracted;
+                self.others = (self.others.0 + 1, extracted);
             }
             ExprNode::Min(_) => self.value = self.value.min(value),
             ExprNode::Max(_) => self.value = self.value.max(value),
-            _ if self.index == 0 => self.value = value,
+            _ if self.index == 0 => (self.value, self.extracted) = (value, extracted),
             _ => self.second = value,
         }
 
@@ -317,18 +328,12 @@ impl ValueState<'_> {
     fn accept_leaf(&mut self, value: f64) {
         if matches!(self.node, ExprNode::Mul(_)) {
             self.value *= value;
-            self.factors[0] *= value;
+            self.extracted *= value;
+            self.leaves *= value;
             self.index += 1;
         } else {
             self.accept(Constant::leaf(value));
         }
-    }
-
-    /// Whether multiplying the numbers and parameters first changes nothing
-    /// but rounding.
-    fn reorders(&self) -> bool {
-        let [leaves, others] = self.factors;
-        leaves.is_finite() && (leaves * others - self.value).abs() <= 1e-12 * self.value.abs()
     }
 }
 
@@ -368,8 +373,9 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
             index: 0,
             value,
             second: 0.0,
-            factors: [1.0; 2],
-            regular: true,
+            extracted: value,
+            leaves: 1.0,
+            others: (0, 1.0),
         })
     }
 
@@ -396,8 +402,25 @@ impl<'a, A: ArenaAccess + ?Sized> Evaluator<'a, A> {
             _ => a,
         };
 
-        let reorders = !matches!(state.node, ExprNode::Mul(_)) || state.reorders();
-        Break(Constant { value, regular: state.regular && value.is_finite() && reorders })
+        Break(Constant::new(value, self.extracted(state, value)))
+    }
+
+    /// The value of a finished node with the steps of the linear fold, whose
+    /// other operators use `value`.
+    fn extracted(&self, state: &ValueState<'a>, value: f64) -> f64 {
+        match state.node {
+            ExprNode::Add(_) => state.extracted,
+            ExprNode::Mul(_) => match state.others {
+                (1, other) => other * state.leaves,
+                _ => state.extracted,
+            },
+            ExprNode::Unary(UnaryOp::Neg, _) => -state.extracted,
+            ExprNode::Pow(_, exponent) => whole_exponent(self.arena, *exponent)
+                .map_or(value, |exponent| state.extracted.powf(exponent)),
+            ExprNode::Div(..) if !state.second.is_finite() => f64::NAN,
+            ExprNode::Div(..) => state.extracted / state.second,
+            _ => value,
+        }
     }
 }
 
@@ -694,6 +717,47 @@ mod tests {
                 assert_eq!(split_linear(&arena, sum).1.len(), residuals);
                 assert_eq!(split_affine(&arena, sum).1.len(), residuals);
             }
+        }
+    }
+
+    #[test]
+    fn splits_round_constants_like_extraction() {
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, y));
+        let [base, left, right] = [16.0, 0.1, 0.9].map(|value| {
+            let parameter = arena.new_param(value);
+            arena.param(parameter)
+        });
+        let near_one = arena.constant(0.999_999_999_999_999_9);
+        let large = arena.constant(1e20);
+
+        let mut node = |node| arena.push(node);
+        let power = node(ExprNode::Pow(base, near_one));
+        let log = node(ExprNode::Unary(UnaryOp::Log, base));
+        let product = node(ExprNode::Mul(smallvec![left, log, right]));
+        let reordered = node(ExprNode::Mul(smallvec![left, right, log]));
+        let cases = [(power, base), (product, reordered)].map(|(minuend, subtrahend)| {
+            let negated = node(ExprNode::Unary(UnaryOp::Neg, subtrahend));
+            let difference = node(ExprNode::Add(smallvec![minuend, negated]));
+            let term = node(ExprNode::Mul(smallvec![difference, large, x]));
+            (difference, term, node(ExprNode::Add(smallvec![term, sine])))
+        });
+
+        let coefficient = |terms: &crate::LinearTerms<'_>| {
+            terms.coeffs.iter().find(|(variable, _)| *variable == VarId(0)).map_or(0.0, |t| t.1)
+        };
+        for (difference, term, sum) in cases {
+            assert!(constant_value(&arena, difference).unwrap().abs() > 0.0);
+
+            let expected = coefficient(&extract_linear(&arena, term).unwrap()).abs();
+            assert_eq!(expected.to_bits(), 0);
+
+            let (terms, residual) = split_linear(&arena, sum);
+            assert_eq!((coefficient(&terms).abs().to_bits(), residual.len()), (0, 1));
+
+            let (terms, residual) = split_affine(&arena, sum);
+            assert_eq!((coefficient(&terms).abs().to_bits(), residual.len()), (0, 1));
         }
     }
 

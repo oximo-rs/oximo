@@ -841,7 +841,7 @@ fn has_variables(node: &ExprNode) -> bool {
 }
 
 /// The rounded value of a constant, nonnegative integer exponent.
-fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64> {
+pub(crate) fn whole_exponent(arena: &(impl ArenaAccess + ?Sized), id: ExprId) -> Option<f64> {
     let ExprNode::Const(exponent) = *arena.get(id) else { return None };
     let rounded = exponent.round();
     (exponent >= 0.0 && (exponent - rounded).abs() < f64::EPSILON).then_some(rounded)
@@ -1116,7 +1116,7 @@ impl<'a, A: ArenaAccess + ?Sized> crate::fold::Folder for LinearFolder<'a, '_, A
 
     fn known(&self, id: ExprId) -> Option<Self::Value> {
         self.part
-            .then(|| self.constants.regular(self.arena, id, self.resolve_params))
+            .then(|| self.constants.extracted(self.arena, id, self.resolve_params))
             .flatten()
             .map(|value| LinearTerms::borrowed(&[], value))
     }
