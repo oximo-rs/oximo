@@ -1766,7 +1766,7 @@ pub mod benchmark_support {
         for fragment in fragments {
             out.push_str(&fragment);
         }
-        write_soc_rows(out, &soc_rows);
+        write_soc_rows(out, &soc_rows)?;
         writeln!(out).unwrap();
         Ok(emit_map)
     }
@@ -3100,6 +3100,25 @@ The best solution found is:
         assert!(parallel.contains("EQUATIONS c1_lo, c1_hi;"), "{parallel}");
         assert!(parallel.contains("c1_lo:") && parallel.contains("c1_hi:"), "{parallel}");
         assert!(!parallel.contains("c0"), "unconstrained row must emit nothing: {parallel}");
+    }
+
+    #[cfg(feature = "benchmark-support")]
+    #[test]
+    fn benchmark_render_rejects_soc_terms_without_finite_coefficients() {
+        let model = Model::untyped("benchmark-soc");
+        variable!(model, x);
+        variable!(model, t >= 0.0);
+        param!(model, p = 1.0);
+        soc_constraint!(model, cone, [p * x + p * x] <= t);
+
+        let render = |parallel| super::benchmark_support::render_equations(&model, parallel);
+        assert_eq!(render(true).unwrap(), render(false).unwrap());
+
+        p.set_param_value(1e308).unwrap();
+        for parallel in [false, true] {
+            let error = render(parallel).unwrap_err().to_string();
+            assert!(error.contains("a constant or coefficient has the value"), "{error}");
+        }
     }
 
     #[test]
