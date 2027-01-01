@@ -1261,7 +1261,7 @@ fn folded_linear<'a, A: ArenaAccess + ?Sized>(
             || value.as_ref().is_some_and(|terms| {
                 !terms.constant.is_finite() || terms.coeffs.iter().any(|(_, c)| !c.is_finite())
             }))
-        && crate::fold::finite_inputs(arena, &[id], resolve_params)
+        && crate::fold::finite_inputs(arena, id, resolve_params)
     {
         // Preserve original grouping on either side of an overflow.
         value = crate::fold::fold(
@@ -2356,8 +2356,8 @@ pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerm
 /// lists each distinct nonlinear summand once, as an existing arena node
 /// weighted by its signed number of occurrences. Summands whose occurrences
 /// cancel are dropped. If a count has no exact `f64` value, the sum of finite
-/// affine terms overflows, or occurrences with nonfinite inputs cancel, `id`
-/// itself is the only summand.
+/// affine terms overflows, or occurrences that can be undefined or infinite
+/// cancel, `id` itself is the only summand.
 /// `LinearTerms` may have empty `coeffs` and `constant == 0.0` when the whole
 /// expression is purely nonlinear.
 ///

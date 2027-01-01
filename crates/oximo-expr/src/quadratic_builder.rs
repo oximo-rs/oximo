@@ -788,7 +788,7 @@ impl<'a> QuadraticBuilder<'a> {
             if let Some(leaf) = numeric_leaf(arena.get(expression.id)) {
                 self.scratch.add_leaf(leaf, scale)?;
             } else {
-                crate::fold::validate_numeric_inputs(arena, &[expression.id], false).map_err(
+                crate::fold::validate_numeric_inputs(arena, expression.id, false).map_err(
                     |error| match error {
                         crate::fold::NumericInputError::Parameterized => {
                             QuadraticBuildError::ParameterizedInput

@@ -9,7 +9,7 @@ use crate::compensated_sum::CompensatedSum;
 use crate::constant::ConstantValues;
 use crate::fold::finite_inputs;
 use crate::linear::as_linear_with;
-use crate::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear};
+use crate::{BinaryOp, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear};
 
 /// An existing arena node taken `weight` times, where the weight is finite and
 /// nonzero.
@@ -178,9 +178,9 @@ impl Summand for AffineResidual {
 
 /// Split nested sums and negations below `root`, publishing and returning each
 /// distinct nonlinear summand. Returns `None` if a count has no exact `f64`
-/// value, if occurrences with nonfinite inputs cancel, or if finite inputs add
-/// up to a nonfinite coefficient or constant, which the original grouping may
-/// avoid.
+/// value, if occurrences that can be undefined or infinite cancel, or if finite
+/// inputs add up to a nonfinite coefficient or constant, which the original
+/// grouping may avoid.
 pub(crate) fn split_additive<T: Summand>(
     arena: &ExprArena,
     root: ExprId,
@@ -198,12 +198,12 @@ pub(crate) fn split_additive<T: Summand>(
         cancelled
     };
 
-    if !cancelled.is_empty() && !finite_inputs(arena, &cancelled, true) {
+    if !always_finite(arena, cancelled, &split.constants) {
         return None;
     }
 
     let linear = LinearTerms::owned(split.coefficients.finish(), split.constant.value());
-    if !is_finite(&linear) && finite_inputs(arena, &[root], true) {
+    if !is_finite(&linear) && finite_inputs(arena, root, true) {
         return None;
     }
 
@@ -224,6 +224,88 @@ fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'s
     }
 
     Some(LinearTerms::owned(coefficients.finish(), 0.0))
+}
+
+/// Whether `pending` and the nodes below have finite values wherever the
+/// variables do. Exponentials do not, since moderate arguments overflow, but
+/// overflowing products and sums are ignored.
+fn always_finite(arena: &ExprArena, mut pending: Vec<ExprId>, constants: &ConstantValues) -> bool {
+    let mut seen = FxHashSet::default();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+
+        let constant = |id| constants.get(arena, id, true);
+        if let Some(value) = constant(id) {
+            if value.is_finite() {
+                continue;
+            }
+            return false;
+        }
+
+        let finite = match arena.get(id) {
+            ExprNode::Const(_) | ExprNode::Param(_) | ExprNode::Var(_) => true,
+            ExprNode::Linear { coeffs, constant } => {
+                constant.is_finite() && coeffs.iter().all(|(_, c)| c.is_finite())
+            }
+            ExprNode::Quadratic(q) => {
+                q.constant().is_finite()
+                    && q.linear().iter().all(|(_, c)| c.is_finite())
+                    && q.quadratic().iter().all(|(_, _, c)| c.is_finite())
+            }
+            ExprNode::Add(children)
+            | ExprNode::Mul(children)
+            | ExprNode::Min(children)
+            | ExprNode::Max(children) => {
+                pending.extend_from_slice(children);
+                true
+            }
+            ExprNode::Unary(op, child) => {
+                pending.push(*child);
+                matches!(
+                    op,
+                    UnaryOp::Neg
+                        | UnaryOp::Abs
+                        | UnaryOp::Cbrt
+                        | UnaryOp::Sin
+                        | UnaryOp::Cos
+                        | UnaryOp::Tan
+                        | UnaryOp::Atan
+                        | UnaryOp::Tanh
+                        | UnaryOp::Asinh
+                        | UnaryOp::Floor
+                        | UnaryOp::Ceil
+                        | UnaryOp::Trunc
+                        | UnaryOp::Round
+                        | UnaryOp::Fract
+                        | UnaryOp::NormCdf
+                )
+            }
+            ExprNode::Pow(base, exponent) => {
+                pending.push(*base);
+                constant(*exponent).is_some_and(|e| e >= 0.0 && e.fract() == 0.0)
+            }
+            ExprNode::Div(left, right) | ExprNode::Binary(BinaryOp::Rem, left, right) => {
+                pending.push(*left);
+                constant(*right).is_some_and(|divisor| divisor.is_finite() && divisor != 0.0)
+            }
+            ExprNode::Atan2(y, x) => {
+                pending.extend([*y, *x]);
+                true
+            }
+            ExprNode::Binary(BinaryOp::SignPow, base, exponent) => {
+                pending.push(*base);
+                constant(*exponent).is_some_and(|e| e.is_finite() && e > 0.0)
+            }
+            ExprNode::Binary(BinaryOp::CEntropy, ..) => false,
+        };
+        if !finite {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Add up the weights of repeated nodes, keeping the last position of each, and
@@ -1182,6 +1264,55 @@ mod tests {
             let expected = WeightedExpr::once(maximum);
             assert_eq!(split_affine(&arena, root).1, [AffineResidual::Full(expected)]);
             assert_eq!(crate::split_linear(&arena, root).1, [expected]);
+        }
+    }
+
+    #[test]
+    fn summands_that_can_be_undefined_do_not_cancel() {
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        let [zero, half, two, thousand] =
+            [0.0, 0.5, 2.0, 1000.0].map(|value| arena.constant(value));
+        let negative = arena.linear(vec![(VarId(1), 1.0)], -0.5);
+        let large = arena.linear(vec![(VarId(1), -1000.0)], 1000.0);
+        let power = arena.push(ExprNode::Pow(x, two));
+        let exp = arena.push(ExprNode::Unary(UnaryOp::Exp, thousand));
+        let quotient = arena.push(ExprNode::Div(x, y));
+
+        for (node, cancels) in [
+            (ExprNode::Div(zero, zero), false),
+            (ExprNode::Div(x, y), false),
+            (ExprNode::Div(sine, y), false),
+            (ExprNode::Unary(UnaryOp::Sin, quotient), false),
+            (ExprNode::Unary(UnaryOp::Log, y), false),
+            (ExprNode::Unary(UnaryOp::Exp, large), false),
+            (ExprNode::Pow(negative, half), false),
+            (ExprNode::Mul(smallvec![exp, sine]), false),
+            (ExprNode::Binary(BinaryOp::Rem, x, y), false),
+            (ExprNode::Div(sine, two), true),
+            (ExprNode::Mul(smallvec![sine, power]), true),
+            (ExprNode::Atan2(y, x), true),
+            (ExprNode::Unary(UnaryOp::Tanh, power), true),
+            (ExprNode::Binary(BinaryOp::Rem, x, two), true),
+            (ExprNode::Binary(BinaryOp::SignPow, x, half), true),
+        ] {
+            let term = arena.push(node);
+            for inner in [term, arena.push(ExprNode::Add(smallvec![term, sine]))] {
+                let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, inner));
+                let root = arena.push(ExprNode::Add(smallvec![inner, negated]));
+                let expected = if cancels { vec![] } else { vec![WeightedExpr::once(root)] };
+
+                let (linear, residual) = split_affine(&arena, root);
+                let affine = (linear, residual.into_iter().map(AffineResidual::source).collect());
+                for (linear, residual) in [affine, crate::split_linear(&arena, root)] {
+                    assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+                    assert_eq!(residual, expected, "{:?}", arena.node(term));
+                }
+
+                let source = evaluate(&arena, root, &&[0.0, 0.0][..]).unwrap();
+                assert_eq!(source.is_nan(), !cancels, "{:?}", arena.node(term));
+            }
         }
     }
 
