@@ -7,6 +7,7 @@ use smallvec::smallvec;
 
 use crate::compensated_sum::CompensatedSum;
 use crate::constant::ConstantValues;
+use crate::fold::finite_inputs;
 use crate::linear::as_linear_with;
 use crate::{ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear};
 
@@ -85,14 +86,13 @@ impl AffineResidual {
 /// Split an expression into affine terms and weighted nonlinear summands.
 ///
 /// Each distinct nonlinear summand is returned once, weighted by its signed
-/// number of occurrences, and dropped if they cancel. If a count overflows,
-/// `root` itself is the only summand.
+/// number of occurrences, and dropped if they cancel.
 ///
 /// Eligible residual roots are published so later consuming arithmetic cannot
 /// change them in place.
 /// Constants and repeated coefficients across additive summands use Neumaier
 /// compensated summation. Parameters are resolved at their current arena values.
-/// Nonfinite results use ordinary IEEE arithmetic.
+/// Nonfinite inputs use ordinary IEEE arithmetic.
 ///
 /// # Panics
 /// Panics if `root` or a reachable child is not a valid ID in `arena`.
@@ -124,10 +124,15 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
     {
         return (linear, Vec::new());
     }
-    split_additive(arena, root).unwrap_or_else(|| {
-        arena.seal(root);
-        (LinearTerms::borrowed(&[], 0.0), vec![AffineResidual::Full(WeightedExpr::once(root))])
-    })
+    if let Some(split) = split_additive(arena, root) {
+        return split;
+    }
+
+    if let Some(terms) = extract_linear(arena, root) {
+        return (terms, Vec::new());
+    }
+    arena.seal(root);
+    (LinearTerms::borrowed(&[], 0.0), vec![AffineResidual::Full(WeightedExpr::once(root))])
 }
 
 /// What a split returns for each nonlinear summand.
@@ -168,7 +173,9 @@ impl Summand for AffineResidual {
 }
 
 /// Split nested sums and negations below `root`, publishing and returning each
-/// distinct nonlinear summand. Returns `None` if a count overflows.
+/// distinct nonlinear summand. Returns `None` if a count overflows, or if finite
+/// inputs add up to a nonfinite coefficient or constant, which the original
+/// grouping may avoid.
 pub(crate) fn split_additive<T: Summand>(
     arena: &ExprArena,
     root: ExprId,
@@ -184,9 +191,15 @@ pub(crate) fn split_additive<T: Summand>(
         split = accumulate_shared(arena, root)?;
     }
 
+    let linear = LinearTerms::owned(split.coefficients.finish(), split.constant.value());
+    let finite = linear.constant.is_finite() && linear.coeffs.iter().all(|(_, c)| c.is_finite());
+    if !finite && finite_inputs(arena, root, true) {
+        return None;
+    }
+
     split.residual.reverse();
 
-    Some((LinearTerms::owned(split.coefficients.finish(), split.constant.value()), split.residual))
+    Some((linear, split.residual))
 }
 
 fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'static>> {
@@ -929,6 +942,50 @@ mod tests {
         let (linear, residual) = crate::split_linear(&arena, root);
         assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
         assert_eq!(residual, [WeightedExpr::once(root)]);
+    }
+
+    #[test]
+    fn overflowing_affine_sums_keep_the_value_of_the_source() {
+        const LARGE: f64 = 1e308;
+
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, y));
+        let [minus, plus] = [-LARGE, LARGE].map(|value| arena.constant(value));
+        let [minus_x, plus_x] =
+            [minus, plus].map(|factor| arena.push(ExprNode::Mul(smallvec![factor, x])));
+
+        let point = [1e-308, 0.0];
+        for (negative, positive, value) in [(minus_x, plus_x, 1.0), (minus, plus, LARGE)] {
+            let cancelled = arena.push(ExprNode::Add(smallvec![negative, positive]));
+            let affine = arena.push(ExprNode::Add(smallvec![cancelled, positive]));
+            let root = arena.push(ExprNode::Add(smallvec![affine, sine]));
+            let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, root));
+            let opposite = arena.push(ExprNode::Add(smallvec![root, negated]));
+            let shared = arena.push(ExprNode::Add(smallvec![opposite, root]));
+
+            for (root, expected) in
+                [(affine, value), (root, value), (negated, -value), (shared, value)]
+            {
+                let source = evaluate(&arena, root, &&point[..]).unwrap();
+                assert!((source / expected - 1.0).abs() < 1e-12, "{source} != {expected}");
+
+                let (linear, residual) = split_affine(&arena, root);
+                let residual = residual.into_iter().map(AffineResidual::source).collect();
+                for (linear, residual) in [(linear, residual), crate::split_linear(&arena, root)] {
+                    assert_eq!(residual.is_empty(), root == affine);
+                    let split = linear.constant
+                        + linear.coeffs.iter().map(|&(v, c)| c * point[v.index()]).sum::<f64>()
+                        + residual
+                            .iter()
+                            .map(|term| {
+                                term.weight() * evaluate(&arena, term.id(), &&point[..]).unwrap()
+                            })
+                            .sum::<f64>();
+                    assert!((split / source - 1.0).abs() < 1e-12, "{split} != {source}");
+                }
+            }
+        }
     }
 
     #[test]
