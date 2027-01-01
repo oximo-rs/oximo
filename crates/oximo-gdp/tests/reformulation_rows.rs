@@ -190,3 +190,43 @@ fn hull_numeric_boxes_preserve_semicontinuous_domains_and_tightened_bounds() {
         }
     }
 }
+
+#[test]
+fn shared_nonlinear_sums_reformulate_in_linear_size() {
+    let count = 2.0_f64.powi(30);
+    for method in [GdpReformulationOptions::from(BigM::default()), Hull::default().into()] {
+        let model = Model::untyped("shared");
+        variable!(model, -1.0 <= x <= 1.0);
+        variable!(model, -1.0 <= y <= 1.0);
+        let mut body = x.sin() + y;
+        for _ in 0..30 {
+            body = body.clone() + body;
+        }
+
+        let body = body.into_dynamic();
+        let on = disjunct!(model, on, |d| {
+            constraint!(d, row, body.clone() <= count);
+        });
+        let off = disjunct!(model, off, |_d| {});
+        disjunction!(model, choice, [on, off]);
+        objective!(model, Max, y);
+
+        let nodes = model.arena().len();
+        model.reformulate_gdp(method.clone()).unwrap();
+        assert!(model.arena().len() < nodes + 100, "{}", model.arena().len());
+
+        if model.num_variables() == 4 {
+            let arena = model.arena();
+            let constraints = model.constraints();
+            let point = [0.3, -0.8, 1.0, 0.0];
+            let expected = count * (0.3_f64.sin() - 0.8) - count;
+            let value = |c: &oximo_core::AlgebraicConstraint| {
+                oximo_expr::evaluate(&arena, c.lhs, &&point[..]).unwrap() - c.upper
+            };
+            assert!(
+                constraints.algebraic().iter().any(|c| (value(c) - expected).abs() < 1e-3),
+                "{model:#}"
+            );
+        }
+    }
+}

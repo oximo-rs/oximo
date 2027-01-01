@@ -1,8 +1,8 @@
 mod support;
 
 use oximo_expr::{
-    Expr, ExprArena, ExprArenaCell, ExprNode, QuadraticTerms, VarId, classify, extract_linear,
-    extract_quadratic, render_expr, split_affine, split_linear,
+    Expr, ExprArena, ExprArenaCell, ExprNode, QuadraticTerms, RenderLimit, VarId, classify,
+    extract_linear, extract_quadratic, render_expr, split_affine, split_linear,
 };
 use smallvec::smallvec;
 
@@ -67,7 +67,7 @@ fn main() {
         let compact = sum.compact();
         let snapshot = cell.borrow();
         support::measure(&format!("render_sum/{n}"), || {
-            render_expr(&snapshot, nonlinear.id(), &|v| format!("x{}", v.0))
+            render_expr(&snapshot, nonlinear.id(), &|v| format!("x{}", v.0), RenderLimit::Unlimited)
         });
         if n <= 4096 {
             support::measure(&format!("linear_sum/{n}"), || {

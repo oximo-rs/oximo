@@ -1,6 +1,6 @@
 use oximo_expr::{
     Affine, Children, Constant, Dynamic, Expr, ExprArena, ExprArenaCell, ExprClass, ExprNode,
-    Nonlinear, Quadratic, UnaryOp, VarId, classify, evaluate, render_expr, simplify,
+    Nonlinear, Quadratic, RenderLimit, UnaryOp, VarId, classify, evaluate, render_expr, simplify,
 };
 
 fn value<D: oximo_expr::Degree>(expr: Expr<'_, D>) -> f64 {
@@ -174,11 +174,11 @@ fn pairwise_min_and_max_flatten_both_sides_in_stable_order() {
         matches!(snapshot.get(maximum.id()), ExprNode::Max(children) if children.as_slice() == [a.id(), b.id(), c.id(), d.id()])
     );
     assert_eq!(
-        render_expr(&snapshot, minimum.id(), &|v| format!("x{}", v.0)),
+        render_expr(&snapshot, minimum.id(), &|v| format!("x{}", v.0), RenderLimit::default()),
         "min(x0, x1, x2, x3)"
     );
     assert_eq!(
-        render_expr(&snapshot, maximum.id(), &|v| format!("x{}", v.0)),
+        render_expr(&snapshot, maximum.id(), &|v| format!("x{}", v.0), RenderLimit::default()),
         "max(x0, x1, x2, x3)"
     );
 }
@@ -296,7 +296,7 @@ fn binary_functions_render_fold_and_classify_as_nonlinear() {
     assert_eq!(classify(&arena, rem), ExprClass::Nonlinear);
 
     let resolve = |v: VarId| format!("x{}", v.index());
-    assert_eq!(render_expr(&arena, rem, &resolve), "mod(x0, 3)");
+    assert_eq!(render_expr(&arena, rem, &resolve, RenderLimit::default()), "mod(x0, 3)");
 
     let seven = arena.constant(7.0);
     let folded = arena.push(ExprNode::Binary(oximo_expr::BinaryOp::Rem, seven, three));

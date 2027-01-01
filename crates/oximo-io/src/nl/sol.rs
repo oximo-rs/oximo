@@ -42,6 +42,43 @@ impl std::fmt::Display for SolParseError {
 
 impl std::error::Error for SolParseError {}
 
+/// Parse the binary form, which solvers write for binary `.nl` files.
+pub(crate) fn parse_binary_sol(mut bytes: &[u8]) -> Result<SolFile, SolParseError> {
+    let mut next_record = || {
+        let (length, rest) = bytes.split_first_chunk().ok_or(SolParseError::Truncated)?;
+        let length = u32::from_le_bytes(*length) as usize;
+        let record = rest.get(..length).ok_or(SolParseError::Truncated)?;
+        bytes = rest.get(length + 4..).ok_or(SolParseError::Truncated)?;
+
+        Ok(record)
+    };
+
+    let integers = |record: &[u8]| -> Vec<i32> {
+        record.as_chunks().0.iter().map(|x| i32::from_le_bytes(*x)).collect()
+    };
+    let doubles = |record: &[u8]| -> Vec<f64> {
+        record.as_chunks().0.iter().map(|x| f64::from_le_bytes(*x)).collect()
+    };
+
+    let counts = loop {
+        if let Some(options) = next_record()?.strip_prefix(b"Options") {
+            break integers(options);
+        }
+    };
+    let duals = doubles(next_record()?);
+    let primals = doubles(next_record()?);
+    let [.., _n_con, n_dual, _n_var, n_primal] = counts[..] else {
+        return Err(SolParseError::Truncated);
+    };
+    if [n_dual, n_primal].map(usize::try_from) != [Ok(duals.len()), Ok(primals.len())] {
+        return Err(SolParseError::Truncated);
+    }
+
+    let status = next_record().ok().and_then(|record| integers(record).get(1).copied());
+
+    Ok(SolFile { primals, duals, status })
+}
+
 pub(crate) fn parse_sol(text: &str) -> Result<SolFile, SolParseError> {
     let mut lines = text.lines();
 

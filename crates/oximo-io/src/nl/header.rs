@@ -1,13 +1,15 @@
 //! Ten-line `.nl` header (always ASCII, even when the body is binary).
 
 use oximo_core::ModelCore;
+use std::fmt::Write as _;
 use std::io::Write;
 
 use oximo_core::{AlgebraicConstraint, Domain, ResolvedVariable, Sense};
 
 use super::analyze::{Analysis, Row};
+use super::attachments::Attachments;
 use super::options::{NlFormat, WriteOptions};
-use super::permute::Permutation;
+use super::sharing::Sharing;
 use super::writer::Writer;
 use crate::error::IoError;
 
@@ -32,6 +34,9 @@ pub(crate) struct Stats {
     pub(crate) nnz_grad: usize,
     pub(crate) max_con_name_len: usize,
     pub(crate) max_var_name_len: usize,
+    /// See [`Attachments::complement_counts`].
+    pub(crate) complements: [usize; 4],
+    pub(crate) common_exprs: [usize; 5],
 }
 
 impl Stats {
@@ -39,7 +44,8 @@ impl Stats {
         vars: &[ResolvedVariable],
         constraints: &[AlgebraicConstraint],
         analysis: &Analysis,
-        _perm: &Permutation,
+        sharing: &Sharing,
+        attachments: &Attachments<'_>,
         opts: &WriteOptions,
     ) -> Self {
         let n_eqns =
@@ -51,6 +57,9 @@ impl Stats {
         let cv = &analysis.nl_vars_c;
         let ov = &analysis.nl_vars_o;
         let in_both = cv.iter().filter(|v| ov.contains(v)).count();
+
+        let only_o = ov.len() - in_both;
+        let nl_vars_in_o = if only_o == 0 { in_both } else { cv.len() + only_o };
 
         // Per Gay Table 3 these buckets are disjoint: nbv/niv count only
         // *linearly* used binary/integer variables; integer variables that
@@ -100,7 +109,7 @@ impl Stats {
             nl_con,
             nl_obj,
             nl_vars_in_c: cv.len(),
-            nl_vars_in_o: ov.len(),
+            nl_vars_in_o,
             nl_vars_in_both: in_both,
             n_bin,
             n_int_other,
@@ -111,6 +120,8 @@ impl Stats {
             nnz_grad,
             max_con_name_len,
             max_var_name_len,
+            complements: attachments.complement_counts(analysis),
+            common_exprs: sharing.counts(),
         }
     }
 }
@@ -126,6 +137,7 @@ pub(crate) fn write_header<W: Write>(
         NlFormat::Binary => "b3 1 1 0",
     };
     let n_funcs = opts.functions.len();
+    let arithmetic = u8::from(opts.format == NlFormat::Binary);
 
     write_header_line(w, leader, &format!("problem {}", model.name))?;
     write_header_line(
@@ -133,11 +145,15 @@ pub(crate) fn write_header<W: Write>(
         &format!(" {} {} {} {} {}", s.n_var, s.n_con, s.n_obj, s.n_ranges, s.n_eqns),
         "vars, constraints, objectives, ranges, eqns",
     )?;
-    write_header_line(
-        w,
-        &format!(" {} {}", s.nl_con, s.nl_obj),
-        "nonlinear constraints, objectives",
-    )?;
+    let mut nonlinear = format!(" {} {}", s.nl_con, s.nl_obj);
+    let mut comment = "nonlinear constraints, objectives";
+    if s.complements != [0; 4] {
+        for count in s.complements {
+            write!(nonlinear, " {count}").unwrap();
+        }
+        comment = "nonlinear constrs, objs; ccons: lin, nonlin, nd, nzlb";
+    }
+    write_header_line(w, &nonlinear, comment)?;
     write_header_line(w, " 0 0", "network constraints: nonlinear, linear")?;
     write_header_line(
         w,
@@ -146,7 +162,7 @@ pub(crate) fn write_header<W: Write>(
     )?;
     write_header_line(
         w,
-        &format!(" 0 {n_funcs} 0 1"),
+        &format!(" 0 {n_funcs} {arithmetic} 1"),
         "linear network variables; functions; arith, flags",
     )?;
     write_header_line(
@@ -164,7 +180,8 @@ pub(crate) fn write_header<W: Write>(
         &format!(" {} {}", s.max_con_name_len, s.max_var_name_len),
         "max name lengths: constraints, variables",
     )?;
-    write_header_line(w, " 0 0 0 0 0", "common exprs: b,c,o,c1,o1")?;
+    let common = s.common_exprs.map(|count| count.to_string()).join(" ");
+    write_header_line(w, &format!(" {common}"), "common exprs: b,c,o,c1,o1")?;
     Ok(())
 }
 

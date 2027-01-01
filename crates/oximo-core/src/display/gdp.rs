@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use oximo_expr::{ModelId, render_expr};
+use oximo_expr::ModelId;
 use smol_str::SmolStr;
 
-use super::fmt_num;
+use super::{fmt_num, write_expr, write_line};
 use crate::ModelCore;
 use crate::gdp::{
     BooleanId, Cardinality, DisjunctConstraintId, DisjunctSocConstraintId, DisjunctState,
@@ -163,19 +163,18 @@ impl fmt::Display for DisjunctConstraintDisplay<'_> {
         let arena = self.model.arena.borrow();
         let vars = self.model.variables.borrow();
         let row = &data.rows[self.id.index()];
-        let expression = render_expr(&arena, row.lhs, &|v| var_name(&vars, v));
         write!(f, "{}: {} -> ", row.name, data.booleans[row.indicator.index()].name)?;
 
+        let equality = row.lower.total_cmp(&row.upper).is_eq();
+        if row.lower.is_finite() && row.upper.is_finite() && !equality {
+            write!(f, "{} <= ", fmt_num(row.lower))?;
+        }
+        write_expr(f, &arena, row.lhs, &|v| var_name(&vars, v))?;
         match (row.lower.is_finite(), row.upper.is_finite()) {
-            (true, true) if row.lower.total_cmp(&row.upper).is_eq() => {
-                write!(f, "{expression} = {}", fmt_num(row.lower))?;
-            }
-            (true, true) => {
-                write!(f, "{} <= {expression} <= {}", fmt_num(row.lower), fmt_num(row.upper))?;
-            }
-            (true, false) => write!(f, "{expression} >= {}", fmt_num(row.lower))?,
-            (false, true) => write!(f, "{expression} <= {}", fmt_num(row.upper))?,
-            (false, false) => write!(f, "{expression} free")?,
+            (true, true) if equality => write!(f, " = {}", fmt_num(row.lower))?,
+            (true, false) => write!(f, " >= {}", fmt_num(row.lower))?,
+            (_, true) => write!(f, " <= {}", fmt_num(row.upper))?,
+            (false, false) => f.write_str(" free")?,
         }
         f.write_str(state_suffix(row.state()))
     }
@@ -361,28 +360,28 @@ impl fmt::Display for GdpDisplay<'_> {
 
         for index in 0..data.booleans.len() {
             let id = BooleanId(u32::try_from(index).expect("Boolean count fits u32"));
-            writeln!(f, "  {}", self.model.display_boolean(id))?;
+            write_line(f, &self.model.display_boolean(id))?;
         }
 
         for index in 0..data.rows.len() {
             let id = DisjunctConstraintId(u32::try_from(index).expect("GDP row count fits u32"));
-            writeln!(f, "  {}", self.model.display_disjunct_constraint(id))?;
+            write_line(f, &self.model.display_disjunct_constraint(id))?;
         }
 
         for index in 0..data.soc_constraints.len() {
             let id =
                 DisjunctSocConstraintId(u32::try_from(index).expect("GDP cone count fits u32"));
-            writeln!(f, "  {}", self.model.display_disjunct_soc_constraint(id))?;
+            write_line(f, &self.model.display_disjunct_soc_constraint(id))?;
         }
 
         for index in 0..data.disjunctions.len() {
             let id = DisjunctionId(u32::try_from(index).expect("disjunction count fits u32"));
-            writeln!(f, "  {}", self.model.display_disjunction(id))?;
+            write_line(f, &self.model.display_disjunction(id))?;
         }
 
         for index in 0..data.logical_constraints.len() {
             let id = LogicalConstraintId(u32::try_from(index).expect("logical count fits u32"));
-            writeln!(f, "  {}", self.model.display_logical_constraint(id))?;
+            write_line(f, &self.model.display_logical_constraint(id))?;
         }
 
         Ok(())

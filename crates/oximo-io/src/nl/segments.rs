@@ -1,20 +1,20 @@
 //! Emit the body segments of the `.nl` file in canonical ASL order (D. M. Gay,
-//! Table 13): F, S, V, C, L, O, d, x, r, b, k, J, G. F / S / V / d are emitted
+//! Table 13): F, S, V, C, L, O, d, x, r, b, k, J, G. F / S / d are emitted
 //! only when the caller provides data via `WriteOptions`, oximo's `Model`
-//! carries no source for them. L (logical constraints) is always empty in
-//! oximo for now.
+//! carries no source for them. V segments define shared subexpressions.
 
 use std::io::Write;
 
 use oximo_core::{AlgebraicConstraint, Objective, ObjectiveSense, ResolvedVariable, Sense};
-use oximo_expr::{ExprArena, VarId};
+use oximo_expr::{AffineResidual, ExprArena, ExprId, VarId};
 use rustc_hash::FxHashMap;
 
 use super::analyze::{Analysis, Row};
-use super::emit_expr::{EmitCache, emit_residual};
-use super::header::Stats;
-use super::options::{Complementarity, SuffixFlavour, WriteOptions};
+use super::attachments::{Attachments, Complement, Suffix, SuffixEntries};
+use super::emit_expr::{AffineDefinition, Emitter};
+use super::options::{ArgumentCount, ImportedFunction, WriteOptions};
 use super::permute::Permutation;
+use super::sharing::Sharing;
 use super::writer::Writer;
 use crate::error::IoError;
 
@@ -27,18 +27,22 @@ pub(crate) fn write_segments<W: Write>(
     objective: Option<&Objective>,
     analysis: &Analysis,
     perm: &Permutation,
-    _stats: &Stats,
+    sharing: &Sharing,
+    attachments: &Attachments<'_>,
     opts: &WriteOptions,
 ) -> Result<(), IoError> {
+    let Attachments { suffixes, duals, complements } = attachments;
     write_f_segments(w, &opts.functions)?;
-    write_s_segments(w, &opts.suffixes)?;
-    write_v_segments(w, &opts.defined_vars)?;
-    let mut cache = EmitCache::default();
-    write_c_segments(w, arena, perm, analysis, &mut cache)?;
-    write_o_segment(w, arena, perm, objective, analysis.obj.as_ref(), &mut cache)?;
-    write_d_segment(w, &opts.dual_init)?;
+    write_s_segments(w, suffixes)?;
+    let mut emitter = Emitter::new(arena, &perm.var_index, sharing);
+    for id in sharing.common() {
+        write_v_segment(w, sharing, id, 0, &mut emitter)?;
+    }
+    write_c_segments(w, perm, analysis, complements, sharing, &mut emitter)?;
+    write_o_segment(w, perm, objective, analysis.obj.as_ref(), sharing, &mut emitter)?;
+    write_d_segment(w, duals)?;
     write_x_segment(w, vars, perm)?;
-    write_r_segment(w, constraints, perm, analysis, &opts.complementarity)?;
+    write_r_segment(w, constraints, perm, analysis, complements)?;
     write_b_segment(w, vars, perm)?;
     write_k_segment(w, vars, perm, analysis)?;
     write_j_segments(w, perm, analysis)?;
@@ -48,122 +52,147 @@ pub(crate) fn write_segments<W: Write>(
 
 fn write_f_segments<W: Write>(
     w: &mut Writer<'_, W>,
-    functions: &[super::options::ImportedFunction],
+    functions: &[ImportedFunction],
 ) -> Result<(), IoError> {
     for (i, f) in functions.iter().enumerate() {
-        w.seg_header(
-            b'F',
-            &[
-                i64::try_from(i).expect("F index"),
-                i64::from(f.allow_string_args),
-                i64::from(f.n_args),
-            ],
-            Some(&f.name),
-        )?;
+        let n_args = match f.n_args {
+            ArgumentCount::Exact(n) => i64::from(n),
+            ArgumentCount::AtLeast(n) => -i64::from(n) - 1,
+        };
+        let index = i64::try_from(i).expect("F index");
+        w.seg_header(b'F', &[index, i64::from(f.allow_string_args), n_args], Some(&f.name))?;
     }
     Ok(())
 }
 
 fn write_s_segments<W: Write>(
     w: &mut Writer<'_, W>,
-    suffixes: &[super::options::SuffixData],
+    suffixes: &[Suffix<'_>],
 ) -> Result<(), IoError> {
-    for s in suffixes {
-        let kind_word: i64 =
-            (s.kind as i64) | (if matches!(s.flavour, SuffixFlavour::Real) { 4 } else { 0 });
-        w.seg_header(
-            b'S',
-            &[kind_word, i64::try_from(s.values.len()).expect("S n")],
-            Some(&s.name),
-        )?;
-        for (off, val) in &s.values {
-            w.int(i64::from(*off))?;
-            w.sep()?;
-            w.dbl(*val)?;
-            w.eor()?;
+    for Suffix { name, kind, entries } in suffixes {
+        let len = match entries {
+            SuffixEntries::Int(values) => values.len(),
+            SuffixEntries::Real(values) => values.len(),
+        };
+        if len == 0 {
+            continue;
         }
-    }
-    Ok(())
-}
 
-fn write_v_segments<W: Write>(
-    w: &mut Writer<'_, W>,
-    defined_vars: &[super::options::DefinedVar],
-) -> Result<(), IoError> {
-    for d in defined_vars {
-        w.seg_header(
-            b'V',
-            &[
-                i64::from(d.nl_index),
-                i64::try_from(d.linear.len()).expect("V nlin"),
-                i64::from(d.appearance),
-            ],
-            None,
-        )?;
-        for (col, coef) in &d.linear {
-            w.int(i64::from(*col))?;
-            w.sep()?;
-            w.dbl(*coef)?;
-            w.eor()?;
-        }
-        if d.nonlinear_polish.is_empty() {
-            w.num(0.0)?;
-        } else {
-            w.write_text(&d.nonlinear_polish)?;
-            if !d.nonlinear_polish.ends_with('\n') {
-                w.eor()?;
+        let len = i64::try_from(len).expect("S n");
+        w.seg_header(b'S', &[i64::from(*kind), len], Some(name))?;
+        match entries {
+            SuffixEntries::Int(values) => {
+                for &(index, value) in values {
+                    w.int(i64::from(index))?;
+                    w.sep()?;
+                    w.int(i64::from(value))?;
+                    w.eor()?;
+                }
             }
+
+            SuffixEntries::Real(values) => write_pairs(w, values)?,
         }
     }
+
     Ok(())
 }
 
-fn write_c_segments<'a, W: Write>(
+fn write_pairs<W: Write>(w: &mut Writer<'_, W>, values: &[(u32, f64)]) -> Result<(), IoError> {
+    for &(index, value) in values {
+        w.int(i64::from(index))?;
+        w.sep()?;
+        w.dbl(value)?;
+        w.eor()?;
+    }
+
+    Ok(())
+}
+
+/// Define `id`. `owner` is `0` when several bodies use it, `m + 1` when only
+/// row `m` does, and `n_con + 1` when only the objective does.
+fn write_v_segment<W: Write>(
     w: &mut Writer<'_, W>,
-    arena: &'a ExprArena,
+    sharing: &Sharing,
+    id: ExprId,
+    owner: usize,
+    emitter: &mut Emitter<'_, '_>,
+) -> Result<(), IoError> {
+    let index = i64::from(sharing.defined_index(id).expect("shared expression has an index"));
+    let owner = i64::try_from(owner).expect("V owner");
+    let Some(AffineDefinition { constant, terms }) = emitter.affine_definition(id)? else {
+        w.seg_header(b'V', &[index, 0, owner], None)?;
+        return emitter.body(w, id);
+    };
+    w.seg_header(b'V', &[index, i64::try_from(terms.len()).expect("V terms"), owner], None)?;
+    write_pairs(w, &terms)?;
+
+    w.num(constant)
+}
+
+fn write_c_segments<W: Write>(
+    w: &mut Writer<'_, W>,
     perm: &Permutation,
     analysis: &Analysis,
-    cache: &mut EmitCache<'a>,
+    complements: &FxHashMap<usize, Complement>,
+    sharing: &Sharing,
+    emitter: &mut Emitter<'_, '_>,
 ) -> Result<(), IoError> {
+    let mut definitions = sharing.row().iter().peekable();
     for (nl_idx, &orig_idx) in perm.con_order.iter().enumerate() {
-        w.seg_header(b'C', &[i64::try_from(nl_idx).expect("Cidx")], None)?;
-        let residual = &analysis.cons[orig_idx].residual;
-        if residual.is_empty() {
-            w.num(0.0)?;
-        } else {
-            emit_residual(w, arena, &perm.var_index, residual, cache)?;
+        while let Some(&(_, id)) = definitions.next_if(|&&(row, _)| row as usize == nl_idx) {
+            write_v_segment(w, sharing, id, nl_idx + 1, emitter)?;
         }
+        w.seg_header(b'C', &[i64::try_from(nl_idx).expect("Cidx")], None)?;
+        let constant = complements.get(&orig_idx).map_or(0.0, |complement| complement.constant);
+        write_body(w, constant, &analysis.cons[orig_idx].residual, emitter)?;
     }
+
+    assert!(definitions.next().is_none(), "every row definition is written before its row");
     Ok(())
 }
 
+/// Write the `O` segment.
 /// Feasibility models declare zero objectives, so there is no `O` segment.
-fn write_o_segment<'a, W: Write>(
+fn write_o_segment<W: Write>(
     w: &mut Writer<'_, W>,
-    arena: &'a ExprArena,
     perm: &Permutation,
     objective: Option<&Objective>,
     obj: Option<&Row>,
-    cache: &mut EmitCache<'a>,
+    sharing: &Sharing,
+    emitter: &mut Emitter<'_, '_>,
 ) -> Result<(), IoError> {
     let (Some(objective), Some(obj)) = (objective, obj) else {
         return Ok(());
     };
+    for &id in sharing.objective() {
+        write_v_segment(w, sharing, id, perm.con_order.len() + 1, emitter)?;
+    }
+
     let sense_flag: i64 = match objective.sense {
         ObjectiveSense::Minimize => 0,
         ObjectiveSense::Maximize => 1,
     };
     w.seg_header(b'O', &[0, sense_flag], None)?;
-    if obj.residual.is_empty() {
-        w.num(obj.linear.constant)?;
-    } else {
-        if obj.linear.constant != 0.0 {
-            w.op(0)?;
-            w.num(obj.linear.constant)?;
-        }
-        emit_residual(w, arena, &perm.var_index, &obj.residual, cache)?;
+
+    write_body(w, obj.linear.constant, &obj.residual, emitter)
+}
+
+/// Write a nonlinear body with the constant that has no other place.
+fn write_body<W: Write>(
+    w: &mut Writer<'_, W>,
+    constant: f64,
+    residual: &[AffineResidual],
+    emitter: &mut Emitter<'_, '_>,
+) -> Result<(), IoError> {
+    if residual.is_empty() {
+        return w.num(constant);
     }
-    Ok(())
+    if constant != 0.0 {
+        w.op(0)?;
+        w.num(constant)?;
+    }
+
+    emitter.residual(w, residual)
 }
 
 fn write_x_segment<W: Write>(
@@ -194,13 +223,7 @@ fn write_d_segment<W: Write>(w: &mut Writer<'_, W>, duals: &[(u32, f64)]) -> Res
         return Ok(());
     }
     w.seg_header(b'd', &[i64::try_from(duals.len()).expect("d n")], None)?;
-    for (i, val) in duals {
-        w.int(i64::from(*i))?;
-        w.sep()?;
-        w.dbl(*val)?;
-        w.eor()?;
-    }
-    Ok(())
+    write_pairs(w, duals)
 }
 
 /// `r` segment (D. M. Gay, Table 17).
@@ -209,17 +232,16 @@ fn write_r_segment<W: Write>(
     constraints: &[AlgebraicConstraint],
     perm: &Permutation,
     analysis: &Analysis,
-    complementarity: &[(usize, Complementarity)],
+    complements: &FxHashMap<usize, Complement>,
 ) -> Result<(), IoError> {
     w.seg_header(b'r', &[], None)?;
-    let comp_map: FxHashMap<usize, Complementarity> = complementarity.iter().copied().collect();
     for &orig_idx in &perm.con_order {
-        if let Some(comp) = comp_map.get(&orig_idx) {
-            w.int(5)?;
+        if let Some(complement) = complements.get(&orig_idx) {
+            w.bound_type(5)?;
             w.sep()?;
-            w.int(i64::from(comp.k))?;
+            w.int(i64::from(complement.bounds))?;
             w.sep()?;
-            w.int(i64::from(comp.i))?;
+            w.int(i64::from(complement.variable) + 1)?;
             w.eor()?;
             continue;
         }
@@ -229,25 +251,25 @@ fn write_r_segment<W: Write>(
         // (range, two values), 1 = upper, 2 = lower, 3 = free, 4 = equality.
         match c.as_single() {
             Some((Sense::Le, rhs)) => {
-                w.int(1)?;
+                w.bound_type(1)?;
                 w.sep()?;
                 w.dbl(rhs - lin_const)?;
                 w.eor()?;
             }
             Some((Sense::Ge, rhs)) => {
-                w.int(2)?;
+                w.bound_type(2)?;
                 w.sep()?;
                 w.dbl(rhs - lin_const)?;
                 w.eor()?;
             }
             Some((Sense::Eq, rhs)) => {
-                w.int(4)?;
+                w.bound_type(4)?;
                 w.sep()?;
                 w.dbl(rhs - lin_const)?;
                 w.eor()?;
             }
             None if c.is_range() => {
-                w.int(0)?;
+                w.bound_type(0)?;
                 w.sep()?;
                 w.dbl(c.lower - lin_const)?;
                 w.sep()?;
@@ -255,7 +277,7 @@ fn write_r_segment<W: Write>(
                 w.eor()?;
             }
             None => {
-                w.int(3)?;
+                w.bound_type(3)?;
                 w.eor()?;
             }
         }
@@ -277,30 +299,30 @@ fn write_b_segment<W: Write>(
         let lo_inf = lb == f64::NEG_INFINITY;
         let hi_inf = ub == f64::INFINITY;
         if lb.is_finite() && ub.is_finite() && (lb - ub).abs() == 0.0 {
-            w.int(4)?;
+            w.bound_type(4)?;
             w.sep()?;
             w.dbl(lb)?;
             w.eor()?;
         } else {
             match (lo_inf, hi_inf) {
                 (true, true) => {
-                    w.int(3)?;
+                    w.bound_type(3)?;
                     w.eor()?;
                 }
                 (true, false) => {
-                    w.int(1)?;
+                    w.bound_type(1)?;
                     w.sep()?;
                     w.dbl(ub)?;
                     w.eor()?;
                 }
                 (false, true) => {
-                    w.int(2)?;
+                    w.bound_type(2)?;
                     w.sep()?;
                     w.dbl(lb)?;
                     w.eor()?;
                 }
                 (false, false) => {
-                    w.int(0)?;
+                    w.bound_type(0)?;
                     w.sep()?;
                     w.dbl(lb)?;
                     w.sep()?;

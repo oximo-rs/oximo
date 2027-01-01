@@ -67,3 +67,78 @@ fn params_render_current_binding() {
     assert!(out.contains("minimize 7.5 x\n"), "{out}");
     assert!(out.contains("params\n  price = 7.5\n"), "{out}");
 }
+
+#[test]
+fn long_expressions_are_cut_unless_alternate() {
+    let m = Model::untyped("long");
+    variable!(m, x[i in 0..2_000]);
+    let e = x[0].sin();
+    let mut nested = e;
+    for _ in 0..60 {
+        nested = (nested.clone() * nested + x[1]).sin();
+    }
+
+    let wide = (0..2_000).map(|i| 1.0 * x[i]).reduce(|a, b| a + b).unwrap();
+    m.add_constraint("wide", wide.clone().le(1.0));
+    m.add_constraint("nested", nested.clone().le(1.0));
+    m.add_constraint("short", (x[0] * x[1]).le(1.0));
+    constraint!(m, range, -1.0 <= wide.clone() <= 1.0);
+    m.add_soc_constraint("cone", [wide.clone()], 1.0 * x[0]);
+    objective!(m, Min, nested);
+
+    let out = m.to_string();
+    let expression_lines = out.lines().take_while(|line| *line != "vars");
+    for line in expression_lines {
+        assert!(line.len() < 9_000, "{}", line.len());
+        assert_eq!(line.matches('(').count(), line.matches(')').count());
+    }
+
+    assert_eq!(out.matches("...").count(), 5, "every long expression is cut once");
+    assert!(out.contains(" + ... <= 1\n"), "{out}");
+    assert!(out.contains("  short: x[0] * x[1] <= 1\n"), "{out}");
+    assert!(out.contains("  range: -1 <= x[0] + x[1]"), "{out}");
+
+    let affine = Model::untyped("affine");
+    variable!(affine, y[i in 0..2_000]);
+    let wide = (0..2_000).map(|i| 1.0 * y[i]).reduce(|a, b| a + b).unwrap();
+    affine.add_constraint("row", wide.clone().le(1.0));
+    let trigger = affine.constraint_id("row").unwrap();
+    objective!(affine, Min, wide);
+
+    let full = format!("{affine:#}");
+    assert!(!full.contains("..."), "{full}");
+    assert_eq!(full.matches(" + y[1999]").count(), 2);
+    assert!(affine.to_string().contains("..."));
+    assert!(format!("{:#}", affine.display_row(trigger)).ends_with(" + y[1999] <= 1"));
+    assert!(format!("{:#}", affine.display_objective()).ends_with(" + y[1999]"));
+}
+
+#[test]
+fn alternate_form_reaches_cones_and_semantic_constraints() {
+    let m = Model::untyped("cones");
+    variable!(m, x[i in 0..2_000]);
+    let wide = || (0..2_000).map(|i| 1.0 * x[i]).reduce(|a, b| a + b).unwrap();
+    let row = m.add_constraint("row", wide().le(1.0));
+    let soc = m.add_rotated_soc_constraint("soc", [wide()], wide(), wide() + 1.0);
+    psd_constraint!(m, psd, SymmetricMatrix::from_upper_triangle(1, [wide()]));
+    objective!(m, Min, x[0]);
+
+    let last = " + x[1999]";
+    let texts = [
+        (
+            format!("{}", m.display_constraint(row).unwrap()),
+            format!("{:#}", m.display_constraint(row).unwrap()),
+            1,
+        ),
+        (
+            format!("{}", m.display_constraint(soc).unwrap()),
+            format!("{:#}", m.display_constraint(soc).unwrap()),
+            5,
+        ),
+        (m.to_string(), format!("{m:#}"), 7),
+    ];
+    for (cut, full, count) in texts {
+        assert_eq!((cut.matches("...").count(), cut.matches(last).count()), (count, 0));
+        assert_eq!((full.matches("...").count(), full.matches(last).count()), (0, count));
+    }
+}

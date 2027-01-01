@@ -10,7 +10,7 @@ use oximo_core::gdp::{
     GdpMethodKind, GdpPendingStarts, GdpRowArtifacts, GdpSnapshot, GdpSocArtifacts,
 };
 use oximo_core::{ExprId, SocHead, VarId};
-use oximo_expr::{SignedExpr, extract_linear, split_linear};
+use oximo_expr::{WeightedExpr, extract_linear, split_linear};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smol_str::SmolStr;
 
@@ -445,7 +445,7 @@ pub(super) fn conic_big_m(
 pub(super) struct BigMRowAnalysis {
     pub(super) bounds: Bounds,
     pub(super) affine: Linear,
-    pub(super) residual: Vec<SignedExpr>,
+    pub(super) residual: Vec<WeightedExpr>,
 }
 
 pub(super) fn analyze_big_m_affine(

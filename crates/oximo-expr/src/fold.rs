@@ -6,7 +6,7 @@ use std::ops::ControlFlow;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
-use crate::arena::{ArenaAccess, ExprId, ExprNode};
+use crate::arena::{ArenaAccess, ExprId, ExprNode, UnaryOp};
 
 /// Lazily allocated sum frames.
 pub(crate) type SumFrames<'a> = Option<Box<Vec<(&'a [ExprId], f64)>>>;
@@ -144,10 +144,7 @@ fn shared_nodes<F: Folder>(
         }
 
         match arena.get(id) {
-            ExprNode::Add(children)
-            | ExprNode::Mul(children)
-            | ExprNode::Min(children)
-            | ExprNode::Max(children) => {
+            ExprNode::Add(children) | ExprNode::Mul(children) => {
                 for &child in children {
                     if !is_compound(arena, child) {
                         continue;
@@ -159,7 +156,9 @@ fn shared_nodes<F: Folder>(
                     }
                 }
             }
-            ExprNode::Unary(_, inner) => {
+            ExprNode::Unary(UnaryOp::Neg, inner)
+            | ExprNode::Pow(inner, _)
+            | ExprNode::Div(inner, _) => {
                 if is_compound(arena, *inner) {
                     if seen.insert(*inner) {
                         stack.push(*inner);
@@ -168,22 +167,12 @@ fn shared_nodes<F: Folder>(
                     }
                 }
             }
-            ExprNode::Pow(base, exp)
-            | ExprNode::Div(base, exp)
-            | ExprNode::Atan2(base, exp)
-            | ExprNode::Binary(_, base, exp) => {
-                for &child in &[*base, *exp] {
-                    if !is_compound(arena, child) {
-                        continue;
-                    }
-                    if seen.insert(child) {
-                        stack.push(child);
-                    } else {
-                        shared.insert(child);
-                    }
-                }
-            }
-            ExprNode::Const(_)
+            ExprNode::Unary(..)
+            | ExprNode::Atan2(..)
+            | ExprNode::Binary(..)
+            | ExprNode::Min(_)
+            | ExprNode::Max(_)
+            | ExprNode::Const(_)
             | ExprNode::Var(_)
             | ExprNode::Param(_)
             | ExprNode::Linear { .. }
@@ -374,6 +363,42 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Folds take functions, exponents and divisors as they are, so rows that
+    /// use one level each of a nested expression don't search the levels below.
+    #[test]
+    fn folds_do_not_search_below_their_leaves() {
+        const LEVELS: usize = 300;
+
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let y = arena.var(VarId(1));
+        let two = arena.constant(2.0);
+        for shape in 0..5 {
+            let mut level = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+            let mut rows = vec![];
+            for _ in 0..LEVELS {
+                level = arena.push(match shape {
+                    0 => ExprNode::Unary(UnaryOp::Exp, level),
+                    1 => ExprNode::Max(smallvec![level, x]),
+                    2 => ExprNode::Atan2(x, level),
+                    3 => ExprNode::Pow(two, level),
+                    _ => ExprNode::Div(two, level),
+                });
+                rows.push(arena.push(ExprNode::Mul(smallvec![level, y])));
+            }
+
+            OPERANDS.set(0);
+            for &row in &rows {
+                assert!(extract_linear(&arena, row).is_none());
+                assert!(extract_quadratic(&arena, row).is_none());
+                assert_eq!(classify(&arena, row), ExprClass::Nonlinear);
+            }
+
+            let operands = OPERANDS.get();
+            assert!(operands <= 40 * LEVELS, "shape {shape}: {operands} operands");
         }
     }
 

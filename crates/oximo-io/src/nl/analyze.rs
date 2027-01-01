@@ -14,12 +14,10 @@
 //! nonlinear residual.
 
 use oximo_core::{AlgebraicConstraint, Domain, Objective, ResolvedVariable};
-use oximo_expr::{
-    AffineResidual, ExprArena, ExprId, ExprNode, LinearTerms, VarId, Visitor, split_affine,
-    walk_shared,
-};
-use rustc_hash::FxHashSet;
+use oximo_expr::{AffineResidual, ExprArena, ExprId, ExprNode, LinearTerms, VarId, split_affine};
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::sharing::for_each_child;
 use crate::error::IoError;
 
 #[derive(Clone, Debug)]
@@ -29,28 +27,203 @@ pub(crate) struct Row {
     pub(crate) residual: Vec<AffineResidual>,
 }
 
-#[derive(Default)]
-struct ResidualCache {
-    entries: Vec<(AffineResidual, FxHashSet<VarId>)>,
+/// How the nodes walked so far use a node.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Use {
+    Never,
+    Once,
+    /// More than once.
+    Shared,
+    /// Shared.
+    Settled,
 }
 
-impl ResidualCache {
-    fn variables(
-        &mut self,
-        arena: &ExprArena,
-        residual: AffineResidual,
-        nonfinite_strings: bool,
-    ) -> Result<&FxHashSet<VarId>, IoError> {
-        if let Some(index) = self.entries.iter().position(|(root, _)| *root == residual) {
-            return Ok(&self.entries[index].1);
+/// Finds the variables of nonlinear bodies.
+struct Supports<'a> {
+    arena: &'a ExprArena,
+    nonfinite_strings: bool,
+    /// The last walk that reached each node, or 0.
+    reached: Vec<u32>,
+    walks: u32,
+    uses: Vec<Use>,
+    #[cfg(test)]
+    steps: usize,
+    stored: FxHashMap<ExprId, Box<[VarId]>>,
+    stored_monomials: FxHashMap<ExprId, Box<[VarId]>>,
+}
+
+/// What one walk found.
+#[derive(Default)]
+struct Walk {
+    variables: FxHashSet<VarId>,
+    /// Nodes and coefficients looked at.
+    steps: usize,
+    /// Those that an earlier walk had looked at.
+    repeated: usize,
+    /// Nodes of earlier walks that are [`Use::Shared`].
+    shared: Vec<ExprId>,
+}
+
+/// Whether variables that took `steps` to find are worth storing.
+fn is_slow(steps: usize, variables: &FxHashSet<VarId>) -> bool {
+    steps > 2 * variables.len() + 32
+}
+
+impl<'a> Supports<'a> {
+    fn new(arena: &'a ExprArena, nonfinite_strings: bool) -> Self {
+        Self {
+            arena,
+            nonfinite_strings,
+            reached: Vec::new(),
+            walks: 0,
+            uses: Vec::new(),
+            #[cfg(test)]
+            steps: 0,
+            stored: FxHashMap::default(),
+            stored_monomials: FxHashMap::default(),
         }
-        let mut vars = FxHashSet::default();
-        analyze_residual(arena, residual, nonfinite_strings, &mut vars)?;
-        if self.entries.len() == 8 {
-            self.entries.remove(0);
+    }
+
+    /// Variables in a nonlinear residual.
+    /// Non-finite constants are errors only when `nonfinite_strings` is disabled.
+    /// Otherwise, the writer emits them as `Infinity` or `NaN`.
+    fn variables(&mut self, residual: AffineResidual) -> Result<FxHashSet<VarId>, IoError> {
+        let root = residual.source().id();
+        if matches!(residual, AffineResidual::QuadraticPart(_)) {
+            return self.monomial_variables(root);
         }
-        self.entries.push((residual, vars));
-        Ok(&self.entries.last().expect("inserted residual").1)
+
+        if self.reached.is_empty() {
+            self.reached = vec![0; self.arena.len()];
+            self.uses = vec![Use::Never; self.arena.len()];
+        }
+
+        self.count_use(root);
+        let Walk { variables, repeated, shared, .. } = self.walk(root)?;
+        if is_slow(repeated, &variables) {
+            self.store(shared, 2 * repeated)?;
+        }
+
+        Ok(variables)
+    }
+
+    fn monomial_variables(&mut self, id: ExprId) -> Result<FxHashSet<VarId>, IoError> {
+        if let Some(stored) = self.stored_monomials.get(&id) {
+            return Ok(stored.iter().copied().collect());
+        }
+
+        let ExprNode::Quadratic(q) = self.arena.get(id) else {
+            unreachable!("quadratic residual must reference a Quadratic node")
+        };
+        self.check(q.quadratic().iter().map(|&(_, _, c)| c), "a quadratic coefficient")?;
+        let variables = q.quadratic().iter().flat_map(|&(a, b, _)| [a, b]).collect();
+        if is_slow(q.quadratic().len(), &variables) {
+            self.stored_monomials.insert(id, variables.iter().copied().collect());
+        }
+
+        Ok(variables)
+    }
+
+    /// Store the variables of those `nodes` that are slow to walk, in about
+    /// `budget` steps. The nodes left over stay candidates for later bodies.
+    fn store(&mut self, mut nodes: Vec<ExprId>, mut budget: usize) -> Result<(), IoError> {
+        nodes.sort_unstable_by_key(|id| id.index());
+        for id in nodes {
+            let Walk { variables, steps, .. } = self.walk(id)?;
+            self.uses[id.index()] = Use::Settled;
+            if is_slow(steps, &variables) {
+                self.stored.insert(id, variables.into_iter().collect());
+            }
+
+            budget = budget.saturating_sub(steps);
+            if budget == 0 {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn walk(&mut self, root: ExprId) -> Result<Walk, IoError> {
+        self.walks += 1;
+        let mut found = Walk::default();
+        let variables = &mut found.variables;
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let last = std::mem::replace(&mut self.reached[id.index()], self.walks);
+            if last == self.walks {
+                continue;
+            }
+
+            let node = self.arena.get(id);
+            let mut steps = 1;
+            if let Some(stored) = self.stored.get(&id) {
+                variables.extend(stored);
+                steps += stored.len();
+            } else {
+                match node {
+                    ExprNode::Const(value) => self.check([*value], "an expression constant")?,
+                    ExprNode::Param(p) => {
+                        self.check([self.arena.param_value(*p)], "a parameter")?;
+                    }
+                    ExprNode::Var(v) => {
+                        variables.insert(*v);
+                    }
+                    ExprNode::Linear { coeffs, constant } => {
+                        variables.extend(coeffs.iter().map(|&(v, _)| v));
+                        steps += coeffs.len();
+                        self.check([*constant], "a linear expression constant")?;
+                    }
+                    ExprNode::Quadratic(q) => {
+                        variables.extend(q.variables());
+                        steps += q.linear().len() + q.quadratic().len();
+                        let numbers = std::iter::once(q.constant())
+                            .chain(q.linear().iter().map(|&(_, c)| c))
+                            .chain(q.quadratic().iter().map(|&(_, _, c)| c));
+                        self.check(numbers, "a quadratic coefficient")?;
+                    }
+                    _ => for_each_child(node, |child| {
+                        pending.push(child);
+                        if last == 0 {
+                            self.count_use(child);
+                        }
+                    }),
+                }
+            }
+
+            found.steps += steps;
+            if last != 0 {
+                found.repeated += steps;
+                if self.uses[id.index()] == Use::Shared {
+                    found.shared.push(id);
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            self.steps += found.steps;
+        }
+
+        Ok(found)
+    }
+
+    fn count_use(&mut self, id: ExprId) {
+        let uses = &mut self.uses[id.index()];
+        *uses = match *uses {
+            Use::Never => Use::Once,
+            Use::Once => Use::Shared,
+            other => other,
+        };
+    }
+
+    fn check(&self, numbers: impl IntoIterator<Item = f64>, location: &str) -> Result<(), IoError> {
+        if self.nonfinite_strings {
+            return Ok(());
+        }
+        match numbers.into_iter().find(|value| !value.is_finite()) {
+            Some(value) => Err(IoError::InvalidNumber { value, location: location.into() }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -107,8 +280,7 @@ impl Analysis {
         }
 
         let mut nl_vars_c: FxHashSet<VarId> = FxHashSet::default();
-        // Scratch lives only for this immutable arena snapshot and options.
-        let mut residual_cache = ResidualCache::default();
+        let mut supports = Supports::new(arena, nonfinite_strings);
         let mut nl_vars_o: FxHashSet<VarId> = FxHashSet::default();
         let mut cons: Vec<Row> = Vec::with_capacity(constraints.len());
         let mut cons_vars = Vec::new();
@@ -126,10 +298,9 @@ impl Analysis {
                 let mut all: FxHashSet<_> = linear.coeffs.iter().map(|(var, _)| *var).collect();
 
                 for r in &residual {
-                    for v in residual_cache.variables(arena, *r, nonfinite_strings)? {
-                        nl_vars_c.insert(*v);
-                        all.insert(*v);
-                    }
+                    let found = supports.variables(*r)?;
+                    nl_vars_c.extend(&found);
+                    all.extend(found);
                 }
 
                 let start = cons_vars.len();
@@ -148,13 +319,10 @@ impl Analysis {
                 for (v, _) in obj_linear.coeffs.iter() {
                     obj_all.insert(*v);
                 }
-                if !obj_residual.is_empty() {
-                    for r in &obj_residual {
-                        for v in residual_cache.variables(arena, *r, nonfinite_strings)? {
-                            nl_vars_o.insert(*v);
-                            obj_all.insert(*v);
-                        }
-                    }
+                for r in &obj_residual {
+                    let found = supports.variables(*r)?;
+                    nl_vars_o.extend(&found);
+                    obj_all.extend(found);
                 }
                 Some(Row { linear: obj_linear.into_owned(), residual: obj_residual })
             }
@@ -179,88 +347,63 @@ fn sorted(set: FxHashSet<VarId>) -> Vec<VarId> {
     v
 }
 
-/// Walk a nonlinear residual, rejecting nodes the writer cannot emit. Non-finite
-/// constants are an error only when `nonfinite_strings` is off. When on, the
-/// writer emits them as `Infinity`/`NaN`, so they are allowed through this function
-/// to keep `WriteOptions::nonfinite_strings` effective for expression constants.
-fn analyze_residual(
-    arena: &ExprArena,
-    residual: AffineResidual,
-    nonfinite_strings: bool,
-    vars: &mut FxHashSet<VarId>,
-) -> Result<(), IoError> {
-    struct ResidualVisitor<'a> {
-        vars: &'a mut FxHashSet<VarId>,
-        nonfinite_strings: bool,
-        error: Option<IoError>,
-    }
-    impl Visitor for ResidualVisitor<'_> {
-        fn visit(&mut self, arena: &ExprArena, _id: ExprId, node: &ExprNode) {
-            if self.error.is_some() {
-                return;
-            }
-            let number = match node {
-                ExprNode::Const(value) => Some((*value, "an expression constant")),
-                ExprNode::Param(p) => Some((arena.param_value(*p), "a parameter")),
-                ExprNode::Var(v) => {
-                    self.vars.insert(*v);
-                    None
-                }
-                ExprNode::Linear { coeffs, constant } => {
-                    self.vars.extend(coeffs.iter().map(|&(v, _)| v));
-                    Some((*constant, "a linear expression constant"))
-                }
-                ExprNode::Quadratic(q) => {
-                    self.vars.extend(q.variables());
-                    if !self.nonfinite_strings
-                        && let Some(value) = std::iter::once(q.constant())
-                            .chain(q.linear().iter().map(|&(_, c)| c))
-                            .chain(q.quadratic().iter().map(|&(_, _, c)| c))
-                            .find(|v| !v.is_finite())
-                    {
-                        self.error = Some(IoError::InvalidNumber {
-                            value,
-                            location: "a quadratic coefficient".into(),
-                        });
-                    }
-                    None
-                }
-                _ => None,
-            };
-            if let Some((value, location)) = number
-                && !self.nonfinite_strings
-                && !value.is_finite()
-            {
-                self.error = Some(IoError::InvalidNumber { value, location: location.into() });
-            }
-        }
-    }
-    if let AffineResidual::QuadraticPart(source) = residual {
-        let ExprNode::Quadratic(q) = arena.get(source.id) else {
-            unreachable!("quadratic residual must reference a Quadratic node")
-        };
-        vars.extend(q.quadratic().iter().flat_map(|&(a, b, _)| [a, b]));
-        if !nonfinite_strings
-            && let Some(value) = q.quadratic().iter().map(|&(_, _, c)| c).find(|v| !v.is_finite())
-        {
-            return Err(IoError::InvalidNumber {
-                value,
-                location: "a quadratic coefficient".into(),
-            });
-        }
-        return Ok(());
-    }
-    let mut visitor = ResidualVisitor { vars, nonfinite_strings, error: None };
-    walk_shared(arena, residual.source().id, &mut visitor);
-    visitor.error.map_or(Ok(()), Err)
-}
-
 #[cfg(test)]
 mod tests {
     use oximo_core::{Model, constraint::Relate};
-    use oximo_expr::Expr;
+    use oximo_expr::{Expr, WeightedExpr, walk_shared};
 
     use super::*;
+
+    fn residual(id: ExprId) -> AffineResidual {
+        AffineResidual::Full(WeightedExpr::once(id))
+    }
+
+    fn variables_of(arena: &ExprArena, id: ExprId) -> FxHashSet<VarId> {
+        struct Variables(FxHashSet<VarId>);
+        impl oximo_expr::Visitor for Variables {
+            fn visit(&mut self, _: &ExprArena, _: ExprId, node: &ExprNode) {
+                match node {
+                    ExprNode::Var(v) => drop(self.0.insert(*v)),
+                    ExprNode::Linear { coeffs, .. } => {
+                        self.0.extend(coeffs.iter().map(|&(v, _)| v));
+                    }
+                    ExprNode::Quadratic(q) => self.0.extend(q.variables()),
+                    _ => {}
+                }
+            }
+        }
+        let mut found = Variables(FxHashSet::default());
+        walk_shared(arena, id, &mut found);
+        found.0
+    }
+
+    #[test]
+    fn shared_levels_are_walked_a_few_times() {
+        const LEVELS: usize = 2_000;
+        let mut arena = ExprArena::new();
+        let x = [0, 1, 2].map(|i| arena.var(VarId(i)));
+        let mut level = arena.push(ExprNode::Unary(oximo_expr::UnaryOp::Sin, x[0]));
+        let mut bodies = Vec::new();
+        for i in 0..LEVELS {
+            let other = x[usize::from(i > LEVELS / 2)];
+            let square = arena.push(ExprNode::Mul([level, level].into_iter().collect()));
+            let sum = arena.push(ExprNode::Add([square, other].into_iter().collect()));
+            level = arena.push(ExprNode::Unary(oximo_expr::UnaryOp::Sin, sum));
+            bodies.push(arena.push(ExprNode::Mul([level, x[2]].into_iter().collect())));
+        }
+        let mut reversed = bodies.clone();
+        reversed.reverse();
+        let mut mixed = bodies.clone();
+        mixed.sort_by_key(|id| id.index() * 7_919 % 1_009);
+        for order in [bodies, reversed, mixed] {
+            let mut supports = Supports::new(&arena, false);
+            for &id in &order {
+                let expected = variables_of(&arena, id);
+                assert_eq!(supports.variables(residual(id)).unwrap(), expected);
+            }
+            assert!(supports.steps < 100 * LEVELS, "{} steps", supports.steps);
+        }
+    }
 
     #[test]
     fn affine_supports_preserve_zeros_and_normalize_noncanonical_rows() {
@@ -342,14 +485,14 @@ pub mod benchmark_support {
     }
 
     fn row(
-        arena: &ExprArena,
+        supports: &mut Supports<'_>,
         c: &AlgebraicConstraint,
     ) -> Result<(Row, Vec<VarId>, FxHashSet<VarId>), IoError> {
-        let (linear, residual) = split_affine(arena, c.lhs);
+        let (linear, residual) = split_affine(supports.arena, c.lhs);
         let mut all: FxHashSet<VarId> = linear.coeffs.iter().map(|(v, _)| *v).collect();
         let mut nonlinear = FxHashSet::default();
         for r in &residual {
-            analyze_residual(arena, *r, false, &mut nonlinear)?;
+            nonlinear.extend(supports.variables(*r)?);
         }
         all.extend(nonlinear.iter().copied());
         Ok((Row { linear: linear.into_owned(), residual }, sorted(all), nonlinear))
@@ -370,10 +513,14 @@ pub mod benchmark_support {
                 return Err(IoError::UnsupportedDomain("SemiInteger"));
             }
         }
+        let mut supports = Supports::new(arena, false);
         let rows = if parallel {
-            constraints.par_iter().map(|c| row(arena, c)).collect::<Result<Vec<_>, _>>()?
+            constraints
+                .par_iter()
+                .map_init(|| Supports::new(arena, false), row)
+                .collect::<Result<Vec<_>, _>>()?
         } else {
-            constraints.iter().map(|c| row(arena, c)).collect::<Result<Vec<_>, _>>()?
+            constraints.iter().map(|c| row(&mut supports, c)).collect::<Result<Vec<_>, _>>()?
         };
         let mut cons = Vec::with_capacity(rows.len());
         let mut cons_vars = Vec::new();
@@ -390,7 +537,7 @@ pub mod benchmark_support {
         let mut obj_all: FxHashSet<VarId> = obj_linear.coeffs.iter().map(|(v, _)| *v).collect();
         let mut nl_vars_o = FxHashSet::default();
         for residual in &obj_residual {
-            analyze_residual(arena, *residual, false, &mut nl_vars_o)?;
+            nl_vars_o.extend(supports.variables(*residual)?);
         }
         obj_all.extend(nl_vars_o.iter().copied());
         let obj = Some(Row { linear: obj_linear.into_owned(), residual: obj_residual });

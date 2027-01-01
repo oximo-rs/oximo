@@ -18,7 +18,7 @@ use oximo_core::{
     SocConstraintId, SocHead, UnaryOp, VarId,
 };
 use oximo_core::{GeneratedConstraintId, GeneratedSocConstraintId, GeneratedVarId};
-use oximo_expr::{ExprArena, ExprClass, QuadraticTerms, SignedExpr};
+use oximo_expr::{ExprArena, ExprClass, QuadraticTerms, WeightedExpr};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The standard cone `||members|| <= head` equivalent to a cone with this head.
@@ -185,7 +185,7 @@ impl Linear {
 #[derive(Debug)]
 struct Row {
     name: String,
-    residual: Vec<SignedExpr>,
+    residual: Vec<WeightedExpr>,
     linear: Linear,
     lower: f64,
     upper: f64,
@@ -494,7 +494,7 @@ impl PlanBuilder {
             let class = row
                 .residual
                 .iter()
-                .map(|term| oximo_expr::classify(arena, term.id))
+                .map(|term| oximo_expr::classify(arena, term.id()))
                 .max()
                 .unwrap_or(ExprClass::Linear);
 
@@ -582,7 +582,7 @@ impl PlanBuilder {
             total
                 .checked_add(1 + usize::from(!row.residual.is_empty()))
                 .and_then(|count| {
-                    count.checked_add(row.residual.iter().filter(|term| term.neg).count())
+                    count.checked_add(row.residual.iter().copied().map(weight_nodes).sum())
                 })
                 .ok_or(GdpError::Capacity)
         })?;
@@ -684,7 +684,7 @@ impl PlanBuilder {
         let mut stack: Vec<_> = self
             .rows
             .iter()
-            .flat_map(|r| r.residual.iter().map(|t| t.id))
+            .flat_map(|r| r.residual.iter().map(|t| t.id()))
             .chain(self.report.hull_variables.iter().map(|m| m.activation))
             .chain(self.report.hull_epigraphs.iter().map(|m| m.activation))
             .collect();
@@ -748,7 +748,7 @@ impl PlanBuilder {
 
         for row in &mut self.rows {
             for term in &mut row.residual {
-                term.id = remap(term.id);
+                *term = term.with_id(remap(term.id()));
             }
         }
 
@@ -777,7 +777,7 @@ impl PlanBuilder {
     pub(super) fn row(
         &mut self,
         model: &ModelCore,
-        source: Option<&[SignedExpr]>,
+        source: Option<&[WeightedExpr]>,
         linear: Linear,
         lower: f64,
         upper: f64,
@@ -890,7 +890,7 @@ impl PlanBuilder {
         let index = self.source_nodes.checked_add(self.generated_nodes.len());
         let node = ExprId(index.and_then(|i| u32::try_from(i).ok()).ok_or(GdpError::Capacity)?);
         self.generated_nodes.push(ExprNode::Quadratic(std::sync::Arc::new(terms)));
-        let residual = [SignedExpr { id: node, neg: false }];
+        let residual = [WeightedExpr::once(node)];
         let mut ids =
             vec![self.row(model, Some(&residual), Linear::default(), f64::NEG_INFINITY, 0.0)?];
         for (_, definition, _) in &copies {
@@ -935,7 +935,7 @@ impl PlanBuilder {
     pub(super) fn numeric_row(
         &mut self,
         model: &ModelCore,
-        source: Option<&[SignedExpr]>,
+        source: Option<&[WeightedExpr]>,
         linear: Linear,
         lower: f64,
         upper: f64,
@@ -1126,11 +1126,11 @@ impl ValidatedPlan {
                     .residual
                     .into_iter()
                     .map(|term| {
-                        if term.neg {
-                            arena.push(ExprNode::Unary(UnaryOp::Neg, remap(term.id)))
-                        } else {
-                            remap(term.id)
-                        }
+                        let term = term.with_id(remap(term.id()));
+                        let Ok(id) = push_weighted(term, |node| {
+                            Ok::<_, std::convert::Infallible>(arena.push(node))
+                        });
+                        id
                     })
                     .chain(std::iter::once(correction))
                     .collect();
@@ -1162,6 +1162,30 @@ impl ValidatedPlan {
         );
 
         report
+    }
+}
+
+/// Nodes that [`push_weighted`] adds for `term`.
+fn weight_nodes(term: WeightedExpr) -> usize {
+    match (term.is_unit(), term.is_negative()) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, _) => 2,
+    }
+}
+
+/// Write `term` as a single node.
+pub(super) fn push_weighted<E>(
+    term: WeightedExpr,
+    mut push: impl FnMut(ExprNode) -> Result<ExprId, E>,
+) -> Result<ExprId, E> {
+    match (term.is_unit(), term.is_negative()) {
+        (true, false) => Ok(term.id()),
+        (true, true) => push(ExprNode::Unary(UnaryOp::Neg, term.id())),
+        (false, _) => {
+            let weight = push(ExprNode::Const(term.weight()))?;
+            push(ExprNode::Mul([weight, term.id()].into_iter().collect()))
+        }
     }
 }
 

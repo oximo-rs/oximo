@@ -3,8 +3,12 @@
 //! Mirrors the configuration surface of the official AMPL `nl-writer2`:
 //! ASCII vs binary output, precision control, comment toggle, NaN/Inf
 //! handling, and pluggable sources for the segments oximo's `Model` cannot
-//! supply directly (imported functions `F`, suffixes `S`, defined variables
-//! `V`, dual seeds `d`, complementarity entries in `r`).
+//! supply directly (imported functions `F`, suffixes `S`, dual seeds `d`,
+//! complementarity entries in `r`). They name variables and constraints by
+//! model ID. The writer translates those to positions in the file.
+
+use oximo_core::ConstraintId;
+use oximo_expr::VarId;
 
 /// Encoding of the body that follows the (always-ASCII) 10-line header.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -12,9 +16,9 @@ pub enum NlFormat {
     /// ASCII `g` header, every token on its own line.
     #[default]
     Ascii,
-    /// Binary `b` header, opcodes as single bytes, ints as 4-byte LE, doubles
-    /// as 8-byte LE, integer-valued numeric constants emitted as `s` (short)
-    /// or `l` (long) when they fit.
+    /// Binary `b` header, ints and opcodes as 4-byte LE, doubles as 8-byte LE,
+    /// bound types as one digit character, integer-valued numeric constants
+    /// emitted as `s` (short) or `l` (long) when they fit.
     Binary,
 }
 
@@ -24,6 +28,7 @@ pub enum NlFormat {
 /// with trailing `\t# ...` comments, shortest-round-trip numeric formatting,
 /// and an error on NaN/Inf constants.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent output switches")]
 pub struct WriteOptions {
     pub format: NlFormat,
     /// `None` -> shortest round-trip (default Rust `{}` for `f64`).
@@ -41,17 +46,30 @@ pub struct WriteOptions {
     /// `<stub>.row` (constraint names) and `<stub>.col` (variable names) files
     /// next to the `.nl`, and populates the header's `max_name_len` fields.
     pub aux_files: bool,
+    /// Write an expression that is used more than once as one defined variable
+    /// (`V` segment).
+    pub share_expressions: bool,
     /// Imported function declarations (F segments). Empty by default.
     pub functions: Vec<ImportedFunction>,
     /// Suffix entries (S segments). Empty by default.
     pub suffixes: Vec<SuffixData>,
-    /// Defined variables (V segments). Empty by default.
-    pub defined_vars: Vec<DefinedVar>,
-    /// Dual seeds (d segment), sparse `(constraint_nl_index, value)` pairs.
-    pub dual_init: Vec<(u32, f64)>,
-    /// Complementarity entries for the `r` segment. Maps a constraint index
-    /// to its complementarity info. Empty by default.
-    pub complementarity: Vec<(usize, Complementarity)>,
+    /// Dual seeds (d segment), at most one per constraint. Empty by default.
+    pub dual_init: Vec<(ConstraintId, f64)>,
+    /// Constraints that complement a variable. Empty by default.
+    ///
+    /// The bounds of the variable fix the constraint that goes with it:
+    ///
+    /// | Variable       | Constraint                                               |
+    /// | -------------- | -------------------------------------------------------- |
+    /// | `x >= l`       | `body >= rhs`                                            |
+    /// | `x <= u`       | `body <= rhs`                                            |
+    /// | `l <= x <= u`  | no bounds; `body >= 0` at `l`, `<= 0` at `u`, else `= 0` |
+    /// | free           | `body = rhs`                                             |
+    ///
+    /// Other pairs fail with [`IoError::InvalidNlOption`].
+    ///
+    /// [`IoError::InvalidNlOption`]: crate::IoError::InvalidNlOption
+    pub complementarity: Vec<(ConstraintId, VarId)>,
 }
 
 impl Default for WriteOptions {
@@ -62,9 +80,9 @@ impl Default for WriteOptions {
             comments: true,
             nonfinite_strings: false,
             aux_files: false,
+            share_expressions: true,
             functions: Vec::new(),
             suffixes: Vec::new(),
-            defined_vars: Vec::new(),
             dual_init: Vec::new(),
             complementarity: Vec::new(),
         }
@@ -92,72 +110,41 @@ impl WriteOptions {
 /// references via opcode `f<i> <n_args>` inside expression graphs.
 #[derive(Clone, Debug)]
 pub struct ImportedFunction {
+    /// Name without whitespace.
     pub name: String,
-    /// `0` -> no string arguments.
-    /// `1` -> string arguments allowed.
-    pub allow_string_args: u8,
-    /// `>= 0` -> exact arity.
-    /// `< 0` -> at least `-(n + 1)` arguments.
-    pub n_args: i32,
+    pub allow_string_args: bool,
+    pub n_args: ArgumentCount,
 }
 
-/// One `S` segment: suffix values attached to one of four entity kinds.
-#[derive(Clone, Debug)]
+/// How many arguments an [`ImportedFunction`] takes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ArgumentCount {
+    Exact(u32),
+    AtLeast(u32),
+}
+
+/// One `S` segment: a named suffix with its values. Each name may be used once
+/// per kind of target.
+#[derive(Clone, Debug, PartialEq)]
 pub struct SuffixData {
+    /// Name without whitespace.
     pub name: String,
-    pub kind: SuffixKind,
-    pub flavour: SuffixFlavour,
-    /// Sparse `(offset, value)` pairs. `offset` is the NL index of the
-    /// entity (0-based). Only nonzero values need to be listed.
-    pub values: Vec<(u32, f64)>,
+    pub values: SuffixValues,
 }
 
-/// Which kind of entity a suffix attaches to. Encoded as the low two bits of
-/// the suffix kind word (D. M. Gay, Table 14).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SuffixKind {
-    Variable = 0,
-    Constraint = 1,
-    Objective = 2,
-    Problem = 3,
+/// Values of a suffix, all integer or all real.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SuffixValues {
+    Int(SuffixTarget<i32>),
+    Real(SuffixTarget<f64>),
 }
 
-/// Whether suffix values are integer-valued (`Int`) or real-valued (`Real`).
-/// Sets the `4` bit of the suffix kind word.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SuffixFlavour {
-    Int,
-    Real,
-}
-
-/// One `V` segment: a defined variable holding a named common subexpression.
-#[derive(Clone, Debug)]
-pub struct DefinedVar {
-    /// The NL variable index this defined var occupies. Must be `>= n_var`
-    /// (real decision variables come first).
-    pub nl_index: u32,
-    /// Linear part `sum(coef_i * v_i)` (referencing other NL indices).
-    pub linear: Vec<(u32, f64)>,
-    /// Which constraint or objective this defined var is private to:
-    /// `0` -> shared (appears in V block at the top, before C/L/O),
-    /// `m+1` -> only in constraint `m`, `n_con + n_lcon + m` -> only in
-    /// objective `m`.
-    pub appearance: u32,
-    /// Polish-prefix expression text for the nonlinear part (e.g. `"o5\nv0\nn2\n"`).
-    /// `""` means a purely-linear defined var (the expression part collapses
-    /// to a single `n0` constant when emitted).
-    pub nonlinear_polish: String,
-}
-
-/// Complementarity declaration for a constraint (D. M. Gay, Table 17, line type 5:
-/// `5 k i` where `k` says which bounds on `v_{i-1}` are finite).
-#[derive(Copy, Clone, Debug)]
-pub struct Complementarity {
-    /// Bits: `1` = finite lower bound, `2` = finite upper bound, `3` = both.
-    pub k: u8,
-    /// 1-based variable index `i` (the constraint complements `v_{i-1}`).
-    /// The writer's `WriteOptions::complementarity` field carries the
-    /// constraint index in original (unpermuted) order and the `Complementarity`
-    /// here uses NL variable indices already.
-    pub i: u32,
+/// What the values of a suffix belong to.
+/// Entities that are not listed have the value 0, and each may be listed once.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SuffixTarget<T> {
+    Variables(Vec<(VarId, T)>),
+    Constraints(Vec<(ConstraintId, T)>),
+    Objective(T),
+    Problem(T),
 }

@@ -3,11 +3,13 @@ use std::borrow::Cow;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
+use crate::affine_split::{WeightedExpr, split_additive};
 use crate::arena::{
     ArenaAccess, Children, ConstructionResult, ExprArena, ExprId, ExprNode, UnaryOp, VarId,
 };
 use crate::coeff_accum::CoeffAccum;
 use crate::constant::ConstantValues;
+use crate::render::RenderLimit;
 
 const MAX_EAGER_COEFFICIENTS: usize = 32;
 const MAX_EAGER_NODES: usize = 64;
@@ -2343,63 +2345,21 @@ pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerm
     as_linear(arena, id, true)
 }
 
-/// A nonlinear residual summand: the existing arena node `id`, taken with a
-/// leading negation when `neg` is set. Carrying the sign as a flag lets
-/// [`split_linear`] run without a mutable arena.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct SignedExpr {
-    pub id: ExprId,
-    pub neg: bool,
-}
-
-// Classify additive regions once, rather than retrying extraction at every
-// prefix of a mixed sum.
-fn additive_affinity(
-    arena: &ExprArena,
-    root: ExprId,
-    constants: &ConstantValues,
-) -> FxHashMap<ExprId, bool> {
-    let mut affine = FxHashMap::default();
-    let mut pending = vec![(root, false)];
-    while let Some((id, finish)) = pending.pop() {
-        if affine.contains_key(&id) {
-            continue;
-        }
-        let value = match arena.get(id) {
-            ExprNode::Add(children) if finish => children.iter().all(|child| affine[child]),
-            ExprNode::Unary(UnaryOp::Neg, child) if finish => affine[child],
-            ExprNode::Add(children) => {
-                pending.push((id, true));
-                pending.extend(children.iter().rev().map(|&child| (child, false)));
-                continue;
-            }
-            ExprNode::Unary(UnaryOp::Neg, child) => {
-                pending.push((id, true));
-                pending.push((*child, false));
-                continue;
-            }
-            ExprNode::Const(_)
-            | ExprNode::Var(_)
-            | ExprNode::Param(_)
-            | ExprNode::Linear { .. } => true,
-            _ => as_linear_with(arena, id, true, constants).is_some(),
-        };
-        affine.insert(id, value);
-    }
-    affine
-}
-
 /// Split an expression into its linear part and a nonlinear residual. The
-/// returned `(LinearTerms, Vec<SignedExpr>)` satisfies
+/// returned `(LinearTerms, Vec<WeightedExpr>)` satisfies
 ///
 /// ```text
-/// value(id) == sum_i coef_i * var_i + constant + sum_j (-1)^neg_j value(id_j)
+/// value(id) == sum_i coef_i * var_i + constant + sum_j weight_j * value(id_j)
 /// ```
 ///
-/// The residual is empty when the whole expression is linear and otherwise
-/// lists the remaining nonlinear summands (each a pre-existing arena node,
-/// optionally negated). `LinearTerms` may have empty `coeffs` and
-/// `constant == 0.0` when the whole expression is purely nonlinear.
+/// The residual is empty when the whole expression is linear. Otherwise it
+/// lists each distinct nonlinear summand once, as an existing arena node
+/// weighted by its signed number of occurrences. Summands whose occurrences
+/// cancel are dropped. If a count has no exact `f64` value, the sum of finite
+/// affine terms overflows, or occurrences that can be undefined or infinite
+/// cancel, `id` itself is the only summand.
+/// `LinearTerms` may have empty `coeffs` and `constant == 0.0` when the whole
+/// expression is purely nonlinear.
 ///
 /// As with [`extract_linear`], call [`LinearTerms::into_owned`] before retaining
 /// the linear terms independently of `arena`.
@@ -2408,53 +2368,17 @@ fn additive_affinity(
 ///
 /// # Panics
 /// Panics if `id` or a reachable child is not a valid ID in `arena`.
-pub fn split_linear<'a>(arena: &'a ExprArena, id: ExprId) -> (LinearTerms<'a>, Vec<SignedExpr>) {
-    let constants = ConstantValues::default();
-    if let Some(lt) = linear_terms(arena, id, true, &constants, false) {
+pub fn split_linear(arena: &ExprArena, id: ExprId) -> (LinearTerms<'_>, Vec<WeightedExpr>) {
+    if let Some(lt) = as_linear(arena, id, true) {
         return (lt, Vec::new());
     }
-    // Non-additive nonlinear roots are already a single residual.
-    if !matches!(arena.get(id), ExprNode::Add(_) | ExprNode::Unary(UnaryOp::Neg, _)) {
-        arena.seal(id);
-        return (LinearTerms::borrowed(&[], 0.0), vec![SignedExpr { id, neg: false }]);
+    if matches!(arena.get(id), ExprNode::Add(_) | ExprNode::Unary(UnaryOp::Neg, _))
+        && let Some(split) = split_additive(arena, id)
+    {
+        return split;
     }
-    let mut lin = CoeffAccum::with_capacity(0);
-    let mut constant = 0.0;
-    let mut residual: Vec<SignedExpr> = Vec::new();
-    let affine = additive_affinity(arena, id, &constants);
-    let mut extracted = FxHashMap::default();
-    let mut sign_stack: smallvec::SmallVec<[(ExprId, f64); 8]> = smallvec![(id, 1.0)];
-    while let Some((cur, sign)) = sign_stack.pop() {
-        if affine[&cur] {
-            // Consume a maximal affine subtree as one term.
-            // Extraction's fold memoizes its shared descendants.
-            let terms = extracted
-                .entry(cur)
-                .or_insert_with(|| as_linear_with(arena, cur, true, &constants));
-            if let Some(t) = terms {
-                for &(v, c) in t.coeffs.iter() {
-                    lin.add(v, c * sign);
-                }
-                constant += t.constant * sign;
-                continue;
-            }
-        }
-        match arena.get(cur) {
-            ExprNode::Add(children) => {
-                for c in children.iter().copied() {
-                    sign_stack.push((c, sign));
-                }
-            }
-            ExprNode::Unary(UnaryOp::Neg, inner) => sign_stack.push((*inner, -sign)),
-            _ => {
-                arena.seal(cur);
-                residual.push(SignedExpr { id: cur, neg: sign < 0.0 });
-            }
-        }
-    }
-    let mut coeffs = lin.into_coeffs();
-    coeffs.retain(|(_, c)| *c != 0.0);
-    (LinearTerms { coeffs: Cow::Owned(coeffs), constant }, residual)
+    arena.seal(id);
+    (LinearTerms::borrowed(&[], 0.0), vec![WeightedExpr::once(id)])
 }
 
 /// Render the first nonlinear summand of `id` as a short infix string, resolving
@@ -2467,15 +2391,9 @@ pub fn describe_nonlinear_term(
     id: ExprId,
     resolve: &impl Fn(VarId) -> String,
 ) -> Option<String> {
-    use crate::render::{PREC_ADD, PREC_UNARY, render_node};
     let (_, residual) = split_linear(arena, id);
-    residual.first().map(|s| {
-        if s.neg {
-            format!("-{}", render_node(arena, s.id, resolve, PREC_UNARY))
-        } else {
-            render_node(arena, s.id, resolve, PREC_ADD)
-        }
-    })
+    let limit = RenderLimit::Characters(200);
+    residual.first().map(|&term| crate::render::render_term(arena, term, resolve, limit))
 }
 
 #[cfg(test)]
@@ -3191,7 +3109,7 @@ mod tests {
 
         let (split, residual) = split_linear(&arena, root);
         assert_eq!(terms_bits(&split), terms_bits(&terms));
-        assert_eq!(residual, Vec::<SignedExpr>::new());
+        assert_eq!(residual, Vec::<WeightedExpr>::new());
     }
 
     #[test]
@@ -3207,7 +3125,7 @@ mod tests {
         for (root, coefficient) in [(sum, 1.0), (negated, -1.0)] {
             let (terms, residual) = split_linear(&arena, root);
             assert_eq!(terms.coeffs.as_ref(), &[(VarId(1), coefficient)]);
-            assert_eq!(residual, Vec::<SignedExpr>::new());
+            assert_eq!(residual, Vec::<WeightedExpr>::new());
         }
     }
 
@@ -3322,7 +3240,7 @@ mod tests {
         let linear = arena.push(ExprNode::Linear { coeffs: vec![(VarId(0), 2.0)], constant: 1.0 });
         let (direct, residual) = split_linear(&arena, linear);
         assert!(matches!(direct.coeffs, Cow::Borrowed(_)));
-        assert_eq!(residual, Vec::<SignedExpr>::new());
+        assert_eq!(residual, Vec::<WeightedExpr>::new());
 
         let y = arena.push(ExprNode::Var(VarId(1)));
         let nonlinear = arena.push(ExprNode::Unary(UnaryOp::Sin, y));
@@ -3331,7 +3249,7 @@ mod tests {
         assert!(matches!(split.coeffs, Cow::Owned(_)));
         assert_eq!(split.coeffs.as_ref(), &[(VarId(0), 2.0)]);
         assert!((split.constant - 1.0).abs() < f64::EPSILON);
-        assert_eq!(residual, vec![SignedExpr { id: nonlinear, neg: false }]);
+        assert_eq!(residual, vec![WeightedExpr::once(nonlinear)]);
     }
 
     #[test]

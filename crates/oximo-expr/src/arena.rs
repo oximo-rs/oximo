@@ -1183,6 +1183,7 @@ impl ExprArena {
                 debug_assert!(v.is_finite());
                 accepted[p.index()] = v;
             }
+            self.constants.get_mut().forget_values();
         }
     }
 

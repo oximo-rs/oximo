@@ -102,6 +102,11 @@ impl<'a, W: Write> Writer<'a, W> {
         }
     }
 
+    /// Type of a bound in the `r` and `b` segments'.
+    pub(crate) fn bound_type(&mut self, kind: u8) -> io::Result<()> {
+        self.out.write_all(&[b'0' + kind])
+    }
+
     /// Bare double field (bound, RHS).
     pub(crate) fn dbl(&mut self, x: f64) -> Result<(), IoError> {
         match self.opts.format {
