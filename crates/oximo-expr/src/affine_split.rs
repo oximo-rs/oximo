@@ -173,9 +173,9 @@ impl Summand for AffineResidual {
 }
 
 /// Split nested sums and negations below `root`, publishing and returning each
-/// distinct nonlinear summand. Returns `None` if a count overflows, or if finite
-/// inputs add up to a nonfinite coefficient or constant, which the original
-/// grouping may avoid.
+/// distinct nonlinear summand. Returns `None` if a count has no exact `f64`
+/// value, or if finite inputs add up to a nonfinite coefficient or constant,
+/// which the original grouping may avoid.
 pub(crate) fn split_additive<T: Summand>(
     arena: &ExprArena,
     root: ExprId,
@@ -392,31 +392,40 @@ fn stream_additive<T: Summand>(split: &mut Split<'_, T>, root: ExprId) -> bool {
 }
 
 /// Propagate signed occurrence counts through a region with shared sums.
-/// Returns `None` if a count overflows.
+/// Returns `None` if a count overflows or that of a leaf has no exact `f64` value.
+/// Counts are integers because rounded ones may cancel and drop a term.
 fn accumulate_shared<T: Summand>(arena: &ExprArena, root: ExprId) -> Option<Split<'_, T>> {
     let mut split = Split::new(arena, 0);
-    let mut weights: FxHashMap<ExprId, CompensatedSum> = FxHashMap::default();
+    let mut counts: FxHashMap<ExprId, i128> = FxHashMap::default();
     let order = additive_order(arena, root);
-    weights.insert(root, CompensatedSum::new(1.0));
+    counts.insert(root, 1);
     for id in order.into_iter().rev() {
-        let weight = weights[&id].value();
-        if !weight.is_finite() {
-            return None;
-        }
+        let count = counts[&id];
         match arena.get(id) {
             ExprNode::Add(children) => {
                 for &child in children {
-                    weights.entry(child).or_default().add(weight);
+                    let total = counts.entry(child).or_default();
+                    *total = total.checked_add(count)?;
                 }
             }
             ExprNode::Unary(UnaryOp::Neg, child) => {
-                weights.entry(*child).or_default().add(-weight);
+                let total = counts.entry(*child).or_default();
+                *total = total.checked_sub(count)?;
             }
-            _ => split.leaf(id, weight),
+            _ => split.leaf(id, exact_f64(count)?),
         }
     }
 
     Some(split)
+}
+
+/// `count` as an `f64`, or `None` if it would be rounded.
+#[expect(clippy::cast_precision_loss, reason = "the significant bits fit the mantissa")]
+fn exact_f64(count: i128) -> Option<f64> {
+    let magnitude = count.unsigned_abs();
+    let insignificant = magnitude.leading_zeros() + magnitude.trailing_zeros();
+
+    (insignificant >= u128::BITS - f64::MANTISSA_DIGITS).then_some(count as f64)
 }
 
 /// The nodes of an additive region, children before parents.
@@ -942,6 +951,83 @@ mod tests {
         let (linear, residual) = crate::split_linear(&arena, root);
         assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
         assert_eq!(residual, [WeightedExpr::once(root)]);
+    }
+
+    #[test]
+    fn counts_beyond_the_f64_integers_keep_single_occurrences() {
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        let cosine = arena.push(ExprNode::Unary(UnaryOp::Cos, y));
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, sine));
+        let mixed = arena.push(ExprNode::Add(smallvec![negated, cosine]));
+
+        let point = [1.0, 2.0];
+        for (term, exact) in [(negated, true), (mixed, false)] {
+            let [many, opposite] = [term, sine].map(|mut id| {
+                for _ in 0..53 {
+                    id = arena.push(ExprNode::Add(smallvec![id, id]));
+                }
+                id
+            });
+            let cancelled = arena.push(ExprNode::Add(smallvec![many, opposite]));
+            let root = arena.push(ExprNode::Add(smallvec![cancelled, term]));
+
+            let expected = if exact {
+                WeightedExpr::new(sine, -1.0).unwrap()
+            } else {
+                WeightedExpr::once(root)
+            };
+            let (linear, residual) = split_affine(&arena, root);
+            assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+            assert_eq!(residual, [AffineResidual::Full(expected)]);
+
+            let (linear, residual) = crate::split_linear(&arena, root);
+            assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+            assert_eq!(residual, [expected]);
+
+            let value = |id| evaluate(&arena, id, &&point[..]).unwrap();
+            assert_eq!(expected.weight() * value(expected.id()), value(root));
+        }
+    }
+
+    #[test]
+    fn rounded_counts_do_not_cancel_affine_terms() {
+        const COUNT: f64 = 9_007_199_254_740_992.0;
+
+        let mut arena = ExprArena::new();
+        let [x, y] = [0, 1].map(|variable| arena.var(VarId(variable)));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, y));
+        let opposite = arena.linear(vec![(VarId(0), COUNT)], 0.0);
+        let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, x));
+        let mut many = negated;
+        for _ in 0..53 {
+            many = arena.push(ExprNode::Add(smallvec![many, many]));
+        }
+
+        let cancelled = arena.push(ExprNode::Add(smallvec![many, opposite]));
+        let root = arena.push(ExprNode::Add(smallvec![cancelled, negated, sine]));
+        assert_eq!(evaluate(&arena, root, &&[1.0, 0.0][..]).unwrap(), -1.0);
+        assert_eq!(split_affine(&arena, root).1, [AffineResidual::Full(WeightedExpr::once(root))]);
+        assert_eq!(crate::split_linear(&arena, root).1, [WeightedExpr::once(root)]);
+    }
+
+    #[test]
+    fn only_exact_counts_become_weights() {
+        let limit = 1_i128 << f64::MANTISSA_DIGITS;
+        for (count, weight) in [
+            (0, Some(0.0)),
+            (-3, Some(-3.0)),
+            (limit - 1, Some(9_007_199_254_740_991.0)),
+            (limit, Some(9_007_199_254_740_992.0)),
+            (limit + 1, None),
+            (-limit - 1, None),
+            (limit + 2, Some(9_007_199_254_740_994.0)),
+            (i128::MAX, None),
+            (i128::MIN, Some(-(2.0_f64.powi(127)))),
+        ] {
+            assert_eq!(exact_f64(count), weight, "{count}");
+        }
     }
 
     #[test]

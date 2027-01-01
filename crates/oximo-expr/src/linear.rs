@@ -2355,8 +2355,8 @@ pub fn extract_linear<'a>(arena: &'a ExprArena, id: ExprId) -> Option<LinearTerm
 /// The residual is empty when the whole expression is linear. Otherwise it
 /// lists each distinct nonlinear summand once, as an existing arena node
 /// weighted by its signed number of occurrences. Summands whose occurrences
-/// cancel are dropped. If a count or the sum of finite affine terms overflows,
-/// `id` itself is the only summand.
+/// cancel are dropped. If a count has no exact `f64` value or the sum of finite
+/// affine terms overflows, `id` itself is the only summand.
 /// `LinearTerms` may have empty `coeffs` and `constant == 0.0` when the whole
 /// expression is purely nonlinear.
 ///
