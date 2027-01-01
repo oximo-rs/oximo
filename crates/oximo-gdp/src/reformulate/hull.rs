@@ -103,6 +103,13 @@ impl PlanningArena {
             return Err(GdpError::NumericOverflow);
         }
 
+        if matches!(self.get(root), ExprNode::Add(_) | ExprNode::Unary(oximo_expr::UnaryOp::Neg, _))
+            && matches!(residual[..], [AffineResidual::Full(term)] if term.id() == root)
+            && extract_linear(self, root).is_some()
+        {
+            return Err(GdpError::NumericOverflow);
+        }
+
         let mut parts = Vec::with_capacity(residual.len());
         for residual in residual {
             let mut term = residual.source();
@@ -3849,5 +3856,12 @@ mod tests {
             let mut arena = PlanningArena::new(&source, None).unwrap();
             assert!(matches!(arena.split_source(root), Err(GdpError::NumericOverflow)));
         }
+
+        let mut root = source.var(VarId(0));
+        for _ in 0..1024 {
+            root = source.push(ExprNode::Add([root, root].into_iter().collect()));
+        }
+        let mut arena = PlanningArena::new(&source, None).unwrap();
+        assert!(matches!(arena.split_source(root), Err(GdpError::NumericOverflow)));
     }
 }

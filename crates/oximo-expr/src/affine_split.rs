@@ -128,11 +128,15 @@ pub fn split_affine(arena: &ExprArena, root: ExprId) -> (LinearTerms<'_>, Vec<Af
         return split;
     }
 
-    if let Some(terms) = extract_linear(arena, root) {
+    if let Some(terms) = extract_linear(arena, root).filter(is_finite) {
         return (terms, Vec::new());
     }
     arena.seal(root);
     (LinearTerms::borrowed(&[], 0.0), vec![AffineResidual::Full(WeightedExpr::once(root))])
+}
+
+fn is_finite(terms: &LinearTerms<'_>) -> bool {
+    terms.constant.is_finite() && terms.coeffs.iter().all(|(_, c)| c.is_finite())
 }
 
 /// What a split returns for each nonlinear summand.
@@ -199,8 +203,7 @@ pub(crate) fn split_additive<T: Summand>(
     }
 
     let linear = LinearTerms::owned(split.coefficients.finish(), split.constant.value());
-    let finite = linear.constant.is_finite() && linear.coeffs.iter().all(|(_, c)| c.is_finite());
-    if !finite && finite_inputs(arena, &[root], true) {
+    if !is_finite(&linear) && finite_inputs(arena, &[root], true) {
         return None;
     }
 
@@ -989,6 +992,31 @@ mod tests {
         let (linear, residual) = crate::split_linear(&arena, root);
         assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
         assert_eq!(residual, [WeightedExpr::once(root)]);
+    }
+
+    #[test]
+    fn overflowing_affine_roots_are_kept_whole() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let largest = arena.constant(f64::MAX);
+        let mut doubled = x;
+        for _ in 0..1023 {
+            doubled = arena.push(ExprNode::Add(smallvec![doubled, doubled]));
+        }
+        let (linear, residual) = split_affine(&arena, doubled);
+        assert_eq!(residual, []);
+        assert_eq!(linear.coeffs.as_ref(), [(VarId(0), 2.0_f64.powi(1023))]);
+
+        for (term, value) in [(doubled, 0.0), (largest, f64::INFINITY)] {
+            let root = arena.push(ExprNode::Add(smallvec![term, term]));
+            let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, root));
+            for (root, value) in [(root, value), (negated, -value)] {
+                assert_eq!(evaluate(&arena, root, &&[0.0][..]).unwrap(), value);
+                let (linear, residual) = split_affine(&arena, root);
+                assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+                assert_eq!(residual, [AffineResidual::Full(WeightedExpr::once(root))]);
+            }
+        }
     }
 
     #[test]
