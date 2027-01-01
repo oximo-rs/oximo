@@ -354,8 +354,9 @@ impl<'w, W: Write> Output<'w, W> {
                 pending.push(Task::Children { list, first: true });
             }
             ExprNode::Unary(UnaryOp::Neg, child) => {
-                self.join("-")?;
-                pending.push(Task::Node(*child, PREC_UNARY));
+                if self.text("-")? {
+                    pending.push(Task::Node(*child, PREC_UNARY));
+                }
             }
             ExprNode::Pow(base, exponent) => {
                 push_pair(pending, [(*base, PREC_ATOM), (*exponent, PREC_UNARY)], "^");
@@ -750,6 +751,31 @@ mod tests {
 
         let smallest = arena.push(ExprNode::Min((0..100_000).map(|_| sum).collect()));
         assert_eq!(write(&arena, smallest, 10), "min(x + y, ...)");
+    }
+
+    #[test]
+    fn limit_cuts_nested_negations() {
+        let mut arena = ExprArena::new();
+        let x = arena.push(ExprNode::Var(VarId(0)));
+        let mut sine_of_negations = |count| {
+            let mut id = x;
+            for _ in 0..count {
+                id = arena.push(ExprNode::Unary(UnaryOp::Neg, id));
+            }
+
+            arena.push(ExprNode::Unary(UnaryOp::Sin, id))
+        };
+        let [short, long] = [3, 10_000].map(&mut sine_of_negations);
+
+        assert_eq!(write(&arena, long, 20), format!("sin({}...)", "-".repeat(16)));
+        for (limit, expected) in
+            [(4, "sin(...)"), (6, "sin(--...)"), (7, "sin(---...)"), (8, "sin(---x)")]
+        {
+            assert_eq!(write(&arena, short, limit), expected, "limit {limit}");
+        }
+
+        let text = render_expr(&arena, long, &names, RenderLimit::Unlimited);
+        assert_eq!(text, format!("sin({}x)", "-".repeat(10_000)));
     }
 
     #[test]
