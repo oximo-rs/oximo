@@ -212,6 +212,45 @@ fn f_segment_hook() {
     assert!(s.contains("\n 0 3 0 1\n"), "header n_funcs == 3: {s}");
 }
 
+#[cfg(unix)]
+#[test]
+fn replaced_files_keep_their_permissions() {
+    use std::fs::{File, Permissions, set_permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let m = simple_lp();
+    let dir = TempDir::new().expect("tempdir");
+    let stub = dir.path().join("model");
+    let export = || {
+        write_nl_files(&m, &stub, &WriteOptions { aux_files: true, ..WriteOptions::ascii() })
+            .expect("files");
+    };
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    };
+    let files = ["nl", "row", "col"].map(|extension| stub.with_extension(extension));
+
+    export();
+    let default = dir.path().join("default");
+    File::create(&default).expect("create");
+    for file in &files {
+        assert_eq!(mode(file), mode(&default), "{}", file.display());
+    }
+
+    for existing in [0o600, 0o640, 0o666] {
+        for file in &files {
+            std::fs::write(file, "old").expect("write");
+            set_permissions(file, Permissions::from_mode(existing)).expect("permissions");
+        }
+
+        export();
+        for file in &files {
+            assert_eq!(mode(file), existing, "{}", file.display());
+            assert_ne!(std::fs::read(file).expect("read"), b"old", "{}", file.display());
+        }
+    }
+}
+
 #[test]
 fn failed_exports_keep_the_existing_file() {
     let dir = TempDir::new().expect("tempdir");

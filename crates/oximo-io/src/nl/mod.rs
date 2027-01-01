@@ -48,7 +48,7 @@ pub use options::{
 pub use reader::{read_nl, read_nl_file};
 
 use oximo_core::ModelCore;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -201,18 +201,57 @@ pub fn write_nl_files(model: &ModelCore, stub: &Path, opts: &WriteOptions) -> Re
 }
 
 /// Write `path` through a temporary file next to it, which replaces it once it
-/// is complete.
+/// is complete. Only the owner can open the temporary file of an existing
+/// `path`, until it is complete and takes over the permissions of `path`.
 fn write_file<T>(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<T, IoError>,
 ) -> Result<T, IoError> {
-    let (temporary, file) = TemporaryFile::create(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    let replaced = match std::fs::metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    if replaced.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+
+    let (temporary, file) = TemporaryFile::create(path, &options)?;
     let mut f = BufWriter::new(file);
     let value = write(&mut f)?;
-    f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+    let file = f.into_inner().map_err(std::io::IntoInnerError::into_error)?;
+    #[cfg(unix)]
+    if let Some(replaced) = &replaced {
+        copy_permissions(replaced, &file)?;
+    }
+
+    drop(file);
     std::fs::rename(&temporary.0, path)?;
 
     Ok(value)
+}
+
+/// Give `file` the permission bits, owner and group in `replaced`.
+#[cfg(unix)]
+fn copy_permissions(replaced: &std::fs::Metadata, file: &File) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+
+    let created = file.metadata()?;
+    let mut mode = replaced.mode() & 0o777;
+    if created.gid() != replaced.gid() && fchown(file, None, Some(replaced.gid())).is_err() {
+        mode &= 0o707;
+    }
+
+    file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    if created.uid() != replaced.uid() {
+        let _ = fchown(file, Some(replaced.uid()), None);
+    }
+
+    Ok(())
 }
 
 /// Deletes its file when dropped, unless the file has been renamed.
@@ -220,7 +259,7 @@ struct TemporaryFile(PathBuf);
 
 impl TemporaryFile {
     /// Create a file next to `path` that no other export uses.
-    fn create(path: &Path) -> std::io::Result<(Self, File)> {
+    fn create(path: &Path, options: &OpenOptions) -> std::io::Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let mut name = path.as_os_str().to_owned();
@@ -229,7 +268,7 @@ impl TemporaryFile {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            match File::create_new(&name) {
+            match options.open(&name) {
                 Ok(file) => return Ok((Self(name.into()), file)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -267,4 +306,25 @@ fn write_aux_files(model: &ModelCore, stub: &Path, perm: &Permutation) -> Result
         }
         Ok(())
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unfinished_replacements_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.nl");
+        let mode = |file: &File| file.metadata().unwrap().permissions().mode() & 0o777;
+        let export = || write_file(&path, |f| Ok(mode(f.get_ref()))).unwrap();
+
+        let default = mode(&File::create(dir.path().join("default")).unwrap());
+        assert_eq!(export(), default);
+        for existing in [0o600, 0o644, 0o666] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(existing)).unwrap();
+            assert_eq!(export(), 0o600, "{existing:o}");
+        }
+    }
 }
