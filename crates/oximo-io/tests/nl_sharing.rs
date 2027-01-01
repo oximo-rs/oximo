@@ -467,6 +467,76 @@ fn overflowing_sums_stay_linear_in_size() {
 }
 
 #[test]
+fn definitions_precede_uses_in_overflowing_affine_nodes() {
+    for node in ["duplicates", "product", "negated product"] {
+        for rows in [true, false] {
+            let m = Model::untyped("overflow");
+            variable!(m, x);
+            variable!(m, y[i in 0..5]);
+            let wide = (0..5).map(|i| 1.0 * y[i]).reduce(|a, b| a + b).unwrap().into_dynamic();
+            let (variable, sum) = (x.var_id().unwrap(), wide.id());
+            let overflowing = raw(&x.as_dynamic(), |arena, _| {
+                if node == "duplicates" {
+                    let coeffs = vec![(variable, 1e308); 2];
+                    let linear = arena.push(ExprNode::Linear { coeffs, constant: 0.0 });
+                    return arena.push(ExprNode::Add([linear, sum].into_iter().collect()));
+                }
+
+                let [large, exponent] = [1e200, -690.0].map(|value| arena.constant(value));
+                let small = arena.push(ExprNode::Unary(UnaryOp::Exp, exponent));
+                let factor = arena.push(ExprNode::Mul([large, small, large].into_iter().collect()));
+                let product = arena.push(ExprNode::Mul([factor, sum].into_iter().collect()));
+                if node == "product" {
+                    return product;
+                }
+
+                arena.push(ExprNode::Unary(UnaryOp::Neg, product))
+            });
+
+            let sine = overflowing.sin();
+            let uses = wide.sin() + wide.cos();
+            if rows {
+                constraint!(m, row, sine <= 1.0);
+                objective!(m, Min, uses);
+            } else {
+                objective!(m, Min, sine.clone() * sine + uses);
+            }
+
+            let nl = lean(&m);
+            assert_eq!(segments(&nl, 'V').len(), if rows { 1 } else { 2 }, "{nl}");
+            assert_definitions(&nl);
+            if node != "duplicates" {
+                assert_roundtrip(&m, &[vec![0.0, 1e-100, 0.0, 2e-100, 0.0, -1e-100]]);
+            }
+        }
+    }
+}
+
+#[test]
+fn overflowing_affine_nodes_widen_the_owner_of_their_operands() {
+    let m = Model::untyped("owners");
+    variable!(m, y[i in 0..5]);
+    let wide = (0..5).map(|i| 1.0 * y[i]).reduce(|a, b| a + b).unwrap().into_dynamic();
+    let sum = wide.id();
+    let mut negated = None;
+    let minimum = raw(&y[0].as_dynamic(), |arena, _| {
+        let [large, exponent] = [1e200, -690.0].map(|value| arena.constant(value));
+        let small = arena.push(ExprNode::Unary(UnaryOp::Exp, exponent));
+        let factor = arena.push(ExprNode::Mul([large, small, large].into_iter().collect()));
+        let product = arena.push(ExprNode::Mul([factor, sum].into_iter().collect()));
+        let opposite = arena.push(ExprNode::Unary(UnaryOp::Neg, product));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, product));
+        negated = Some(opposite);
+        arena.push(ExprNode::Min([opposite, sine].into_iter().collect()))
+    });
+    let negated = Expr::<oximo_expr::Dynamic>::new(negated.unwrap(), y[0].arena());
+    constraint!(m, row, minimum + wide.sin() + wide.cos() <= 1.0);
+    objective!(m, Min, negated.sin());
+
+    assert_roundtrip(&m, &[vec![1e-100, 0.0, 2e-100, 0.0, -1e-100]]);
+}
+
+#[test]
 fn every_bound_type_is_read_back() {
     let m = Model::untyped("bounds");
     variable!(m, free);

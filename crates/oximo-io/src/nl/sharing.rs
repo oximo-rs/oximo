@@ -4,7 +4,9 @@
 //! Nodes are identified by [`ExprId`] alone and never compared by hash or
 //! structure, so two different expressions can never be merged.
 
-use oximo_expr::{AffineResidual, ExprArena, ExprId, ExprNode, UnaryOp, VarId, extract_linear};
+use oximo_expr::{
+    AffineResidual, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId, extract_linear,
+};
 use rustc_hash::FxHashMap;
 
 use super::analyze::Analysis;
@@ -199,9 +201,65 @@ impl Sharing {
         }
     }
 
-    /// Record one written use of `id`, returning whether it is now shared.
-    /// Affine nodes enter `order` here, because only maximal ones are written.
+    /// Record one written use of `id`, returning whether a node is now shared.
     fn count_use(&mut self, arena: &ExprArena, id: ExprId, order: &mut Vec<ExprId>) -> bool {
+        let any_shared = self.expand_overflowing(arena, id, order);
+
+        self.count(arena, id, order) || any_shared
+    }
+
+    /// Turn `root` into a tree if it is affine but has no finite terms, and
+    /// likewise the nodes that its operators then use.
+    /// Returns whether one of these is now shared.
+    fn expand_overflowing(
+        &mut self,
+        arena: &ExprArena,
+        root: ExprId,
+        order: &mut Vec<ExprId>,
+    ) -> bool {
+        if !self.overflows(arena, root) {
+            return false;
+        }
+
+        let mut any_shared = false;
+        let mut pending = vec![(root, false)];
+        while let Some((id, finish)) = pending.pop() {
+            if finish {
+                for_each_child(arena.get(id), |child| {
+                    any_shared |= self.count(arena, child, order);
+                });
+                order.push(id);
+            } else if self.overflows(arena, id) {
+                let flags = &mut self.flags[id.index()];
+                *flags = (*flags & !CLASS) | Class::Tree as u8;
+                self.numbers[id.index()] = f64::INFINITY;
+                pending.push((id, true));
+                for_each_child(arena.get(id), |child| pending.push((child, false)));
+            }
+        }
+
+        any_shared
+    }
+
+    /// Whether an affine node is written with its operators, and a child could
+    /// be defined.
+    fn overflows(&self, arena: &ExprArena, id: ExprId) -> bool {
+        // Nodes in use have been checked.
+        if self.class(id) != Class::Affine || self.flags[id.index()] & USED != 0 {
+            return false;
+        }
+
+        let mut definable = false;
+        for_each_child(arena.get(id), |child| {
+            definable |= self.class(child) != Class::Constant
+                && !matches!(arena.get(child), ExprNode::Var(_));
+        });
+
+        definable && finite_terms(arena, id).is_none()
+    }
+
+    /// Count one use of `id`, returning whether it is now shared.
+    fn count(&mut self, arena: &ExprArena, id: ExprId, order: &mut Vec<ExprId>) -> bool {
         let class = self.class(id);
         let countable = match class {
             Class::Tree => !self.is_monomial(arena, arena.get(id)),
@@ -274,10 +332,15 @@ impl Sharing {
     /// The class of a node whose children are classified, and its number.
     fn class_of(&self, arena: &ExprArena, node: &ExprNode) -> (Class, f64) {
         let affine = |coeffs: &[(VarId, f64)], constant: f64| {
-            let parts = coeffs.iter().map(|&(_, c)| c).chain([constant]);
-            let class = if coeffs.is_empty() { Class::Constant } else { Class::Affine };
-            let bound = parts.map(magnitude).fold(0.0, f64::max);
-            (class, if class == Class::Constant { constant } else { bound })
+            if coeffs.is_empty() {
+                return (Class::Constant, constant);
+            }
+
+            let unique = coeffs.windows(2).all(|pair| pair[0].0.index() < pair[1].0.index());
+            let coefficients = coeffs.iter().map(|&(_, c)| magnitude(c));
+            let bound =
+                if unique { coefficients.fold(0.0, f64::max) } else { coefficients.sum::<f64>() };
+            (Class::Affine, bound.max(magnitude(constant)))
         };
         match node {
             ExprNode::Const(value) => return (Class::Constant, *value),
@@ -413,13 +476,17 @@ fn magnitude(x: f64) -> f64 {
     if x.is_nan() { f64::INFINITY } else { x.abs() }
 }
 
+/// The affine terms of `id`, if they can be written as numbers.
+pub(super) fn finite_terms(arena: &ExprArena, id: ExprId) -> Option<LinearTerms<'_>> {
+    extract_linear(arena, id).filter(|terms| {
+        terms.constant.is_finite() && terms.coeffs.iter().all(|(_, c)| c.is_finite())
+    })
+}
+
 /// Whether the affine expression `id` is worth its own definition.
 fn is_wide(arena: &ExprArena, id: ExprId) -> bool {
-    extract_linear(arena, id).is_some_and(|terms| {
-        terms.constant.is_finite()
-            && terms.coeffs.iter().all(|(_, c)| c.is_finite())
-            && terms.coeffs.iter().filter(|(_, c)| *c != 0.0).count() > INLINE_TERMS
-    })
+    finite_terms(arena, id)
+        .is_some_and(|terms| terms.coeffs.iter().filter(|(_, c)| *c != 0.0).count() > INLINE_TERMS)
 }
 
 fn is_zeroth_power(arena: &ExprArena, node: &ExprNode) -> bool {

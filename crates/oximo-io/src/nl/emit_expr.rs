@@ -27,10 +27,9 @@ use std::io::Write;
 
 use oximo_expr::{
     AffineResidual, BinaryOp, ExprArena, ExprId, ExprNode, LinearTerms, UnaryOp, VarId,
-    extract_linear,
 };
 
-use super::sharing::{Class, Sharing};
+use super::sharing::{Class, Sharing, finite_terms};
 use super::writer::Writer;
 use crate::error::IoError;
 
@@ -62,7 +61,7 @@ impl<'a, 's> Emitter<'a, 's> {
         if let Some(index) = self.linear.iter().position(|(root, _)| *root == id) {
             return Some(&self.linear[index].1);
         }
-        let terms = extract_linear(self.arena, id)?;
+        let terms = finite_terms(self.arena, id)?;
         if self.linear.len() == 8 {
             self.linear.remove(0);
         }
@@ -189,8 +188,6 @@ impl<'a, 's> Emitter<'a, 's> {
                     | ExprNode::Unary(UnaryOp::Neg, _)
             ) && matches!(self.sharing.class(id), Class::Affine | Class::Unseen)
                 && let Some(terms) = self.extract(id)
-                && terms.constant.is_finite()
-                && terms.coeffs.iter().all(|(_, coefficient)| coefficient.is_finite())
             {
                 emit_linear_inline(w, var_index, &terms.coeffs, terms.constant)?;
                 continue;
