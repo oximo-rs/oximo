@@ -866,7 +866,7 @@ fn as_poly(arena: &(impl ArenaAccess + ?Sized), mut id: ExprId) -> Option<Poly> 
         && (!sum_magnitude.get().is_finite()
             || !value.constant.is_finite()
             || value.coefficients().any(|c| !c.is_finite()))
-        && crate::fold::finite_inputs(arena, id, true)
+        && crate::fold::finite_inputs(arena, &[id], true)
     {
         value = crate::fold::fold(
             arena,

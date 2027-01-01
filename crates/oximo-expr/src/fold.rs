@@ -21,13 +21,13 @@ pub(crate) fn record_sum_magnitude(bound: &std::cell::Cell<f64>, contribution: f
     }
 }
 
-/// Rare-path check before retrying a non-finite regrouped result.
+/// Rare-path check whether all numbers in `roots` are finite.
 pub(crate) fn finite_inputs(
     arena: &(impl ArenaAccess + ?Sized),
-    root: ExprId,
+    roots: &[ExprId],
     resolve_params: bool,
 ) -> bool {
-    validate_numeric_inputs(arena, root, resolve_params).is_ok()
+    validate_numeric_inputs(arena, roots, resolve_params).is_ok()
 }
 
 pub(crate) enum NumericInputError {
@@ -37,11 +37,11 @@ pub(crate) enum NumericInputError {
 
 pub(crate) fn validate_numeric_inputs(
     arena: &(impl ArenaAccess + ?Sized),
-    root: ExprId,
+    roots: &[ExprId],
     resolve_params: bool,
 ) -> Result<(), NumericInputError> {
     let mut seen = FxHashSet::default();
-    let mut stack = SmallVec::<[ExprId; 16]>::from_slice(&[root]);
+    let mut stack = SmallVec::<[ExprId; 16]>::from_slice(roots);
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
             continue;

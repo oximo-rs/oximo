@@ -174,8 +174,9 @@ impl Summand for AffineResidual {
 
 /// Split nested sums and negations below `root`, publishing and returning each
 /// distinct nonlinear summand. Returns `None` if a count has no exact `f64`
-/// value, or if finite inputs add up to a nonfinite coefficient or constant,
-/// which the original grouping may avoid.
+/// value, if occurrences with nonfinite inputs cancel, or if finite inputs add
+/// up to a nonfinite coefficient or constant, which the original grouping may
+/// avoid.
 pub(crate) fn split_additive<T: Summand>(
     arena: &ExprArena,
     root: ExprId,
@@ -185,15 +186,21 @@ pub(crate) fn split_additive<T: Summand>(
         _ => 0,
     };
     let mut split = Split::new(arena, capacity);
-    if stream_additive(&mut split, root) {
-        merge_occurrences(&mut split.residual);
+    let cancelled = if stream_additive(&mut split, root) {
+        merge_occurrences(&mut split.residual)
     } else {
-        split = accumulate_shared(arena, root)?;
+        let cancelled;
+        (split, cancelled) = accumulate_shared(arena, root)?;
+        cancelled
+    };
+
+    if !cancelled.is_empty() && !finite_inputs(arena, &cancelled, true) {
+        return None;
     }
 
     let linear = LinearTerms::owned(split.coefficients.finish(), split.constant.value());
     let finite = linear.constant.is_finite() && linear.coeffs.iter().all(|(_, c)| c.is_finite());
-    if !finite && finite_inputs(arena, root, true) {
+    if !finite && finite_inputs(arena, &[root], true) {
         return None;
     }
 
@@ -217,10 +224,11 @@ fn variable_sum(arena: &ExprArena, children: &[ExprId]) -> Option<LinearTerms<'s
 }
 
 /// Add up the weights of repeated nodes, keeping the last position of each, and
-/// drop those that cancel.
-fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) {
+/// drop those that cancel. Returns the nodes that occur with both signs.
+fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) -> Vec<ExprId> {
+    let mut cancelled = Vec::new();
     let mut ids = residual.iter_mut().map(|summand| summand.term().id.index());
-    let Some(mut previous) = ids.next() else { return };
+    let Some(mut previous) = ids.next() else { return cancelled };
     let (mut rising, mut falling) = (true, true);
     for id in ids {
         rising &= previous < id;
@@ -229,7 +237,7 @@ fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) {
     }
 
     if rising || falling {
-        return;
+        return cancelled;
     }
 
     let mut position = FxHashMap::default();
@@ -241,7 +249,11 @@ fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) {
             kept -= 1;
             residual[kept] = residual[index];
         } else {
-            residual[last].term().weight += weight;
+            let total = &mut residual[last].term().weight;
+            if *total * weight < 0.0 {
+                cancelled.push(id);
+            }
+            *total += weight;
         }
     }
 
@@ -250,6 +262,8 @@ fn merge_occurrences<T: Summand>(residual: &mut Vec<T>) {
         let weight = summand.term().weight;
         weight.is_finite() && weight != 0.0
     });
+
+    cancelled
 }
 
 /// Terms collected from the leaves of an additive region.
@@ -391,32 +405,56 @@ fn stream_additive<T: Summand>(split: &mut Split<'_, T>, root: ExprId) -> bool {
     true
 }
 
-/// Propagate signed occurrence counts through a region with shared sums.
-/// Returns `None` if a count overflows or that of a leaf has no exact `f64` value.
-/// Counts are integers because rounded ones may cancel and drop a term.
-fn accumulate_shared<T: Summand>(arena: &ExprArena, root: ExprId) -> Option<Split<'_, T>> {
+/// Signed occurrences of a node.
+#[derive(Copy, Clone, Default)]
+struct Occurrences {
+    count: i128,
+    cancels: bool,
+}
+
+impl Occurrences {
+    /// Add the occurrences of a parent, or return `None` if the count overflows.
+    fn add(&mut self, count: i128, cancels: bool) -> Option<()> {
+        self.cancels |= cancels || self.count.signum() * count.signum() < 0;
+        self.count = self.count.checked_add(count)?;
+
+        Some(())
+    }
+}
+
+/// Propagate occurrences through a region with shared sums. Also returns the
+/// leaves that occur with both signs. Returns `None` if a count overflows or
+/// that of a leaf has no exact `f64` value.
+fn accumulate_shared<T: Summand>(
+    arena: &ExprArena,
+    root: ExprId,
+) -> Option<(Split<'_, T>, Vec<ExprId>)> {
     let mut split = Split::new(arena, 0);
-    let mut counts: FxHashMap<ExprId, i128> = FxHashMap::default();
+    let mut cancelled = Vec::new();
+    let mut occurrences: FxHashMap<ExprId, Occurrences> = FxHashMap::default();
     let order = additive_order(arena, root);
-    counts.insert(root, 1);
+    occurrences.insert(root, Occurrences { count: 1, cancels: false });
     for id in order.into_iter().rev() {
-        let count = counts[&id];
+        let Occurrences { count, cancels } = occurrences[&id];
         match arena.get(id) {
             ExprNode::Add(children) => {
                 for &child in children {
-                    let total = counts.entry(child).or_default();
-                    *total = total.checked_add(count)?;
+                    occurrences.entry(child).or_default().add(count, cancels)?;
                 }
             }
             ExprNode::Unary(UnaryOp::Neg, child) => {
-                let total = counts.entry(*child).or_default();
-                *total = total.checked_sub(count)?;
+                occurrences.entry(*child).or_default().add(count.checked_neg()?, cancels)?;
             }
-            _ => split.leaf(id, exact_f64(count)?),
+            _ => {
+                if cancels {
+                    cancelled.push(id);
+                }
+                split.leaf(id, exact_f64(count)?);
+            }
         }
     }
 
-    Some(split)
+    Some((split, cancelled))
 }
 
 /// `count` as an `f64`, or `None` if it would be rounded.
@@ -1071,6 +1109,51 @@ mod tests {
                     assert!((split / source - 1.0).abs() < 1e-12, "{split} != {source}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn summands_with_nonfinite_inputs_do_not_cancel() {
+        let mut arena = ExprArena::new();
+        let x = arena.var(VarId(0));
+        let sine = arena.push(ExprNode::Unary(UnaryOp::Sin, x));
+        let infinity = arena.constant(f64::INFINITY);
+        let undefined = arena.push(ExprNode::Div(infinity, infinity));
+        let maximum = arena.push(ExprNode::Max(smallvec![x, infinity]));
+        let product = arena.push(ExprNode::Mul(smallvec![infinity, sine]));
+
+        let mut roots = Vec::new();
+        for term in [undefined, maximum, product, infinity] {
+            for inner in [term, arena.push(ExprNode::Add(smallvec![term, sine]))] {
+                let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, inner));
+                for children in [
+                    smallvec![inner, negated],
+                    smallvec![inner, inner, negated],
+                    smallvec![negated, inner, negated],
+                ] {
+                    let root = arena.push(ExprNode::Add(children));
+                    roots.extend([root, arena.push(ExprNode::Unary(UnaryOp::Neg, root))]);
+                }
+            }
+            for root in roots.drain(..) {
+                assert!(evaluate(&arena, root, &&[1.0][..]).unwrap().is_nan());
+                let (linear, residual) = split_affine(&arena, root);
+                let affine = (linear, residual.into_iter().map(AffineResidual::source).collect());
+                for (linear, residual) in [affine, crate::split_linear(&arena, root)] {
+                    if !linear.constant.is_nan() {
+                        assert_eq!((linear.coeffs.len(), linear.constant), (0, 0.0));
+                        assert_eq!(residual, [WeightedExpr::once(root)]);
+                    }
+                }
+            }
+        }
+
+        for inner in [sine, arena.push(ExprNode::Add(smallvec![sine, x]))] {
+            let negated = arena.push(ExprNode::Unary(UnaryOp::Neg, inner));
+            let root = arena.push(ExprNode::Add(smallvec![inner, negated, maximum]));
+            let expected = WeightedExpr::once(maximum);
+            assert_eq!(split_affine(&arena, root).1, [AffineResidual::Full(expected)]);
+            assert_eq!(crate::split_linear(&arena, root).1, [expected]);
         }
     }
 
