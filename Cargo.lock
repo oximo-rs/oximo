@@ -588,6 +588,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cuopt-rs"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3355d22ab7c54ec194f322f92ab450ee4b22e509b173aaddc3f9a801e7d5a918"
+dependencies = [
+ "cuopt-sys",
+ "smallvec",
+]
+
+[[package]]
+name = "cuopt-sys"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79e54f3e339612ab4877f9ab638fcf1cf19433e918af17ce4dbe9e9d65df3a10"
+
+[[package]]
 name = "darling"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2327,6 +2343,7 @@ dependencies = [
  "oximo-baron",
  "oximo-clarabel",
  "oximo-core",
+ "oximo-cuopt",
  "oximo-expr",
  "oximo-gams",
  "oximo-gdp",
@@ -2394,6 +2411,15 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.18",
  "trybuild",
+]
+
+[[package]]
+name = "oximo-cuopt"
+version = "0.9.0"
+dependencies = [
+ "cuopt-rs",
+ "oximo-core",
+ "oximo-solver",
 ]
 
 [[package]]

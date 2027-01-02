@@ -131,6 +131,10 @@ pub mod prelude {
         MuStrategy, Pounce, PounceAlgorithm, PounceMinimaMethod, PounceMinimaOptions,
         PounceOptionValue, PounceOptions, PouncePersistent, PounceSolverSelection,
     };
+
+    #[cfg(feature = "cuopt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cuopt")))]
+    pub use oximo_cuopt::CuoptOptions;
 }
 
 pub mod solvers {
@@ -166,4 +170,8 @@ pub mod solvers {
     #[cfg(feature = "pounce")]
     #[cfg_attr(docsrs, doc(cfg(feature = "pounce")))]
     pub use oximo_pounce::Pounce;
+
+    #[cfg(feature = "cuopt")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "cuopt")))]
+    pub use oximo_cuopt::Cuopt;
 }

@@ -28,7 +28,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Run tests and generate coverage
         run: >-
-          cargo llvm-cov --workspace --exclude oximo-gurobi --exclude oximo-mosek
+          cargo llvm-cov --workspace --exclude oximo-gurobi --exclude oximo-mosek --exclude oximo-cuopt
           --features "oximo/highs oximo/clarabel oximo/pounce"
           --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
