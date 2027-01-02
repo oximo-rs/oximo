@@ -15,6 +15,7 @@ members = [
     "crates/oximo-autodiff",
     "crates/oximo-pounce",
     "crates/oximo-scip",
+    "crates/oximo-cuopt",
     "crates/oximo-gdp",
     "crates/oximo",
 ]
@@ -45,6 +46,7 @@ oximo-clarabel = { path = "crates/oximo-clarabel", version = "0.9.0" }
 oximo-autodiff = { path = "crates/oximo-autodiff", version = "0.9.0" }
 oximo-pounce = { path = "crates/oximo-pounce", version = "0.9.0" }
 oximo-scip = { path = "crates/oximo-scip", version = "0.9.0", default-features = false }
+oximo-cuopt = { path = "crates/oximo-cuopt", version = "0.9.0" }
 oximo-gdp = { path = "crates/oximo-gdp", version = "0.9.0" }
 
 rayon            = "1.12"
@@ -67,6 +69,7 @@ mosek            = "11.2"
 clarabel         = "0.11"
 pounce-rs        = { version = "0.24", features = ["convex", "qp", "minima"] }
 russcip = { version = "0.11.0", default-features = false }
+cuopt-rs         = "1.0"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

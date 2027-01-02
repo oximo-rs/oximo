@@ -28,6 +28,7 @@ clarabel-faer = ["clarabel", "oximo-clarabel/faer"]
 pounce = ["dep:oximo-pounce"]
 scip = ["dep:oximo-scip", "oximo-scip/bundled"]
 scip-system = ["dep:oximo-scip", "oximo-scip/system"]
+cuopt = ["dep:oximo-cuopt"]
 pounce-enzyme = ["pounce", "oximo-pounce/enzyme"]
 gdp = ["dep:oximo-gdp"]
 _benchmark-support = [
@@ -77,6 +78,7 @@ oximo-baron = { workspace = true, optional = true }
 oximo-clarabel = { workspace = true, optional = true }
 oximo-pounce = { workspace = true, optional = true }
 oximo-scip = { workspace = true, optional = true }
+oximo-cuopt = { workspace = true, optional = true }
 oximo-io = { workspace = true, optional = true }
 oximo-autodiff = { workspace = true, optional = true }
 oximo-gdp = { workspace = true, optional = true }

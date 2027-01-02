@@ -1,0 +1,18 @@
+[package]
+name = "oximo-cuopt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "NVIDIA cuOpt backend for oximo"
+readme = "README.md"
+
+[dependencies]
+cuopt-rs.workspace = true
+oximo-core.workspace = true
+oximo-solver.workspace = true
+
+[lints]
+workspace = true
